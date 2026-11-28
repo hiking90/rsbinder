@@ -23,7 +23,7 @@ zvariant = { version = "5", features = ["serde_bytes"] }
 serde_bytes = "0.11"
 serde = { version = "1", features = ["derive"] }
 hdrhistogram = "7.5"
-rustix = { version = "1", features = ["fs", "mm", "process", "thread", "time", "system"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "thread", "time", "system"] }
 
 [build-dependencies]
 rsbinder-aidl = { path = "../../rsbinder-aidl" }

@@ -31,6 +31,10 @@
 # server's and the hub's fds, heap, binder buffers, nodes and references after each round.
 # Results go to plans/load-bench/.
 #
+# `relay` is what a relay process in the call path costs (plan 21, step 0-B; src/relay.rs): one
+# caller by payload size and callers at once, next to the same frames on a direct socket, a
+# kernel binder call and D-Bus. Results go to plans/21-broker-bench/.
+#
 # Results go to plans/15-pubsub-bench/<time>-<set>/ (plans/20-dbus-bench/ for the `dbus` sets
 # and `soak`): conditions.txt and results-<repeat>.csv.
 #
@@ -73,6 +77,7 @@ fi
 case "$set_name" in
     dbus*|soak|region) results=20-dbus-bench ;;
     load|leak) results=load-bench ;;
+    relay) results=21-broker-bench ;;
     *) results=15-pubsub-bench ;;
 esac
 out=$root/plans/$results/$(date +%Y%m%d-%H%M%S)-$set_name
@@ -365,8 +370,36 @@ leak() {
     done
 }
 
+# Step 0-B of plan 21. The relay's loops, the server's 16 threads and the kernel binder and
+# D-Bus servers beside them are placed by the scheduler in the rows of callers at once.
+relay() {
+    local size count n threads
+    for size in 64 4096 65536 1048576; do
+        case "$size" in
+            65536) count=30000 ;;
+            1048576) count=2000 ;;
+            *) count=100000 ;;
+        esac
+        measure b13 --impl uds-direct --size "$size" --count "$count"
+        measure b13 --impl relay --size "$size" --count "$count"
+        # A transaction's buffer ends below 1 MiB.
+        if [ "$size" -lt 1048576 ]; then
+            measure b1 --impl rsb-bytes --size "$size"
+        fi
+        measure b1 --impl dbus --size "$size"
+    done
+    for imp in rsb dbus; do measure b7 --impl "$imp" --n 1 --size 64; done
+    for n in 1 2 4 8 16; do
+        for imp in rsb dbus; do measure b7 --impl "$imp" --n "$n" --size 64 --server-pin no; done
+        for threads in 1 2 4; do
+            measure b13 --impl relay --n "$n" --size 64 --server-pin no --server-threads 16 \
+                --relay-threads "$threads" --relay-cpus no
+        done
+    done
+}
+
 case "$set_name" in
-    dbus|dbus-calls|dbus-large|dbus-pubsub)
+    dbus|dbus-calls|dbus-large|dbus-pubsub|relay)
         address=$("$here/bus.sh" start)
         export DBUS_SESSION_BUS_ADDRESS=$address
         trap '"$here/bus.sh" stop' EXIT
@@ -406,6 +439,7 @@ for repeat in $(seq "$repeats"); do
         soak) soak ;;
         load) load ;;
         leak) leak ;;
+        relay) relay ;;
         *) echo "run.sh: unknown set $set_name" >&2; exit 2 ;;
     esac
 done

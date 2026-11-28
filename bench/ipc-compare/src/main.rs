@@ -42,6 +42,7 @@ mod heap;
 mod ix;
 mod load;
 mod queue;
+mod relay;
 mod rsb;
 mod soak;
 mod topic_cost;
@@ -91,6 +92,7 @@ fn main() {
         }
         "soak" => soak::run(&a),
         "load" => load::run(&a),
+        "b13" => relay::run(&a),
         "b5" => topic_cost::b5(&a),
         "b6" => topic_cost::b6(&a),
         _ => {
@@ -125,6 +127,9 @@ fn child(words: &[String]) {
         "dbus-producer" => dbus::producer(&a).err().map(|e| e.to_string()),
         "dbus-consumer" => dbus::consumer(&a).err().map(|e| e.to_string()),
         "dbus-echo" => dbus::echo_client(&a).err().map(|e| e.to_string()),
+        "relay-broker" => relay::broker(&a).err().map(|e| e.to_string()),
+        "relay-server" => relay::server(&a).err().map(|e| e.to_string()),
+        "relay-client" => relay::client(&a).err().map(|e| e.to_string()),
         _ => Some(format!("unknown role {role}")),
     };
     if let Some(e) = failed {
