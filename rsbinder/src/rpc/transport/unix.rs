@@ -14,10 +14,10 @@
 //!
 //! Linux and Android read `SO_PEERCRED` (the peer's uid/pid). macOS and
 //! the BSDs read `getpeereid` (the peer's effective uid, vouched by the
-//! kernel at connect time) plus, on macOS only, `LOCAL_PEERPID` for the
-//! pid; other BSDs have no pid option and report `-1`, the
-//! [`PeerIdentity::Local`] "unavailable" value, while the `getpeereid` uid
-//! still decides. This is the true peer for an accepted cross-process
+//! kernel at connect time) plus the pid where the system gives one: macOS
+//! `LOCAL_PEERPID`, FreeBSD `LOCAL_PEERCRED`'s `cr_pid`. The others report
+//! `-1`, the [`PeerIdentity::Local`] "unavailable" value, while the
+//! `getpeereid` uid still decides. This is the true peer for an accepted cross-process
 //! socket and this process for a `socketpair` (both ends are us). A
 //! `getpeereid` failure is never reported as a forged `Local`: see the
 //! `ENOTCONN`/`EINVAL` rule below; any other errno yields
@@ -887,10 +887,36 @@ fn peer_pid(fd: std::os::fd::RawFd) -> i32 {
     }
 }
 
+/// Peer pid via `LOCAL_PEERCRED`'s `cr_pid` (FreeBSD 13+, 0 before); `-1` (unavailable) on failure.
+#[cfg(target_os = "freebsd")]
+fn peer_pid(fd: std::os::fd::RawFd) -> i32 {
+    // SAFETY: `xucred` is integers and a pid union; all-zero is a value of it.
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    // SAFETY: valid socket `fd`; `cred`/`len` are correctly-sized `LOCAL_PEERCRED` out-params.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&mut cred as *mut libc::xucred).cast(),
+            &mut len,
+        )
+    };
+    // SAFETY: `cr_pid` is a `pid_t` in every state of the union, zeroed above.
+    let pid = unsafe { cred.cr_pid__c_anonymous_union.cr_pid };
+    if rc == 0 && cred.cr_version == libc::XUCRED_VERSION && pid > 0 {
+        pid
+    } else {
+        -1
+    }
+}
+
 #[cfg(all(
     unix,
     not(target_os = "linux"),
     not(target_os = "macos"),
+    not(target_os = "freebsd"),
     not(target_os = "android")
 ))]
 fn peer_pid(_fd: std::os::fd::RawFd) -> i32 {

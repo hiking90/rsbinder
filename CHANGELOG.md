@@ -425,11 +425,17 @@ peers; peers of either release still subscribe to each other.
 - `rsb_hub`'s dump has more lines (`uptime:`, `last reload:`,
   `refused lookups:`, `age=`, the `declared` section); a script that reads
   it by line number has to read it by key.
-- `rsbinder`, `rsbinder-topic` and `rsbinder-tools` compile for FreeBSD
-  (`cargo check --target x86_64-unknown-freebsd`, with `rpc`). Nothing has
-  been run there, and `rpc-vsock` does not build for it: FreeBSD has no
-  `AF_VSOCK`. `rsproperties` is a dependency on Android only, the one target
-  that reads the SDK version through it, so no other build compiles it.
+- `rsbinder`, `rsbinder-topic` and `rsbinder-tools` build for FreeBSD, where
+  there is no kernel binder: what runs is the RPC stack. Their unit tests and
+  the RPC tests over Unix sockets pass on FreeBSD 15.1 (x86_64), run by hand;
+  CI checks the build only (`cargo check --target x86_64-unknown-freebsd`,
+  with `rpc`). On FreeBSD a Unix-socket peer's pid comes from
+  `LOCAL_PEERCRED`, `rsb_hub` follows a symlink on a configuration path
+  (`O_NOFOLLOW` refuses one with `EMLINK` there, not `ELOOP`), and a local
+  shutdown drops a frame already received, as on macOS. `rpc-tls` builds;
+  `rpc-vsock` does not, as FreeBSD has no `AF_VSOCK`. `rsproperties` is a
+  dependency on Android only, the one target that reads the SDK version
+  through it, so no other build compiles it.
 
 ### Fixed
 

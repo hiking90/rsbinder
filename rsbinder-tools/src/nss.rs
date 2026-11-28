@@ -581,10 +581,10 @@ mod tests {
         ));
     }
 
-    /// gid 0 is `root` in glibc `/etc/group` and bionic (`AID_ROOT`), `wheel` on macOS (no `root`).
+    /// gid 0 is `root` in glibc `/etc/group` and bionic (`AID_ROOT`), `wheel` on macOS and FreeBSD.
     #[test]
     fn group_name_resolves() {
-        let gid0 = if cfg!(target_vendor = "apple") {
+        let gid0 = if cfg!(any(target_vendor = "apple", target_os = "freebsd")) {
             "wheel"
         } else {
             "root"

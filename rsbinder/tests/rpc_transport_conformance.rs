@@ -13,7 +13,7 @@
 //!
 //! | backend | queued frame, then local shutdown | blocked reader | peer after our shutdown | our send after our shutdown | 2nd shutdown |
 //! |---|---|---|---|---|---|
-//! | unix, unix fd-mode, tls (over unix) | **macOS:** end of stream (queue dropped) · **Linux:** the frame, then end of stream | end of stream | reads end of stream; its first send **fails at once on Linux (`EPIPE`), is accepted on macOS** | fails at once, `EndOfStream` (tls: refused before the lock) | `Ok` |
+//! | unix, unix fd-mode, tls (over unix) | **macOS, FreeBSD:** end of stream (queue dropped) · **Linux:** the frame, then end of stream | end of stream | reads end of stream; its first send **fails at once on Linux (`EPIPE`), is accepted on macOS** | fails at once, `EndOfStream` (tls: refused before the lock) | `Ok` |
 //! | tcp_debug | as above | end of stream | reads end of stream; its first send is **accepted on both** — TCP reports the reset on a later write | fails at once, `EndOfStream` | `Ok` |
 //! | mem | the frame, then end of stream (models Linux unix) | end of stream (≤ one 20 ms tick) | reads end of stream; its sends fail at once | fails at once, `EndOfStream` | `Ok` |
 //!
@@ -76,13 +76,13 @@ type Shared = Arc<dyn RpcTransport>;
 enum Queued {
     /// Delivered first, then the end of stream (Linux; `mem`).
     Delivered,
-    /// Gone: the very next read is the end of stream (macOS).
+    /// Gone: the very next read is the end of stream (macOS, FreeBSD).
     Dropped,
 }
 
 /// The socket backends follow the kernel; `mem` follows Linux by design.
 fn socket_expectation() -> Queued {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "freebsd")) {
         Queued::Dropped
     } else {
         Queued::Delivered
