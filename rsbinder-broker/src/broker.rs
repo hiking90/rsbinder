@@ -59,16 +59,22 @@
 //! its own is refused here (`BR_FAILED_REPLY`) where the driver might take
 //! the reply.
 //!
-//! So far: death notifications, file descriptors and the request for more
-//! threads are each a [`Violation::Unsupported`] or taken and ignored (the
-//! looper frames, [`ToBroker::SetMaxThreads`]).
+//! * A process that asked is told when the owner of an object it has a
+//!   handle for ends (`BR_DEAD_BINDER`), answers that it has seen it, and
+//!   can take the request back; the rules are in the `death` module.
+//!
+//! So far: file descriptors are a [`Violation::Unsupported`], and the
+//! request for more threads is not made ([`ToBroker::SetMaxThreads`] is
+//! taken and ignored).
 
+mod death;
 mod object;
 mod refs;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
+use self::death::{Death, DeathId};
 use self::refs::{Buffer, Handles, NodeId, NodeState, Untranslated};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use crate::wire::{MAX_RECEIVE_LIMIT, VERSION};
@@ -195,6 +201,8 @@ enum Owed {
 /// What waits for any thread of a process: the driver's `proc->todo`.
 enum Work {
     Call(u64),
+    /// A death, or the confirmation of a request taken back, as the request stands when read.
+    Death(DeathId),
     /// What the process is told of a node of its own, if `ticket` is still the node's.
     Node {
         node: NodeId,
@@ -210,6 +218,8 @@ struct Thread {
     sent: u64,
     /// The last [`ToBroker::Wait`] had read all of `sent`, and nothing went out since.
     reading: bool,
+    /// It sent `BC_ENTER_LOOPER` or `BC_REGISTER_LOOPER`.
+    looper: bool,
     /// In the order it came to be owed.
     owed: Vec<Owed>,
 }
@@ -225,6 +235,8 @@ struct Process {
     todo: VecDeque<Work>,
     /// Threads that read with nothing to do, longest wait first.
     waiting: VecDeque<ThreadId>,
+    /// The deaths the process was told of and has not answered, oldest first.
+    delivered: Vec<DeathId>,
     /// Deliveries not yet returned with [`ToBroker::FreeBuffer`], and what each holds.
     buffers: HashMap<u64, Buffer>,
     /// The bytes of `receive_limit` taken by parcels delivered or on their way.
@@ -263,6 +275,7 @@ pub struct Broker {
     nodes: HashMap<NodeId, NodeState>,
     /// The node handle 0 names.
     context_manager: Option<NodeId>,
+    deaths: HashMap<DeathId, Death>,
     /// Processes whose queue gained an entry since they were last served.
     woken: Vec<ProcessId>,
     last_id: u64,
@@ -300,6 +313,7 @@ impl Broker {
                 threads: Vec::new(),
                 todo: VecDeque::new(),
                 waiting: VecDeque::new(),
+                delivered: Vec::new(),
                 buffers: HashMap::new(),
                 used: 0,
                 used_oneway: 0,
@@ -381,6 +395,7 @@ impl Broker {
                         stack: Vec::new(),
                         sent: 0,
                         reading: false,
+                        looper: false,
                         owed: Vec::new(),
                     },
                 );
@@ -403,11 +418,8 @@ impl Broker {
                     weak,
                 })
             }
-            ToBroker::ClearDeathNotification { .. } | ToBroker::DeadBinderDone { .. } => {
-                return Err(Violation::Unsupported("a death notification"));
-            }
             other => {
-                if !self.on_either(process, other) {
+                if !self.on_either(out, process, None, other) {
                     return Err(Violation::WrongConnection);
                 }
                 None
@@ -422,8 +434,23 @@ impl Broker {
     }
 
     /// A frame that needs no thread, taken on either kind of connection; `false` for any other.
-    fn on_either(&mut self, process: ProcessId, frame: ToBroker<'_>) -> bool {
+    fn on_either(
+        &mut self,
+        out: &mut Vec<Action>,
+        process: ProcessId,
+        thread: Option<ThreadId>,
+        frame: ToBroker<'_>,
+    ) -> bool {
         match frame {
+            ToBroker::RequestDeathNotification { handle, cookie } => {
+                self.request_death(process, handle, cookie);
+            }
+            ToBroker::ClearDeathNotification { handle, cookie } => {
+                self.clear_death(out, process, thread, handle, cookie);
+            }
+            ToBroker::DeadBinderDone { cookie } => {
+                self.dead_binder_done(out, process, thread, cookie);
+            }
             ToBroker::FreeBuffer(buffer) => {
                 let buffer = self
                     .processes
@@ -473,7 +500,11 @@ impl Broker {
             .ok_or(Violation::UnknownConnection)?;
         let process = state.process;
         match frame {
-            ToBroker::EnterLooper | ToBroker::RegisterLooper | ToBroker::ExitLooper => Ok(()),
+            ToBroker::EnterLooper | ToBroker::RegisterLooper => {
+                state.looper = true;
+                Ok(())
+            }
+            ToBroker::ExitLooper => Ok(()),
             ToBroker::Wait { consumed } => {
                 if consumed > state.sent {
                     return Err(Violation::WaitAhead {
@@ -491,8 +522,11 @@ impl Broker {
             | ToBroker::IncRefs(_)
             | ToBroker::Acquire(_)
             | ToBroker::Release(_)
-            | ToBroker::DecRefs(_) => {
-                self.on_either(process, frame);
+            | ToBroker::DecRefs(_)
+            | ToBroker::RequestDeathNotification { .. }
+            | ToBroker::ClearDeathNotification { .. }
+            | ToBroker::DeadBinderDone { .. } => {
+                self.on_either(out, process, Some(thread), frame);
                 Ok(())
             }
             ToBroker::IncRefsDone(node) => {
@@ -502,11 +536,6 @@ impl Broker {
             ToBroker::AcquireDone(node) => {
                 self.count_done(process, node, true);
                 Ok(())
-            }
-            ToBroker::RequestDeathNotification { .. }
-            | ToBroker::ClearDeathNotification { .. }
-            | ToBroker::DeadBinderDone { .. } => {
-                Err(Violation::Unsupported("a death notification"))
             }
             ToBroker::Hello { .. }
             | ToBroker::SetMaxThreads(_)
@@ -543,6 +572,7 @@ impl Broker {
         }
         // What its parcels held goes with its nodes and handles: nothing is released one by one.
         self.forget(process, state.nodes, state.handles);
+        self.deaths.retain(|_, death| death.process != process);
         for work in state.todo {
             if let Work::Call(call) = work {
                 self.fail(out, call, FromBroker::DeadReply);
@@ -649,6 +679,16 @@ impl Broker {
                 Some(Work::Call(call)) => {
                     if self.deliver(out, call, thread) {
                         return true;
+                    }
+                }
+                Some(Work::Death(death)) => {
+                    if let Some((frame, last)) = self.death_work(death) {
+                        self.write(out, thread, frame);
+                        wrote = true;
+                        // `BR_DEAD_BINDER` ends the driver's read: handling it can make calls.
+                        if last {
+                            return true;
+                        }
                     }
                 }
                 Some(Work::Node { node, ticket }) => {
@@ -1046,6 +1086,10 @@ mod tests {
         Acquire(Node),
         Release(Node),
         DecRefs(Node),
+        /// `BR_DEAD_BINDER`, with its cookie.
+        DeadBinder(u64),
+        /// `BR_CLEAR_DEATH_NOTIFICATION_DONE`, with its cookie.
+        ClearDone(u64),
     }
 
     impl Got {
@@ -1190,6 +1234,8 @@ mod tests {
                 FromBroker::Acquire(node) => Got::Acquire(node),
                 FromBroker::Release(node) => Got::Release(node),
                 FromBroker::DecRefs(node) => Got::DecRefs(node),
+                FromBroker::DeadBinder { cookie } => Got::DeadBinder(cookie),
+                FromBroker::ClearDeathNotificationDone { cookie } => Got::ClearDone(cookie),
                 other => panic!("unexpected {other:?}"),
             });
         }
@@ -2221,11 +2267,6 @@ mod tests {
         assert!(matches!(
             net.broker
                 .thread_frame(caller, ToBroker::Transaction(counted), &mut out),
-            Err(Violation::Unsupported(_))
-        ));
-        assert!(matches!(
-            net.broker
-                .thread_frame(serving, ToBroker::DeadBinderDone { cookie: 0 }, &mut out),
             Err(Violation::Unsupported(_))
         ));
         assert!(out.is_empty());

@@ -19,6 +19,6 @@ What is here so far:
   call back into a waiting thread, what a caller is told when the other end
   is gone; the objects a parcel carries: handles, the counts on them, and
   what an object's owner is told as references come and go; oneway calls,
-  one at a time for an object; and the bytes a process receives at a time.
-  Not yet: death notifications, file descriptors, the request for more
+  one at a time for an object; the bytes a process receives at a time; and
+  death notifications. Not yet: file descriptors, the request for more
   threads.

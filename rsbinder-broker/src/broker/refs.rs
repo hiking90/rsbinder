@@ -43,6 +43,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use super::death::DeathId;
 use super::object::{self, Object};
 use super::{put, Broker, Owed, ProcessId, ThreadId, Work};
 use crate::wire::{FromBroker, Node, Offsets};
@@ -86,6 +87,8 @@ pub(super) struct Ref {
     pub(super) node: NodeId,
     pub(super) strong: u32,
     weak: u32,
+    /// The request to be told when the node loses its owner, if the process made one.
+    pub(super) death: Option<DeathId>,
 }
 
 /// The handles of one process.
@@ -102,6 +105,12 @@ pub(super) struct Handles {
 impl Handles {
     pub(super) fn get(&self, handle: u32) -> Option<&Ref> {
         self.by_handle.get(&handle)
+    }
+
+    /// The requests on these handles.
+    #[cfg(test)]
+    pub(super) fn deaths(&self) -> impl Iterator<Item = DeathId> + '_ {
+        self.by_handle.values().filter_map(|held| held.death)
     }
 
     /// `get_ref_desc_olocked`: the lowest free number from 1; 0 for the manager's node while free.
@@ -189,6 +198,11 @@ impl Broker {
         if let Some(process) = node.owner.and_then(|owner| self.processes.get_mut(&owner)) {
             process.nodes.remove(&node.name.ptr);
         }
+    }
+
+    pub(super) fn ref_mut(&mut self, process: ProcessId, handle: u32) -> Option<&mut Ref> {
+        let handles = &mut self.processes.get_mut(&process)?.handles;
+        handles.by_handle.get_mut(&handle)
     }
 
     /// The process that answers for `id`, when it is still there.
@@ -438,6 +452,9 @@ impl Broker {
 
     /// What a handle that is no more gives back to its node.
     fn drop_ref(&mut self, process: ProcessId, held: Ref) {
+        if let Some(death) = held.death {
+            self.drop_death(death);
+        }
         if held.strong > 0 {
             self.dec_node(held.node, true, true);
         }
@@ -466,6 +483,7 @@ impl Broker {
                     node,
                     strong: 0,
                     weak: 0,
+                    death: None,
                 };
                 handles.by_handle.insert(handle, held);
                 handles.by_node.insert(node, handle);
@@ -726,6 +744,14 @@ impl Broker {
             node.owner = None;
             node.local_strong = 0;
             node.local_weak = 0;
+            // `binder_node_release`: each process that asked to be told of this is told.
+            for holder in node.refs.clone() {
+                let handles = self.processes.get(&holder).map(|state| &state.handles);
+                let held = handles.and_then(|handles| handles.get(*handles.by_node.get(&id)?));
+                if let Some(death) = held.and_then(|held| held.death) {
+                    self.queue_death(death);
+                }
+            }
         }
         for held in handles.by_handle.into_values() {
             self.drop_ref(process, held);
@@ -748,6 +774,7 @@ mod tests {
 
         /// The counts agree with what they count. Every step of every test ends here.
         pub(in crate::broker) fn check(&self) {
+            self.check_deaths();
             for (process, state) in &self.processes {
                 let handles = &state.handles;
                 for (handle, held) in &handles.by_handle {
@@ -841,7 +868,7 @@ mod tests {
                 let ours = |parcel: &&Buffer| parcel.oneway && parcel.target == Some(*id);
                 let queued = state.todo.iter().filter_map(|work| match work {
                     Work::Call(call) => self.calls.get(call)?.held.as_ref(),
-                    Work::Node { .. } => None,
+                    Work::Node { .. } | Work::Death(_) => None,
                 });
                 let out = state.buffers.values().filter(ours).count() + queued.filter(ours).count();
                 assert_eq!(usize::from(node.oneway_busy), out, "{id:?}");
@@ -1626,7 +1653,17 @@ mod tests {
                         thread,
                         [ToBroker::DecRefs(handle), ToBroker::Release(handle)][next(2) as usize],
                     ),
-                    _ => net.send(thread, ToBroker::FreeBuffer(next(2000))),
+                    _ => {
+                        let cookie = next(3);
+                        let frame = match next(6) {
+                            0 | 1 => ToBroker::RequestDeathNotification { handle, cookie },
+                            2 => ToBroker::ClearDeathNotification { handle, cookie },
+                            3 => ToBroker::DeadBinderDone { cookie },
+                            4 => ToBroker::EnterLooper,
+                            _ => ToBroker::FreeBuffer(next(2000)),
+                        };
+                        net.send(thread, frame)
+                    }
                 };
                 for (to, frames) in got {
                     let To::Thread(to) = to else { continue };
@@ -1659,6 +1696,10 @@ mod tests {
                 for (handle, held) in &state.handles.by_handle {
                     frames.extend((0..held.strong).map(|_| ToBroker::Release(*handle)));
                     frames.extend((0..held.weak).map(|_| ToBroker::DecRefs(*handle)));
+                }
+                for told in &state.delivered {
+                    let cookie = net.broker.deaths[told].cookie;
+                    frames.push(ToBroker::DeadBinderDone { cookie });
                 }
                 for node in net.broker.nodes.values() {
                     frames.extend(
@@ -1704,6 +1745,7 @@ mod tests {
                 [Node { ptr: 0, cookie: 0 }],
                 "only the manager's own node"
             );
+            assert!(net.broker.deaths.is_empty(), "requests left");
         }
     }
 }
