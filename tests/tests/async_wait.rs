@@ -37,7 +37,7 @@
 //! answered a given wait is not observable from here, and timing it is not a
 //! substitute — see plan 11-1 §8.5.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use std::time::{Duration, Instant};
 

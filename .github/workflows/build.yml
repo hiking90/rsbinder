@@ -155,7 +155,8 @@ jobs:
         # and so is `rpc-tls` (`ring` compiles C, which needs a FreeBSD sysroot).
         run: |
           rustup target add x86_64-unknown-freebsd
-          cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
+          cargo check --target x86_64-unknown-freebsd \
+            --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
             -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
       - name: Check rustdoc
         # docs.rs builds `rsbinder` with `all-features`, so a link that only

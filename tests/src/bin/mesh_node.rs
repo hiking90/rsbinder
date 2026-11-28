@@ -296,9 +296,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     match cfg.role.as_str() {
         "rpc-server" => run_rpc_server(&cfg, served, deadline),
         "rpc-client" => run_rpc_client(&cfg, served, deadline),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
         "kernel-server" => run_kernel_server(&cfg, served, deadline),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
         "kernel-client" => run_kernel_client(&cfg, served, deadline),
         other => {
             eprintln!("mesh_node: unsupported role {other} on this platform");
@@ -407,7 +407,7 @@ fn drive_peers(cfg: &Config, deadline: Instant, stats: &mut Stats) {
 
 // ---- kernel roles (linux/android only) ------------------------------
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 fn run_kernel_server(
     cfg: &Config,
     served: Arc<AtomicI32>,
@@ -434,7 +434,7 @@ fn run_kernel_server(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 fn run_kernel_client(
     cfg: &Config,
     served: Arc<AtomicI32>,

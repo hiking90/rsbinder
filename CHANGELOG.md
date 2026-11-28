@@ -232,7 +232,8 @@ peers; peers of either release still subscribe to each other.
   rsbinder's own path: Android's libbinder cannot connect to a broker.
   Not there: freezing, extended errors, the oneway spam report, SELinux
   contexts and priority inheritance, which `TransportCaps` reports by
-  leaving `KERNEL_KNOBS` out. Tested on Linux only.
+  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1, where
+  the shared-memory heap, FMQ and topics are not available as before.
   - `rsb_hub --socket[=PATH]` (rsbinder-tools feature `broker`) runs the
     broker on a thread of the service manager and serves on the socket in
     place of a binder device; `--socket-mode`, `--socket-owner` and
@@ -247,7 +248,10 @@ peers; peers of either release still subscribe to each other.
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
   - `scripts/run_broker_suite.sh` runs the driver-backed test suites
-    against `rsb_hub --socket` in a namespace with no binder device.
+    against `rsb_hub --socket`: on Linux in a namespace with no binder
+    device, on FreeBSD as it is. The tests marked as needing a binder
+    device run on any system when the `tests` crate's `broker` feature is
+    on.
 - `Parcel::write_fd` and `Parcel::read_fd`: a file descriptor as a bare fd
   object, the wire of an AIDL `FileDescriptor` argument (AOSP
   `Parcel::writeDupFileDescriptor` / `readUniqueFileDescriptor`, Java

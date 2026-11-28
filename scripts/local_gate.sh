@@ -222,7 +222,8 @@ tier_hermetic() {
     run "clippy (rsbinder, no default features)" cargo clippy -p rsbinder --lib --no-default-features
     run "clippy (rsbinder-topic, no default features)" cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
     if rustup target list --installed 2>/dev/null | grep -qx x86_64-unknown-freebsd; then
-        run "FreeBSD check" cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
+        run "FreeBSD check" cargo check --target x86_64-unknown-freebsd \
+            --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
             -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
     else
         skip "FreeBSD check" "rustup target add x86_64-unknown-freebsd"

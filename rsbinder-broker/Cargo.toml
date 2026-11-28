@@ -18,7 +18,9 @@ all-features = true
 [features]
 # The broker itself. Off by default: a process that only connects to one
 # needs the frames (`wire`), not the state that routes them.
-broker = []
+broker = ["dep:libc"]
 
 [dependencies]
-rustix = { workspace = true, features = ["net", "event"] }
+rustix = { workspace = true, features = ["net", "event", "process"] }
+# The peer of an accepted connection: `getpeereid` and the socket options rustix has no safe form of.
+libc = { workspace = true, optional = true }

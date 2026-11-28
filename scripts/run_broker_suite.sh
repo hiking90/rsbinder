@@ -5,15 +5,21 @@
 # device exists, so every `ProcessState::init_default()` in them takes the
 # broker's socket: the rule that picks the socket is under test with them.
 # The library reads no environment variable for this, so the machine itself
-# has to look that way. The script re-executes itself in a user and mount
-# namespace of its own (`unshare -Urm`) and mounts an empty tmpfs over
-# /dev/binderfs and over /run, where the default socket path is.
+# has to look that way.
 #
 #   ./scripts/run_broker_suite.sh
 #
-# Linux only, with unprivileged user namespaces. In that namespace `/` belongs
-# to an unmapped uid, which the hub's configuration loader refuses, so the hub
-# runs with --insecure-allow-all: its policy is not what this run checks.
+# On Linux the script re-executes itself in a user and mount namespace of its
+# own (`unshare -Urm`, so unprivileged user namespaces are needed) and mounts
+# an empty tmpfs over /dev/binderfs and over /run, where the default socket
+# path is. In that namespace `/` belongs to an unmapped uid, which the hub's
+# configuration loader refuses, so the hub runs with --insecure-allow-all:
+# its policy is not what the Linux run checks.
+#
+# On a system without a binder driver (FreeBSD) there is nothing to hide: the
+# hub runs as the invoking user with tests/policy/permissive.toml, and
+# /var/run/rsbinder has to be writable by that user. rsbinder-topic is left
+# out there: it has no shared memory on such a system.
 #
 # What is left out, and why, is in EXCLUDED below. A test that is added there
 # is a test the broker does not pass: the list is the whole difference from
@@ -26,25 +32,40 @@ LOG_DIR=${LOG_DIR:-target/broker-suite}
 SKIP=(--skip test_vintf_parcelable_holder_cannot_contain_unstable_parcelable
       --skip test_vintf_parcelable_holder_cannot_contain_not_vintf_parcelable
       --skip test_versioned_unknown_union_field_triggers_error)
-# rsbinder's unit tests that name a binderfs path themselves.
-EXCLUDED=(--skip binderfs::tests::test_add_device --skip tests::process_state)
+# rsbinder's unit tests that name a binderfs path themselves; `--exact`, or a name is a prefix.
+EXCLUDED=(--exact --skip binderfs::tests::test_add_device --skip tests::process_state)
 # Not run at all: tests/tests/reconnect_hub_restart.rs restarts the hub, and
 # on this path the hub is the broker, so every connection ends with it.
 
+LINUX=false
+[ "$(uname -s)" = Linux ] && LINUX=true
+
 if [ "${1:-}" != --inside ]; then
-    [ "$(uname -s)" = Linux ] || { echo "run_broker_suite: Linux only"; exit 1; }
     cargo build -p rsbinder-tools --features broker --bins || exit 1
     cargo test -p tests --features broker,rpc --no-run || exit 1
     cargo test -p rsbinder --features broker --lib --no-run || exit 1
-    cargo test -p rsbinder-topic --features rsbinder/broker --no-run || exit 1
     mkdir -p "$LOG_DIR"
-    exec unshare -Urm "$0" --inside
+    if $LINUX; then
+        cargo test -p rsbinder-topic --features rsbinder/broker --no-run || exit 1
+        exec unshare -Urm "$0" --inside
+    fi
 fi
 
-if [ -e /dev/binderfs ]; then
-    mount -t tmpfs none /dev/binderfs || exit 1
+if $LINUX; then
+    if [ -e /dev/binderfs ]; then
+        mount -t tmpfs none /dev/binderfs || exit 1
+    fi
+    mount -t tmpfs none /run || exit 1
+    HUB_ACCESS=(--insecure-allow-all)
+else
+    # No driver to hide. The hub is this user's, so its policy file is read as on a device.
+    if ! mkdir -p /var/run/rsbinder 2>/dev/null || [ ! -w /var/run/rsbinder ]; then
+        echo "run_broker_suite: /var/run/rsbinder is not writable; as root:"
+        echo "    install -d -o $(id -un) /var/run/rsbinder"
+        exit 1
+    fi
+    HUB_ACCESS=(--config tests/policy/permissive.toml)
 fi
-mount -t tmpfs none /run || exit 1
 if [ -e /dev/binderfs/binder ] || [ -e /dev/binder ]; then
     echo "run_broker_suite: a binder device is still visible"
     exit 1
@@ -71,13 +92,17 @@ start_service() {
 }
 
 # step NAME cargo-test-args...
+# libtest exits 0 when a `cfg` leaves a file with nothing to run: a step has to pass a test.
 step() {
-    local name=$1 log
+    local name=$1 log passed
     shift
     log="$LOG_DIR/$(tr -c 'a-zA-Z0-9\n' '_' <<<"$name").log"
-    if cargo test "$@" > "$log" 2>&1 && ! grep -q 'test result: FAILED' "$log"; then
+    cargo test "$@" > "$log" 2>&1
+    local rc=$?
+    passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' "$log")
+    if [ $rc -eq 0 ] && [ "$passed" -gt 0 ] && ! grep -q 'test result: FAILED' "$log"; then
         PASS=$((PASS + 1))
-        printf '  PASS  %s (%s)\n' "$name" "$(grep -c '^test result: ok' "$log") binaries"
+        printf '  PASS  %s (%s tests)\n' "$name" "$passed"
     else
         FAIL=$((FAIL + 1))
         FAILED+=("$name")
@@ -86,7 +111,7 @@ step() {
     fi
 }
 
-RUST_LOG=info target/debug/rsb_hub --socket --socket-mode 0666 --insecure-allow-all \
+RUST_LOG=info target/debug/rsb_hub --socket --socket-mode 0666 "${HUB_ACCESS[@]}" \
     > "$LOG_DIR/rsb_hub.log" 2>&1 &
 HUB_PID=$!
 bash scripts/ci_wait_hub_ready.sh "$LOG_DIR/rsb_hub.log" "$HUB_PID" || exit 1
@@ -94,17 +119,22 @@ start_service test_service || exit 1
 
 T=(-p tests --features broker,rpc)
 step "tests (sync service)" "${T[@]}" -- "${SKIP[@]}"
-for t in death_reorder_kernel freeze_kernel lazy_descriptor_kernel local_async_kernel \
-         reconnect_kernel fmq_binder mesh_kernel gateway_kernel; do
+DRIVER_TESTS=(death_reorder_kernel lazy_descriptor_kernel local_async_kernel reconnect_kernel
+              mesh_kernel gateway_kernel)
+# Linux alone: one reads binderfs's feature files, the other needs shared memory.
+$LINUX && DRIVER_TESTS+=(freeze_kernel fmq_binder)
+for t in "${DRIVER_TESTS[@]}"; do
     step "tests: $t" "${T[@]}" --test "$t" -- --ignored --test-threads=1
 done
 step "tests: async_wait + entry_kernel_options" "${T[@]}" --test async_wait \
     --test entry_kernel_options -- --ignored --test-threads=1
 step "rsbinder lib" -p rsbinder --features broker --lib -- "${EXCLUDED[@]}"
-step "rsbinder-topic two_process" -p rsbinder-topic --features rsbinder/broker \
-    --test two_process -- --ignored --test-threads=1
-step "rsbinder-topic registry" -p rsbinder-topic --features rsbinder/broker \
-    --test registry -- --ignored --test-threads=1
+if $LINUX; then
+    step "rsbinder-topic two_process" -p rsbinder-topic --features rsbinder/broker \
+        --test two_process -- --ignored --test-threads=1
+    step "rsbinder-topic registry" -p rsbinder-topic --features rsbinder/broker \
+        --test registry -- --ignored --test-threads=1
+fi
 start_service test_service_async || exit 1
 step "tests (async service)" "${T[@]}" -- "${SKIP[@]}"
 

@@ -30,6 +30,8 @@
 #[cfg(feature = "broker")]
 pub mod broker;
 #[cfg(feature = "broker")]
+mod peer;
+#[cfg(feature = "broker")]
 pub mod server;
 pub mod socket;
 pub mod wire;

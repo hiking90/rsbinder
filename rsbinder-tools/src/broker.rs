@@ -108,20 +108,17 @@ pub fn bind(path: &Path, access: Access) -> io::Result<UnixListener> {
 ///
 /// # Errors
 ///
-/// Whatever creating the socket pair or the thread returns, and
-/// `Unsupported` on a system the broker cannot read a peer's credentials on.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Whatever creating the socket pair or the thread returns.
 pub fn start(
     listener: UnixListener,
     ended: impl FnOnce(io::Error) + Send + 'static,
 ) -> io::Result<UnixStream> {
-    use rsbinder_broker::server::{peer_credentials, Server};
+    use rsbinder_broker::server::{peer_credentials, this_process, Server};
 
     let mut server = Server::new(peer_credentials);
     server.listen(listener)?;
     let (mine, theirs) = UnixStream::pair()?;
-    let me = peer_credentials(&mine)?;
-    server.adopt(theirs, me, true);
+    server.adopt(theirs, this_process(), true);
     std::thread::Builder::new()
         .name("rsb_hub:broker".to_owned())
         .spawn(move || loop {
@@ -131,22 +128,6 @@ pub fn start(
             }
         })?;
     Ok(mine)
-}
-
-/// Starts the broker on `listener`: not on this system yet.
-///
-/// # Errors
-///
-/// Always `Unsupported`.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn start(
-    _listener: UnixListener,
-    _ended: impl FnOnce(io::Error) + Send + 'static,
-) -> io::Result<UnixStream> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the broker cannot read a peer's credentials on this system",
-    ))
 }
 
 #[cfg(test)]

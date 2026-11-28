@@ -19,7 +19,7 @@
 //! proxy and native code as on the driver, since nothing above the driver
 //! knows which it is.
 
-#![cfg(all(feature = "broker", any(target_os = "linux", target_os = "android")))]
+#![cfg(all(feature = "broker", unix))]
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -32,8 +32,7 @@ use rsbinder::{
     Binder, CallingContext, Interface, Parcel, ProcessState, Remotable, Result, SIBinder,
     StatusCode, TransactionCode, FIRST_CALL_TRANSACTION, FLAG_ONEWAY,
 };
-use rsbinder_broker::broker::Peer;
-use rsbinder_broker::server::{peer_credentials, Server};
+use rsbinder_broker::server::{peer_credentials, this_process, Server};
 
 const ROLE: &str = "RSBINDER_BROKER_TEST_ROLE";
 const PATH: &str = "RSBINDER_BROKER_TEST_PATH";
@@ -118,8 +117,7 @@ fn manager(path: &Path) -> ! {
         .listen(UnixListener::bind(path).expect("the socket path"))
         .expect("listening");
     let (mine, theirs) = UnixStream::pair().expect("a socket pair");
-    let me = peer_credentials(&mine).expect("this process");
-    server.adopt(theirs, Peer { ..me }, true);
+    server.adopt(theirs, this_process(), true);
     std::thread::spawn(move || loop {
         server.turn(None).expect("a turn of the broker");
     });

@@ -54,15 +54,7 @@ pub const QUEUE_LIMIT: usize = MAX_RECEIVE_LIMIT as usize + 256 * 1024;
 /// Reads who is at the other end of an accepted connection.
 pub type Credentials = fn(&UnixStream) -> io::Result<Peer>;
 
-/// The peer of a Unix socket by `SO_PEERCRED`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn peer_credentials(stream: &UnixStream) -> io::Result<Peer> {
-    let peer = rustix::net::sockopt::socket_peercred(stream)?;
-    Ok(Peer {
-        pid: peer.pid.as_raw_nonzero().get(),
-        euid: peer.uid.as_raw(),
-    })
-}
+pub use crate::peer::{peer_credentials, this_process};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -602,7 +594,6 @@ mod tests {
     }
 
     /// A process that connects to the listening socket is who the system says it is.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_listening_socket_takes_processes_with_their_credentials() {
         let path = std::env::temp_dir().join(format!("rsbinder-broker-{}", std::process::id()));

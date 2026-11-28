@@ -25,7 +25,10 @@
 //! `#[cfg(any(linux, android))]` because the kernel roles only compile
 //! there.
 
-#![cfg(all(feature = "rpc", any(target_os = "linux", target_os = "android")))]
+#![cfg(all(
+    feature = "rpc",
+    any(target_os = "linux", target_os = "android", feature = "broker")
+))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};

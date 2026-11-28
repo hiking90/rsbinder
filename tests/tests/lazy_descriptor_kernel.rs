@@ -17,7 +17,7 @@
 //! cargo test -p tests --test lazy_descriptor_kernel -- --ignored --test-threads=1
 //! ```
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
