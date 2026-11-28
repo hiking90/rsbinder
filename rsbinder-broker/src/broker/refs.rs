@@ -41,7 +41,7 @@
 //! for), the broker passes over too. It also passes over the one count the
 //! driver fails the whole write for, the context manager acquiring handle 0.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::object::{self, Object};
 use super::{put, Broker, Owed, ProcessId, ThreadId, Work};
@@ -75,6 +75,10 @@ pub(super) struct NodeState {
     pending_weak: bool,
     /// The ticket of the one queue entry that tells the owner of a change, when one is queued.
     queued: Option<u64>,
+    /// A oneway call for it is queued or delivered, its parcel not yet returned.
+    pub(super) oneway_busy: bool,
+    /// The oneway calls for it that wait for that parcel, oldest first: the driver's `async_todo`.
+    pub(super) oneway_waiting: VecDeque<u64>,
 }
 
 /// The driver's `binder_ref`: one process's handle for a node.
@@ -119,6 +123,10 @@ pub(super) struct Buffer {
     /// The node the call is for, held strongly; `None` in a reply.
     pub(super) target: Option<NodeId>,
     pub(super) held: Vec<Held>,
+    /// The bytes it takes of its receiver's limit.
+    pub(super) size: usize,
+    /// It is a oneway call's.
+    pub(super) oneway: bool,
 }
 
 /// One object of a delivered parcel, as its receiver has it.
@@ -161,6 +169,8 @@ impl Broker {
             pending_strong: false,
             pending_weak: false,
             queued: None,
+            oneway_busy: false,
+            oneway_waiting: VecDeque::new(),
         };
         self.nodes.insert(id, node);
         if let Some(process) = self.processes.get_mut(&owner) {
@@ -671,6 +681,12 @@ impl Broker {
 
     /// `binder_transaction_buffer_release`: a parcel `process` was given holds nothing any more.
     pub(super) fn release(&mut self, process: ProcessId, buffer: Buffer) {
+        if let Some(state) = self.processes.get_mut(&process) {
+            state.used = state.used.saturating_sub(buffer.size);
+            if buffer.oneway {
+                state.used_oneway = state.used_oneway.saturating_sub(buffer.size);
+            }
+        }
         if let Some(target) = buffer.target {
             self.dec_node(target, true, false);
         }
@@ -697,10 +713,15 @@ impl Broker {
             let Some(node) = self.nodes.get_mut(&id) else {
                 continue;
             };
+            // The oneway calls that waited their turn for it are over, with nobody to tell.
+            for call in std::mem::take(&mut node.oneway_waiting) {
+                self.calls.remove(&call);
+            }
             if node.refs.is_empty() {
                 self.nodes.remove(&id);
                 continue;
             }
+            node.oneway_busy = false;
             node.queued = None;
             node.owner = None;
             node.local_strong = 0;
@@ -749,6 +770,21 @@ mod tests {
                     let node = self.nodes.get(id).expect("a process's node");
                     assert_eq!((node.owner, node.name.ptr), (Some(*process), *ptr));
                 }
+                // The room taken is that of the parcels delivered and of those on their way.
+                let coming = self.calls.values().filter(|call| call.to == *process);
+                let coming = coming.filter_map(|call| call.held.as_ref());
+                let (mut used, mut oneway) = (0, 0);
+                for parcel in state.buffers.values().chain(coming) {
+                    used += parcel.size;
+                    oneway += if parcel.oneway { parcel.size } else { 0 };
+                }
+                assert_eq!(
+                    (state.used, state.used_oneway),
+                    (used, oneway),
+                    "{process:?}"
+                );
+                let limit = state.receive_limit as usize;
+                assert!(used <= limit && oneway <= limit / 2, "{process:?}");
             }
             let manager = self.context_manager;
             assert!(manager.is_none_or(|id| self.owner(id).is_some()));
@@ -776,6 +812,7 @@ mod tests {
                         (node.local_strong, node.local_weak, node.queued),
                         (0, 0, None)
                     );
+                    assert!(!node.oneway_busy && node.oneway_waiting.is_empty());
                     continue;
                 };
                 let state = self.processes.get(&owner).expect("a node's owner");
@@ -800,6 +837,18 @@ mod tests {
                         }
                     }
                 }
+                // One oneway call for a node is out at a time: delivered, or next in the queue.
+                let ours = |parcel: &&Buffer| parcel.oneway && parcel.target == Some(*id);
+                let queued = state.todo.iter().filter_map(|work| match work {
+                    Work::Call(call) => self.calls.get(call)?.held.as_ref(),
+                    Work::Node { .. } => None,
+                });
+                let out = state.buffers.values().filter(ours).count() + queued.filter(ours).count();
+                assert_eq!(usize::from(node.oneway_busy), out, "{id:?}");
+                assert!(node.oneway_busy || node.oneway_waiting.is_empty(), "{id:?}");
+                let known =
+                    |call: &u64| self.calls.get(call).is_some_and(|call| call.from.is_none());
+                assert!(node.oneway_waiting.iter().all(known), "{id:?}");
                 let place = u32::from(manager == Some(*id));
                 assert_eq!(
                     node.local_strong,
@@ -1476,10 +1525,9 @@ mod tests {
         let fits = Parcel::default()
             .bytes(&vec![0u8; (1 << 20) - 24 - 8])
             .binder(0x100);
-        assert_eq!(
-            w.net.call_with(w.caller, 0, 1, &fits)[0].0,
-            To::Thread(w.hub)
-        );
+        let delivered = w.net.call_with(w.caller, 0, 1, &fits);
+        let call = frames_to(&delivered, w.hub).pop().expect("a call");
+        w.net.send(w.hub, ToBroker::FreeBuffer(call.buffer()));
         let over = Parcel::default()
             .bytes(&vec![0u8; (1 << 20) - 24 - 4])
             .binder(0x200);
@@ -1552,6 +1600,7 @@ mod tests {
                         closed
                     }
                     4 | 5 => net.wait(thread),
+                    6..=8 if next(3) == 0 => net.call_with(thread, handle, 1, &parcel.oneway()),
                     6..=8 => net.call_with(thread, handle, 1, &parcel),
                     9 | 10 => net.reply_with(thread, &parcel),
                     11 if !buffers.is_empty() => {

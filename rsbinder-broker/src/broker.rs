@@ -40,6 +40,17 @@
 //!   it loses its last, as the driver counts them; a delivered parcel holds
 //!   a reference to each object in it, and to the object it was sent to,
 //!   until its receiver returns it with `BC_FREE_BUFFER`.
+//! * A oneway call is complete for its sender as soon as it is taken, names
+//!   no caller to its receiver and is on no thread's stack. Those for one
+//!   object are given one at a time, the next when the parcel of the one
+//!   before is returned (`binder_proc_transaction`, `binder_free_buf`); a
+//!   receiver that never returns a parcel, or a thread that ends with one
+//!   unread, holds up that object's oneway calls for good, as on the driver.
+//! * A process receives at most the bytes it asked for at a time, counted
+//!   from when a parcel is taken for it until it returns the parcel, each
+//!   parcel rounded as the driver sizes its buffer; oneway calls have half
+//!   of that (`binder_alloc_new_buf`). A parcel that does not fit fails its
+//!   transaction with `BR_FAILED_REPLY`.
 //!
 //! What the broker cannot see, it does not copy. The driver puts a call on
 //! a thread's stack when the thread reads it; the broker does so when it
@@ -48,9 +59,9 @@
 //! its own is refused here (`BR_FAILED_REPLY`) where the driver might take
 //! the reply.
 //!
-//! So far: oneway calls, death notifications, file descriptors and the
-//! request for more threads are each a [`Violation::Unsupported`] or taken
-//! and ignored (the looper frames, [`ToBroker::SetMaxThreads`]).
+//! So far: death notifications, file descriptors and the request for more
+//! threads are each a [`Violation::Unsupported`] or taken and ignored (the
+//! looper frames, [`ToBroker::SetMaxThreads`]).
 
 mod object;
 mod refs;
@@ -216,15 +227,19 @@ struct Process {
     waiting: VecDeque<ThreadId>,
     /// Deliveries not yet returned with [`ToBroker::FreeBuffer`], and what each holds.
     buffers: HashMap<u64, Buffer>,
+    /// The bytes of `receive_limit` taken by parcels delivered or on their way.
+    used: usize,
+    /// The part of `used` that oneway calls take: at most half the limit, as the driver has it.
+    used_oneway: usize,
     /// The process's own objects that it has sent, by the first of their two names.
     nodes: BTreeMap<u64, NodeId>,
     handles: Handles,
 }
 
-/// A synchronous call from when it is taken until it is answered or fails.
+/// A call from when it is taken until it is answered or fails; a oneway call, until given.
 struct Call {
-    /// The caller; gone when the broker has no such thread any more.
-    from: ThreadId,
+    /// The caller, gone when the broker has no such thread any more; `None` for a oneway call.
+    from: Option<ThreadId>,
     /// What the caller was handling when it made this call.
     from_parent: Option<u64>,
     to: ProcessId,
@@ -286,6 +301,8 @@ impl Broker {
                 todo: VecDeque::new(),
                 waiting: VecDeque::new(),
                 buffers: HashMap::new(),
+                used: 0,
+                used_oneway: 0,
                 nodes: BTreeMap::new(),
                 handles: Handles::default(),
             },
@@ -414,6 +431,7 @@ impl Broker {
                     .and_then(|state| state.buffers.remove(&buffer));
                 // A number the process was not given is passed over; the driver logs and goes on.
                 if let Some(buffer) = buffer {
+                    self.next_oneway(process, &buffer);
                     self.release(process, buffer);
                 }
             }
@@ -647,30 +665,78 @@ impl Broker {
 
     /// Gives `call` to `thread`, on whose stack it is from here; `false` if either is gone.
     fn deliver(&mut self, out: &mut Vec<Action>, call: u64, thread: ThreadId) -> bool {
-        let (Some(taken), Some(state)) = (self.calls.get_mut(&call), self.threads.get_mut(&thread))
-        else {
+        if !self.threads.contains_key(&thread) {
+            return false;
+        }
+        let Some(mut taken) = self.calls.remove(&call) else {
             return false;
         };
-        let data = std::mem::take(&mut taken.data);
-        let offsets = std::mem::take(&mut taken.offsets);
+        // The driver names a caller that is still there, and none for a oneway call.
+        let caller = taken.from.filter(|from| self.threads.contains_key(from));
         let incoming = Incoming {
             buffer: call,
             target: taken.target,
             code: taken.code,
             flags: taken.flags,
-            sender_pid: taken.sender.pid,
+            sender_pid: caller.map_or(0, |_| taken.sender.pid),
             sender_euid: taken.sender.euid,
-            data: &data,
-            offsets: Offsets::from_le_bytes(&offsets).unwrap_or(Offsets::EMPTY),
+            data: &taken.data,
+            offsets: Offsets::from_le_bytes(&taken.offsets).unwrap_or(Offsets::EMPTY),
             fd_count: 0,
         };
-        state.stack.push(Entry::Handling(call));
+        self.write(out, thread, FromBroker::Transaction(incoming));
         let held = taken.held.take();
-        if let (Some(process), Some(held)) = (self.processes.get_mut(&state.process), held) {
+        let state = self.threads.get_mut(&thread);
+        let process = state
+            .as_ref()
+            .and_then(|state| self.processes.get_mut(&state.process));
+        if let (Some(process), Some(held)) = (process, held) {
             process.buffers.insert(call, held);
         }
-        self.write(out, thread, FromBroker::Transaction(incoming));
+        // A oneway call is over once a thread has it; another waits on the thread's stack.
+        if let (Some(state), Some(_)) = (state, taken.from) {
+            state.stack.push(Entry::Handling(call));
+            (taken.data, taken.offsets) = (Vec::new(), Vec::new());
+            self.calls.insert(call, taken);
+        }
         true
+    }
+
+    /// `binder_free_buf`: with a oneway call's parcel returned, the next one for its node is due.
+    fn next_oneway(&mut self, process: ProcessId, returned: &Buffer) {
+        let node = returned.target.filter(|_| returned.oneway);
+        let Some(node) = node.and_then(|node| self.nodes.get_mut(&node)) else {
+            return;
+        };
+        match (
+            node.oneway_waiting.pop_front(),
+            self.processes.get_mut(&process),
+        ) {
+            (Some(call), Some(state)) => {
+                state.todo.push_back(Work::Call(call));
+                self.woken.push(process);
+            }
+            _ => node.oneway_busy = false,
+        }
+    }
+
+    /// Whether `process` has room for a parcel of `size` bytes, a oneway call's if `oneway`.
+    fn has_room(&self, process: ProcessId, size: usize, oneway: bool) -> bool {
+        self.processes.get(&process).is_some_and(|state| {
+            let limit = state.receive_limit as usize;
+            state.used.saturating_add(size) <= limit
+                && (!oneway || state.used_oneway.saturating_add(size) <= limit / 2)
+        })
+    }
+
+    /// Takes the room of a parcel on its way to `process`; `release` gives it back.
+    fn take_room(&mut self, process: ProcessId, parcel: &Buffer) {
+        if let Some(state) = self.processes.get_mut(&process) {
+            state.used += parcel.size;
+            if parcel.oneway {
+                state.used_oneway += parcel.size;
+            }
+        }
     }
 
     /// A parcel's bytes with its objects made `to`'s, and what it holds; `Ok(None)` fails its call.
@@ -690,7 +756,19 @@ impl Broker {
             .process;
         let mut data = parcel.data.to_vec();
         match self.translate(from, thread, to, &mut data, parcel.offsets) {
-            Ok(held) => Ok(Some((data, Buffer { target: None, held }))),
+            Ok(held) => {
+                let (size, oneway) = (size_of_parcel(parcel), parcel.flags & TF_ONE_WAY != 0);
+                let target = None;
+                Ok(Some((
+                    data,
+                    Buffer {
+                        target,
+                        held,
+                        size,
+                        oneway,
+                    },
+                )))
+            }
             Err(Untranslated::Refused) => Ok(None),
             Err(Untranslated::Unsupported(what)) => Err(Violation::Unsupported(what)),
         }
@@ -703,9 +781,7 @@ impl Broker {
         caller: ThreadId,
         call: Outgoing<'_>,
     ) -> Result<(), Violation> {
-        if call.flags & TF_ONE_WAY != 0 {
-            return Err(Violation::Unsupported("a oneway call"));
-        }
+        let oneway = call.flags & TF_ONE_WAY != 0;
         let state = self
             .threads
             .get(&caller)
@@ -720,24 +796,21 @@ impl Broker {
         };
         // A thread that waits on a call of its own makes no other until that one is answered.
         let from_parent = match top {
-            Some(Entry::Made(_)) => {
+            Some(Entry::Made(_)) if !oneway => {
                 self.write(out, caller, FromBroker::FailedReply);
                 return Ok(());
             }
-            Some(Entry::Handling(handling)) => Some(handling),
-            None => None,
+            Some(Entry::Handling(handling)) if !oneway => Some(handling),
+            _ => None,
         };
-        let (Some(sender), Some(limit), Some(name)) = (
+        let (Some(sender), Some(name)) = (
             self.processes.get(&from).map(|process| process.peer),
-            self.processes
-                .get(&target)
-                .map(|process| process.receive_limit),
             self.nodes.get(&node).map(|node| node.name),
         ) else {
             self.write(out, caller, FromBroker::DeadReply);
             return Ok(());
         };
-        if size_of_parcel(&call) > limit as usize {
+        if !self.has_room(target, size_of_parcel(&call), oneway) {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
@@ -747,16 +820,17 @@ impl Broker {
         };
         self.hold_target(node);
         held.target = Some(node);
+        self.take_room(target, &held);
         // The thread, up the chain of callers, that belongs to the target and waits on this chain.
         let mut waiter = None;
         let mut link = from_parent;
         while let Some(taken) = link.and_then(|id| self.calls.get(&id)) {
-            let from_target = self
-                .threads
-                .get(&taken.from)
-                .is_some_and(|state| state.process == target);
-            if from_target {
-                waiter = Some(taken.from);
+            let from_target = |from: &ThreadId| {
+                let state = self.threads.get(from);
+                state.is_some_and(|state| state.process == target)
+            };
+            if let Some(from) = taken.from.filter(from_target) {
+                waiter = Some(from);
                 break;
             }
             link = taken.from_parent;
@@ -766,7 +840,7 @@ impl Broker {
         self.calls.insert(
             id,
             Call {
-                from: caller,
+                from: (!oneway).then_some(caller),
                 from_parent,
                 to: target,
                 target: name,
@@ -778,20 +852,40 @@ impl Broker {
                 held: Some(held),
             },
         );
+        if oneway {
+            // One at a time for a node: the next is due when this one's parcel is returned.
+            let turn = self.nodes.get_mut(&node).is_some_and(|node| {
+                if node.oneway_busy {
+                    node.oneway_waiting.push_back(id);
+                }
+                !std::mem::replace(&mut node.oneway_busy, true)
+            });
+            if turn {
+                self.hand(out, id, target, None);
+            }
+            // Not put off as a call's is: nothing else will be sent to the caller for this one.
+            self.write(out, caller, FromBroker::TransactionComplete);
+            return Ok(());
+        }
         if let Some(state) = self.threads.get_mut(&caller) {
             state.stack.push(Entry::Made(id));
             state.owed.push(Owed::Complete);
         }
-        let given = match waiter.or_else(|| self.take_waiter(target)) {
-            Some(thread) => self.deliver(out, id, thread),
+        self.hand(out, id, target, waiter);
+        Ok(())
+    }
+
+    /// `binder_proc_transaction`: to `thread`, else the longest-waiting free one, else the queue.
+    fn hand(&mut self, out: &mut Vec<Action>, call: u64, to: ProcessId, thread: Option<ThreadId>) {
+        let given = match thread.or_else(|| self.take_waiter(to)) {
+            Some(thread) => self.deliver(out, call, thread),
             None => false,
         };
         if !given {
-            if let Some(process) = self.processes.get_mut(&target) {
-                process.todo.push_back(Work::Call(id));
+            if let Some(process) = self.processes.get_mut(&to) {
+                process.todo.push_back(Work::Call(call));
             }
         }
-        Ok(())
     }
 
     /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
@@ -815,33 +909,33 @@ impl Broker {
             .processes
             .get(&state.process)
             .map_or(0, |process| process.peer.euid);
-        let caller = self.calls.get(&id).map(|call| call.from);
+        let caller = self.calls.get(&id).and_then(|call| call.from);
         let caller_state = caller.and_then(|caller| self.threads.get(&caller));
         // The caller waits on something else: the reply is refused and the call stays as it is.
         if caller_state.is_some_and(|state| state.stack.last() != Some(&Entry::Made(id))) {
             self.write(out, replier, FromBroker::FailedReply);
             return Ok(());
         }
-        let to = caller_state.and_then(|state| {
-            let process = self.processes.get(&state.process)?;
-            Some((state.process, process.receive_limit))
-        });
+        let to = caller_state.map(|state| state.process);
         // The replier is told of the objects it sent before it is told its reply was taken.
-        let (Some(caller), Some((to, limit))) = (caller, to) else {
+        let (Some(caller), Some(to)) = (caller, to) else {
             self.write(out, replier, FromBroker::TransactionComplete);
             self.fail(out, id, FromBroker::DeadReply);
             return Ok(());
         };
-        let carried = if size_of_parcel(&reply) > limit as usize {
-            None
-        } else {
+        let carried = if self.has_room(to, size_of_parcel(&reply), false) {
             self.carry(replier, to, &reply)?
+        } else {
+            None
         };
         self.write(out, replier, FromBroker::TransactionComplete);
-        let Some((data, held)) = carried else {
+        let Some((data, mut held)) = carried else {
             self.fail(out, id, FromBroker::FailedReply);
             return Ok(());
         };
+        // The driver counts no reply as oneway, whatever its flags say.
+        held.oneway = false;
+        self.take_room(to, &held);
         self.calls.remove(&id);
         let buffer = self.id();
         if let Some(state) = self.threads.get_mut(&caller) {
@@ -878,10 +972,12 @@ impl Broker {
                     self.release(over.to, held);
                 }
             }
-            if let Some(state) = self.threads.get_mut(&over.from) {
-                state.stack.retain(|entry| *entry != Entry::Made(id));
-                self.write(out, over.from, refusal);
-                return;
+            if let Some(from) = over.from {
+                if let Some(state) = self.threads.get_mut(&from) {
+                    state.stack.retain(|entry| *entry != Entry::Made(id));
+                    self.write(out, from, refusal);
+                    return;
+                }
             }
             link = over.from_parent;
         }
@@ -904,12 +1000,11 @@ impl Broker {
     }
 }
 
-/// What a parcel takes of its receiver's limit: the driver's buffer holds data and offsets.
+/// `sanitized_size`: the room a parcel takes, its data and offsets, 8 bytes at least.
 fn size_of_parcel(parcel: &Outgoing<'_>) -> usize {
-    parcel
-        .data
-        .len()
-        .saturating_add(parcel.offsets.as_le_bytes().len())
+    let data = parcel.data.len().next_multiple_of(8);
+    data.saturating_add(parcel.offsets.as_le_bytes().len())
+        .max(8)
 }
 
 #[cfg(test)]
@@ -1001,9 +1096,16 @@ mod tests {
     pub(super) struct Parcel {
         pub(super) data: Vec<u8>,
         pub(super) offsets: Vec<u8>,
+        flags: u32,
     }
 
     impl Parcel {
+        /// Sent with `TF_ONE_WAY`.
+        pub(super) fn oneway(mut self) -> Self {
+            self.flags |= TF_ONE_WAY;
+            self
+        }
+
         pub(super) fn bytes(mut self, bytes: &[u8]) -> Self {
             self.data.extend_from_slice(bytes);
             self
@@ -1041,7 +1143,7 @@ mod tests {
             Outgoing {
                 handle,
                 code,
-                flags: 0,
+                flags: self.flags,
                 data: &self.data,
                 offsets: Offsets::from_le_bytes(&self.offsets).expect("offsets of 8 bytes"),
                 fd_count: 0,
@@ -1121,11 +1223,22 @@ mod tests {
         }
 
         pub(super) fn join(&mut self, pid: i32, euid: u32, local: bool) -> ProcessId {
+            self.join_with(pid, euid, local, 1 << 20)
+        }
+
+        /// A process that receives `receive_limit` bytes.
+        pub(super) fn join_with(
+            &mut self,
+            pid: i32,
+            euid: u32,
+            local: bool,
+            receive_limit: u32,
+        ) -> ProcessId {
             let process = self.broker.connect(Peer { pid, euid }, local);
             let mut out = Vec::new();
             let hello = ToBroker::Hello {
                 version: VERSION,
-                receive_limit: 1 << 20,
+                receive_limit,
             };
             assert_eq!(
                 self.broker.process_frame(process, hello, &mut out),
@@ -1133,7 +1246,7 @@ mod tests {
             );
             assert_eq!(
                 self.seen(out),
-                [(To::Process(process), vec![Got::HelloOk(1 << 20)])]
+                [(To::Process(process), vec![Got::HelloOk(receive_limit)])]
             );
             process
         }
@@ -1710,9 +1823,20 @@ mod tests {
         let caller = net.thread(client);
         net.call(caller, 0, 2, b"");
         assert_eq!(net.close_process(client), [(To::Closed(caller), vec![])]);
+        // A call whose caller is gone names none, as the driver's `t->from` is cleared.
         let offered = net.wait(serving);
+        assert_eq!(offered.len(), 1);
         assert!(
-            matches!(&offered[..], [(To::Thread(t), got)] if *t == serving && matches!(got[..], [Got::Call { code: 2, .. }]))
+            matches!(
+                offered[0].1[..],
+                [Got::Call {
+                    code: 2,
+                    pid: 0,
+                    euid: 1000,
+                    ..
+                }]
+            ),
+            "{offered:?}"
         );
         assert_eq!(
             net.reply(serving, b""),
@@ -1842,24 +1966,245 @@ mod tests {
         net.assert_at_rest();
     }
 
+    /// A oneway call: its sender is told at once, and its receiver has no caller to answer.
+    #[test]
+    fn a_oneway_call_is_complete_at_once_and_names_no_caller() {
+        let mut net = Net::default();
+        let (manager, serving) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        net.wait(serving);
+
+        let sent = net.call_with(caller, 0, 7, &Parcel::default().bytes(b"note").oneway());
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].0, To::Thread(serving), "the receiver first");
+        let call = sent[0].1[0].clone();
+        assert!(
+            matches!(
+                call,
+                Got::Call {
+                    code: 7,
+                    pid: 0,
+                    euid: 1000,
+                    ..
+                }
+            ),
+            "{call:?}"
+        );
+        assert_eq!(sent[1], (To::Thread(caller), vec![Got::Complete]));
+        net.assert_at_rest();
+        // Nothing to answer, and nothing in the way of the thread's next call.
+        assert_eq!(
+            net.reply(serving, b""),
+            [(To::Thread(serving), vec![Got::Failed])]
+        );
+        net.wait(serving);
+        assert_eq!(net.call(caller, 0, 8, b"")[0].0, To::Thread(serving));
+        // A thread that waits for an answer may still send one; the first completion is the call's.
+        assert_eq!(
+            net.call_with(caller, 0, 10, &Parcel::default().oneway()),
+            [(To::Thread(caller), vec![Got::Complete, Got::Complete])]
+        );
+        let answered = net.reply(serving, b"");
+        assert!(matches!(
+            frames_to(&answered, caller)[..],
+            [Got::Reply { .. }]
+        ));
+        net.absorb(&answered);
+        // The parcel is the receiver's to return like any other.
+        assert!(net.broker.processes[&manager]
+            .buffers
+            .contains_key(&call.buffer()));
+
+        // An object in it is told of ahead of the completion. Nobody reads: the call is queued.
+        let noted = net.call_with(caller, 0, 9, &Parcel::default().binder(0x100).oneway());
+        let told = vec![
+            Got::IncRefs(name(0x100)),
+            Got::Acquire(name(0x100)),
+            Got::Complete,
+        ];
+        assert_eq!(noted, [(To::Thread(caller), told)]);
+    }
+
+    /// Oneway calls to one object go one at a time, the next when the last one's parcel is back.
+    #[test]
+    fn oneway_calls_to_one_object_go_one_at_a_time() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let server = net.join(20, 1020, false);
+        let client = net.join(30, 1030, false);
+        let (first, second) = (net.thread(server), net.thread(server));
+        let (caller, other) = (net.thread(client), net.thread(client));
+        let one = net.introduce(hub, first, 0x100, caller);
+        let two = net.introduce(hub, first, 0x200, caller);
+        net.wait(first);
+        net.wait(second);
+
+        let note = |code: u8| Parcel::default().bytes(&[code]).oneway();
+        let a = net.call_with(caller, one, 1, &note(1));
+        assert_eq!(a[0].0, To::Thread(first));
+        // `second` waits, and still the next two are kept back.
+        for code in [2, 3] {
+            assert_eq!(
+                net.call_with(caller, one, code.into(), &note(code)),
+                [(To::Thread(caller), vec![Got::Complete])]
+            );
+        }
+        // Another object's oneway call, and a call that waits for its answer, go through.
+        let elsewhere = net.call_with(caller, two, 4, &note(4));
+        assert_eq!(elsewhere[0].0, To::Thread(second));
+        net.wait(second);
+        assert_eq!(net.call(other, one, 5, b"")[0].0, To::Thread(second));
+
+        // With the first parcel back the second call is due, for whichever thread reads next.
+        assert_eq!(
+            net.send(first, ToBroker::FreeBuffer(a[0].1[0].buffer())),
+            []
+        );
+        let b = net.wait(first);
+        assert!(
+            matches!(
+                b[0].1[..],
+                [Got::Call {
+                    code: 2,
+                    pid: 0,
+                    ..
+                }]
+            ),
+            "{b:?}"
+        );
+        // Read again before returning it: the third still waits.
+        assert_eq!(net.wait(first), []);
+        let c = net.send(second, ToBroker::FreeBuffer(b[0].1[0].buffer()));
+        assert!(
+            matches!(&c[..], [(To::Thread(t), got)] if *t == first && matches!(got[..], [Got::Call { code: 3, .. }])),
+            "{c:?}"
+        );
+        // The last one back, the object is free for the next at once.
+        net.send(first, ToBroker::FreeBuffer(c[0].1[0].buffer()));
+        net.wait(first);
+        assert_eq!(
+            net.call_with(caller, one, 6, &note(6))[0].0,
+            To::Thread(first)
+        );
+    }
+
+    /// A process that ends with oneway calls delivered, queued and kept back: nobody is told.
+    #[test]
+    fn oneway_calls_end_with_their_target_and_tell_nobody() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let server = net.join(20, 1020, false);
+        let client = net.join(30, 1030, false);
+        let (serving, caller) = (net.thread(server), net.thread(client));
+        let one = net.introduce(hub, serving, 0x100, caller);
+        let two = net.introduce(hub, serving, 0x200, caller);
+        net.wait(serving);
+        let note = Parcel::default().binder(0x900).oneway();
+        net.call_with(caller, one, 1, &note);
+        net.call_with(caller, one, 2, &note);
+        net.call_with(caller, two, 3, &note);
+        assert_eq!(net.broker.calls.len(), 2, "one kept back, one queued");
+
+        assert_eq!(net.close_process(server), [(To::Closed(serving), vec![])]);
+        assert!(net.broker.calls.is_empty());
+        net.assert_at_rest();
+    }
+
+    /// A parcel takes room from when it is taken until it is returned; oneway calls have half.
+    #[test]
+    fn parcels_take_room_until_they_are_returned() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let small = net.join_with(20, 1020, false, 4096);
+        let client = net.join(30, 1030, false);
+        let serving = net.thread(small);
+        let threads: Vec<ThreadId> = (0..6).map(|_| net.thread(client)).collect();
+        let handle = net.introduce(hub, serving, 0x100, threads[0]);
+        let used = |net: &Net| {
+            let state = &net.broker.processes[&small];
+            (state.used, state.used_oneway)
+        };
+        assert_eq!(used(&net), (0, 0));
+
+        // Nobody reads: three calls of a kilobyte wait, and count.
+        let kilobyte = Parcel::default().bytes(&[0; 1024]);
+        for thread in &threads[..3] {
+            assert_eq!(net.call_with(*thread, handle, 1, &kilobyte), []);
+        }
+        assert_eq!(used(&net), (3072, 0));
+        // Oneway calls have 2048 bytes: one more kilobyte fits them and fills the whole.
+        let note = kilobyte.clone().oneway();
+        assert_eq!(
+            net.call_with(threads[3], handle, 2, &note),
+            [(To::Thread(threads[3]), vec![Got::Complete])]
+        );
+        assert_eq!(used(&net), (4096, 1024));
+        for full in [&note, &kilobyte, &Parcel::default()] {
+            assert_eq!(
+                net.call_with(threads[4], handle, 3, full),
+                [(To::Thread(threads[4]), vec![Got::Failed])]
+            );
+        }
+
+        // A parcel delivered still counts; returned, it makes room.
+        let first = net.wait(serving);
+        assert_eq!(used(&net), (4096, 1024));
+        net.send(serving, ToBroker::FreeBuffer(first[0].1[0].buffer()));
+        assert_eq!(used(&net), (3072, 1024));
+        // For a oneway call of a kilobyte, which fills its half: a second does not fit there.
+        assert_eq!(
+            net.call_with(threads[4], handle, 4, &note)[0].1,
+            [Got::Complete]
+        );
+        assert_eq!(used(&net), (4096, 2048));
+        net.reply(serving, b"");
+        for thread in [threads[1], threads[2]] {
+            let next = net.wait(serving);
+            assert!(matches!(next[0].1[..], [Got::Call { code: 1, .. }]));
+            net.send(serving, ToBroker::FreeBuffer(next[0].1[0].buffer()));
+            net.reply(serving, b"");
+            let _ = thread;
+        }
+        assert_eq!(used(&net), (2048, 2048));
+        assert_eq!(
+            net.call_with(threads[5], handle, 5, &note),
+            [(To::Thread(threads[5]), vec![Got::Failed])],
+            "half the room is free, and none of the oneway half"
+        );
+        // An empty parcel takes 8 bytes, and one of 9 bytes 16, as the driver sizes them.
+        assert_eq!(net.call(threads[5], handle, 6, b""), []);
+        assert_eq!(used(&net), (2056, 2048));
+        net.close_thread(threads[5]);
+        let nine = net.thread(client);
+        assert_eq!(net.call(nine, handle, 7, &[0; 9]), []);
+        assert_eq!(used(&net), (2072, 2048));
+
+        // A reply takes room of its caller in the same way.
+        let tight = net.join_with(40, 1040, false, 4096);
+        let asking = net.thread(tight);
+        net.wait(hub);
+        net.call(asking, 0, 1, b"");
+        let answered = net.reply(hub, &[0; 4096]);
+        assert!(matches!(
+            frames_to(&answered, asking)[..],
+            [Got::Complete, Got::Reply { .. }]
+        ));
+        assert_eq!(net.broker.processes[&tight].used, 4096);
+        net.wait(hub);
+        net.call(asking, 0, 2, b"");
+        assert_eq!(
+            frames_to(&net.reply(hub, b""), asking),
+            [Got::Complete, Got::Failed],
+            "the first reply was not returned"
+        );
+    }
+
     #[test]
     fn what_is_not_done_yet_is_a_violation_and_not_a_guess() {
         let mut net = Net::default();
         let (_manager, serving) = net.manager();
         let mut out = Vec::new();
-        let oneway = Outgoing {
-            handle: 0,
-            code: 1,
-            flags: TF_ONE_WAY,
-            data: b"",
-            offsets: Offsets::EMPTY,
-            fd_count: 0,
-        };
-        assert!(matches!(
-            net.broker
-                .thread_frame(serving, ToBroker::Transaction(oneway), &mut out),
-            Err(Violation::Unsupported(_))
-        ));
         let client = net.join(4242, 1000, false);
         let caller = net.thread(client);
         let descriptor = Parcel::default().object(Object::Fd);
