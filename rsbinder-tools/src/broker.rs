@@ -103,32 +103,50 @@ pub fn bind(path: &Path, access: Access) -> io::Result<UnixListener> {
 /// to it, the one `ProcessState::init_on_broker` takes.
 ///
 /// That connection is the only one the broker lets become the context
-/// manager. `ended` runs on the broker's thread if serving fails; the
-/// process cannot serve binder after that.
+/// manager. The broker's sockets are read and written by `threads` threads
+/// (at least one), each connection by one of them. `ended` runs on the first
+/// of them whose serving fails; the process cannot serve binder after that.
 ///
 /// # Errors
 ///
-/// Whatever creating the socket pair or the thread returns.
+/// Whatever creating the socket pairs or the threads returns.
 pub fn start(
     listener: UnixListener,
+    threads: usize,
     ended: impl FnOnce(io::Error) + Send + 'static,
 ) -> io::Result<UnixStream> {
     use rsbinder_broker::server::{peer_credentials, this_process, Server};
+    use std::sync::{Arc, Mutex};
 
-    let mut server = Server::new(peer_credentials);
-    server.listen(listener)?;
+    let mut first = Server::new(peer_credentials)?;
+    let mut servers = Vec::new();
+    for _ in 1..threads {
+        servers.push(first.another()?);
+    }
+    first.listen(listener)?;
     let (mine, theirs) = UnixStream::pair()?;
-    server.adopt(theirs, this_process(), true);
-    std::thread::Builder::new()
-        .name("rsb_hub:broker".to_owned())
-        .spawn(move || loop {
-            if let Err(e) = server.turn(None) {
-                ended(e);
-                return;
-            }
-        })?;
+    first.adopt(theirs, this_process(), true);
+    servers.push(first);
+    let ended = Arc::new(Mutex::new(Some(ended)));
+    for mut server in servers {
+        let ended = Arc::clone(&ended);
+        std::thread::Builder::new()
+            .name("rsb_hub:broker".to_owned())
+            .spawn(move || loop {
+                if let Err(e) = server.turn(None) {
+                    let ended = ended.lock().ok().and_then(|mut ended| ended.take());
+                    if let Some(ended) = ended {
+                        ended(e);
+                    }
+                    return;
+                }
+            })?;
+    }
     Ok(mine)
 }
+
+/// How many threads [`start`] is given when nothing says: one.
+pub const DEFAULT_THREADS: usize = 1;
 
 #[cfg(test)]
 mod tests {

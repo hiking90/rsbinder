@@ -239,7 +239,9 @@ peers; peers of either release still subscribe to each other.
     place of a binder device; `--socket-mode`, `--socket-owner` and
     `--socket-group` decide who may connect, as `rsb_device`'s `--mode`,
     `--owner` and `--group` do for a device node (default `0600`).
-    `rsb_service --socket[=PATH]` reaches it.
+    `--socket-threads N` spreads the reading and writing of the broker's
+    sockets over N threads (default 1); what the broker decides stays behind
+    one lock. `rsb_service --socket[=PATH]` reaches it.
   - `DEFAULT_BROKER_PATH` (`/var/run/rsbinder/broker`) is where both look
     without a path, and where `ProcessState::init_default` goes on a
     machine with no binder device. A device that exists is always the

@@ -2175,6 +2175,14 @@ fn socket_args(command: clap::Command) -> clap::Command {
                 .requires("socket")
                 .help("Group name or numeric gid to own the socket (default: unchanged)"),
         )
+        .arg(
+            clap::Arg::new("socket-threads")
+                .long("socket-threads")
+                .value_name("N")
+                .requires("socket")
+                .value_parser(clap::value_parser!(u16).range(1..=64))
+                .help("Threads that read and write the broker's sockets (default: 1)"),
+        )
 }
 
 /// `--socket` and who may connect to it, read as `rsb_device` reads its own three.
@@ -2204,9 +2212,9 @@ fn requested_socket(
 
 /// Starts the broker on `listener` and makes this process a process of it.
 #[cfg(feature = "broker")]
-fn serve_socket(listener: std::os::unix::net::UnixListener, path: &str) {
+fn serve_socket(listener: std::os::unix::net::UnixListener, path: &str, threads: usize) {
     let ended = |e| fail(format_args!("rsb_hub: the broker ended: {e}"));
-    let stream = rsbinder_tools::broker::start(listener, ended).unwrap_or_else(|e| {
+    let stream = rsbinder_tools::broker::start(listener, threads, ended).unwrap_or_else(|e| {
         fail(format_args!(
             "rsb_hub: cannot start the broker on {path}: {e}"
         ))
@@ -2394,7 +2402,9 @@ fn main() {
     #[cfg(feature = "broker")]
     if let Some(listener) = listener {
         log::info!("Starting rsb_hub with a broker on {binder_path}");
-        serve_socket(listener, &binder_path);
+        let threads = matches.get_one::<u16>("socket-threads");
+        let threads = threads.map_or(rsbinder_tools::broker::DEFAULT_THREADS, |n| usize::from(*n));
+        serve_socket(listener, &binder_path, threads);
     }
     #[cfg(not(feature = "broker"))]
     let on_socket = false;

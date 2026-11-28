@@ -31,17 +31,21 @@ callers=${CALLERS:-1 2 4 8 16}
 # seconds on either path, so a share is known to a percent or two.
 count=${COUNT:-100000}
 
-# thread_ticks PID NAME: user and system ticks of the thread called NAME.
+# The broker's I/O threads (`rsb_hub --socket-threads`). The share printed is the sum over
+# them: N threads can reach N times 100%.
+threads=${BROKER_THREADS:-1}
+
+# thread_ticks PID NAME: user and system ticks of the threads called NAME, summed.
 thread_ticks() {
-    local t
+    local t user=0 system=0 u s
     for t in /proc/"$1"/task/*; do
         if [ "$(cat "$t/comm" 2>/dev/null)" = "$2" ]; then
             # Fields 14 and 15, after a comm that may hold spaces.
-            sed 's/^.*) //' "$t/stat" | awk '{ print $12, $13 }'
-            return
+            read -r u s <<< "$(sed 's/^.*) //' "$t/stat" | awk '{ print $12, $13 }')"
+            user=$((user + u)) system=$((system + s))
         fi
     done
-    echo "0 0"
+    echo "$user $system"
 }
 
 # rows PATH HUB_PID CSV CPU: the B7 rows of one path, and the hub's threads beside each.
@@ -76,7 +80,8 @@ if [ "${1:-}" = --inside ]; then
     csv=$2 cpu=$3
     if [ -e /dev/binderfs ]; then mount -t tmpfs none /dev/binderfs; fi
     mount -t tmpfs none /run
-    "$hub" --socket --socket-mode 0666 --insecure-allow-all > /dev/null 2>&1 &
+    "$hub" --socket --socket-mode 0666 --socket-threads "$threads" --insecure-allow-all \
+        > /dev/null 2>&1 &
     hub_pid=$!
     trap 'kill "$hub_pid" 2>/dev/null || true' EXIT
     for _ in $(seq 1 50); do [ -S /var/run/rsbinder/broker ] && break; sleep 0.1; done
@@ -102,7 +107,7 @@ out=$root/plans/21-broker-bench/$(date +%Y%m%d-%H%M%S)-broker
 mkdir -p "$out"
 {
     echo "date: $(date -Is)"
-    echo "set: broker, repeats: $repeats, callers: $callers"
+    echo "set: broker, repeats: $repeats, callers: $callers, broker I/O threads: $threads"
     echo "git: $(git -C "$root" rev-parse --short HEAD) on $(git -C "$root" branch --show-current)," \
         "$(git -C "$root" status --short | wc -l) changed paths"
     echo "kernel: $(uname -r)"
@@ -121,13 +126,16 @@ for r in $(seq 1 "$repeats"); do
     cpu=$out/cpu-$r.txt
     "$bin" header > "$csv"
 
-    "$hub" --insecure-allow-all > /dev/null 2>&1 &
-    hub_pid=$!
-    sleep 1
-    kill -0 "$hub_pid" 2>/dev/null || { echo "broker.sh: the kernel-path hub did not start" >&2; exit 1; }
-    rows kernel "$hub_pid" "$csv" "$cpu"
-    kill "$hub_pid"
-    wait "$hub_pid" 2>/dev/null || true
+    # SKIP_KERNEL=1: the broker's rows alone, to compare its own settings.
+    if [ "${SKIP_KERNEL:-0}" != 1 ]; then
+        "$hub" --insecure-allow-all > /dev/null 2>&1 &
+        hub_pid=$!
+        sleep 1
+        kill -0 "$hub_pid" 2>/dev/null || { echo "broker.sh: the kernel-path hub did not start" >&2; exit 1; }
+        rows kernel "$hub_pid" "$csv" "$cpu"
+        kill "$hub_pid"
+        wait "$hub_pid" 2>/dev/null || true
+    fi
 
     unshare -Urm "$0" --inside "$csv" "$cpu"
 done

@@ -42,6 +42,7 @@ process that cannot connect to the socket cannot speak binder to this hub.
 | `--socket-mode MODE` | octal permission bits of the socket | `0600`, the owner only |
 | `--socket-owner USER` | user name or uid to own it | unchanged |
 | `--socket-group GROUP` | group name or gid to own it | unchanged |
+| `--socket-threads N` | threads that read and write the broker's sockets | `1` |
 
 The hub's own access control is the same as on a device: the broker reads each
 peer's uid and pid from its socket, and the hub's policy is checked against
@@ -80,10 +81,12 @@ as it does when a device is missing.
   `join_thread_pool` returns an error. Restart the services with the hub, as
   an init system does. A handle does not outlive the hub, where on a device it
   outlives a restarted service manager.
-- **A call crosses two sockets** instead of one `ioctl`, and all of them pass
-  through the broker's one thread. A 64-byte call through a user-space relay
-  measured 14 µs against 10 µs on the driver, on one machine. Many processes
-  calling at once share that one thread.
+- **A call crosses two sockets** instead of one `ioctl`. On one machine a
+  64-byte call and its reply took 19 µs against 10 µs on the driver. With one
+  I/O thread, the default, every call passes through that thread, and callers
+  at once shared about 110,000 calls a second between them, however many
+  they were. `--socket-threads 4` raised that to about 200,000 with eight
+  callers, at more CPU time a call; the driver did 480,000 there.
 - **These are not there**, and `TransportCaps` says so by leaving
   `KERNEL_KNOBS` out: freezing and freeze notifications, extended errors, the
   oneway spam report, SELinux contexts, and scheduler priority inheritance.

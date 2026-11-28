@@ -112,7 +112,12 @@ fn echo(target: &SIBinder, text: &str) -> Result<(String, i32, u32)> {
 /// The manager's process: a broker on `path`, and this process its context manager.
 fn manager(path: &Path) -> ! {
     let _ = std::fs::remove_file(path);
-    let mut server = Server::new(peer_credentials);
+    let mut server = Server::new(peer_credentials).expect("a server");
+    // A second I/O thread: the threads' connections are spread over the two.
+    let mut second = server.another().expect("a second I/O thread");
+    std::thread::spawn(move || loop {
+        second.turn(None).expect("a turn of the broker");
+    });
     server
         .listen(UnixListener::bind(path).expect("the socket path"))
         .expect("listening");

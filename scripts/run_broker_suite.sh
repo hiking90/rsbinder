@@ -29,6 +29,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 LOG_DIR=${LOG_DIR:-target/broker-suite}
+# The broker's I/O threads (`rsb_hub --socket-threads`): BROKER_THREADS=4 runs everything on four.
+SOCKET=(--socket --socket-mode 0666 --socket-threads "${BROKER_THREADS:-1}")
 SKIP=(--skip test_vintf_parcelable_holder_cannot_contain_unstable_parcelable
       --skip test_vintf_parcelable_holder_cannot_contain_not_vintf_parcelable
       --skip test_versioned_unknown_union_field_triggers_error)
@@ -114,7 +116,7 @@ step() {
     fi
 }
 
-RUST_LOG=info target/debug/rsb_hub --socket --socket-mode 0666 "${HUB_ACCESS[@]}" \
+RUST_LOG=info target/debug/rsb_hub "${SOCKET[@]}" "${HUB_ACCESS[@]}" \
     > "$LOG_DIR/rsb_hub.log" 2>&1 &
 HUB_PID=$!
 bash scripts/ci_wait_hub_ready.sh "$LOG_DIR/rsb_hub.log" "$HUB_PID" || exit 1
@@ -163,7 +165,7 @@ if $LINUX; then
     HUB_PID=
     for ac in pipe cancel observer work_source mmap_size stream; do
         log="$LOG_DIR/ac_$ac.log"
-        if RSB_HUB_ARGS="--socket --socket-mode 0666" bash "tests/scripts/run_${ac}_ac.sh" \
+        if RSB_HUB_ARGS="${SOCKET[*]}" bash "tests/scripts/run_${ac}_ac.sh" \
             > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then
             PASS=$((PASS + 1))
             printf '  PASS  run_%s_ac.sh (%s checks)\n' "$ac" "$(grep -c 'PASS' "$log")"
