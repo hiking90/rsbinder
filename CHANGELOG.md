@@ -425,6 +425,11 @@ peers; peers of either release still subscribe to each other.
 - `rsb_hub`'s dump has more lines (`uptime:`, `last reload:`,
   `refused lookups:`, `age=`, the `declared` section); a script that reads
   it by line number has to read it by key.
+- `rsbinder`, `rsbinder-topic` and `rsbinder-tools` compile for FreeBSD
+  (`cargo check --target x86_64-unknown-freebsd`, with `rpc`). Nothing has
+  been run there, and `rpc-vsock` does not build for it: FreeBSD has no
+  `AF_VSOCK`. `rsproperties` is a dependency on Android only, the one target
+  that reads the SDK version through it, so no other build compiles it.
 
 ### Fixed
 

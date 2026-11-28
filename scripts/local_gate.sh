@@ -221,6 +221,12 @@ tier_hermetic() {
     run "clippy (workspace, all features)" cargo clippy --all-targets --all-features -- -D warnings
     run "clippy (rsbinder, no default features)" cargo clippy -p rsbinder --lib --no-default-features
     run "clippy (rsbinder-topic, no default features)" cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
+    if rustup target list --installed 2>/dev/null | grep -qx x86_64-unknown-freebsd; then
+        run "FreeBSD check" cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p rsbinder-tools
+    else
+        skip "FreeBSD check" "rustup target add x86_64-unknown-freebsd"
+    fi
     run "rustdoc (all features)" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
     run "rustdoc (default features)" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     if toolchain 1.86; then

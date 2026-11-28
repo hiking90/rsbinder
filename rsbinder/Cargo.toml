@@ -108,7 +108,6 @@ log = { workspace = true }
 pretty_hex = { workspace = true }
 async-trait = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-rsproperties.workspace = true
 # Plan 12: the Fast Message Queue core. Binder-free, so it is a separate
 # crate this one builds on; the ashmem detection the shared-memory code
 # needs lives there so the two cannot drift. On every target, so that
@@ -155,6 +154,11 @@ libc = { workspace = true }
 # rustix omits the SCHED_* constants.
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }
+
+# Read only for `ro.build.version.sdk` (`get_android_sdk_version`), and it does not build on
+# every unix (FreeBSD has no `fsetxattr` in rustix), so no other target carries it.
+[target.'cfg(target_os = "android")'.dependencies]
+rsproperties.workspace = true
 
 [build-dependencies]
 # No `features = ["async"]` here. Cargo unifies features across the whole

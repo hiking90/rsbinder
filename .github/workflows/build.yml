@@ -149,6 +149,14 @@ jobs:
       - name: Run clippy (rsbinder-topic, no default features)
         # The sync-only build and its tests: `tokio` is the crate's one default feature.
         run: cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
+      - name: Check the FreeBSD build
+        # There is no FreeBSD runner, and `cargo check` needs none: it links nothing, so the
+        # target's `rust-std` is enough. `rpc-vsock` is left out (FreeBSD has no `AF_VSOCK`)
+        # and so is `rpc-tls` (`ring` compiles C, which needs a FreeBSD sysroot).
+        run: |
+          rustup target add x86_64-unknown-freebsd
+          cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p rsbinder-tools
       - name: Check rustdoc
         # docs.rs builds `rsbinder` with `all-features`, so a link that only
         # resolves with `rpc` on still ships — but anyone running `cargo doc`

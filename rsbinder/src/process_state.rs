@@ -706,6 +706,13 @@ const DEFAULT_ENABLE_ONEWAY_SPAM_DETECTION: u32 = 1;
 /// and got 4.
 pub const MAX_BINDER_MMAP_SIZE: usize = 4 * 1024 * 1024;
 
+/// The receive mapping's flags; `MAP_NORESERVE` only where the binder driver exists.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags =
+    rustix::mm::MapFlags::PRIVATE.union(rustix::mm::MapFlags::NORESERVE);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags = rustix::mm::MapFlags::PRIVATE;
+
 struct MemoryMap {
     ptr: *mut c_void,
     size: usize,
@@ -848,7 +855,7 @@ impl ProcessState {
                 std::ptr::null_mut(),
                 vm_size,
                 rustix::mm::ProtFlags::READ,
-                rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::NORESERVE,
+                RECEIVE_MAP_FLAGS,
                 &driver,
                 0,
             )

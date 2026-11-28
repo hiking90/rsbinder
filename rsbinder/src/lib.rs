@@ -270,6 +270,7 @@ pub mod bridge;
 mod command_stream;
 // Error types; private, `Result` and `StatusCode` are re-exported at the crate root.
 mod error;
+mod host_errno;
 // Death recipients of every proxy, and the per-handle kernel registration behind them.
 mod death;
 // Dump writer thread; the crate-root re-export is the public path.
