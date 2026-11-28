@@ -63,9 +63,13 @@
 //!   handle for ends (`BR_DEAD_BINDER`), answers that it has seen it, and
 //!   can take the request back; the rules are in the `death` module.
 //!
-//! So far: file descriptors are a [`Violation::Unsupported`], and the
-//! request for more threads is not made ([`ToBroker::SetMaxThreads`] is
-//! taken and ignored).
+//! * A process is asked for one more thread (`BR_SPAWN_LOOPER`) at the end
+//!   of what a looper of its is sent, when that leaves no thread of the
+//!   process waiting, no such request is out and fewer threads have
+//!   registered for one than [`ToBroker::SetMaxThreads`] allowed
+//!   (`binder_thread_read`). The request goes first in what is sent.
+//!
+//! So far: file descriptors are a [`Violation::Unsupported`].
 
 mod death;
 mod object;
@@ -243,6 +247,12 @@ struct Process {
     used: usize,
     /// The part of `used` that oneway calls take: at most half the limit, as the driver has it.
     used_oneway: usize,
+    /// `BINDER_SET_MAX_THREADS`: how many threads the process may be asked to start.
+    max_threads: u32,
+    /// A `BR_SPAWN_LOOPER` is out and no thread has registered for it yet: 0 or 1.
+    requested: u32,
+    /// The threads that registered after being asked for.
+    started: u32,
     /// The process's own objects that it has sent, by the first of their two names.
     nodes: BTreeMap<u64, NodeId>,
     handles: Handles,
@@ -317,6 +327,9 @@ impl Broker {
                 buffers: HashMap::new(),
                 used: 0,
                 used_oneway: 0,
+                max_threads: 0,
+                requested: 0,
+                started: 0,
                 nodes: BTreeMap::new(),
                 handles: Handles::default(),
             },
@@ -380,7 +393,10 @@ impl Broker {
             return Err(Violation::HelloExpected);
         }
         let answer = match frame {
-            ToBroker::SetMaxThreads(_) => None,
+            ToBroker::SetMaxThreads(max) => {
+                state.max_threads = max;
+                None
+            }
             ToBroker::AddThread => {
                 let thread = ThreadId(self.id());
                 self.processes
@@ -500,8 +516,19 @@ impl Broker {
             .ok_or(Violation::UnknownConnection)?;
         let process = state.process;
         match frame {
-            ToBroker::EnterLooper | ToBroker::RegisterLooper => {
+            ToBroker::EnterLooper => {
                 state.looper = true;
+                Ok(())
+            }
+            ToBroker::RegisterLooper => {
+                state.looper = true;
+                // One that nobody asked for is a looper all the same, as on the driver.
+                if let Some(process) = self.processes.get_mut(&process) {
+                    if process.requested > 0 {
+                        process.requested -= 1;
+                        process.started += 1;
+                    }
+                }
                 Ok(())
             }
             ToBroker::ExitLooper => Ok(()),
@@ -635,9 +662,19 @@ impl Broker {
             return;
         };
         state.sent += sent;
-        if std::mem::take(&mut state.reading) {
-            if let Some(process) = self.processes.get_mut(&state.process) {
+        let was_reading = std::mem::take(&mut state.reading);
+        if let Some(process) = self.processes.get_mut(&state.process) {
+            if was_reading {
                 process.waiting.retain(|other| *other != thread);
+            }
+            // The end of `binder_thread_read`: a looper that leaves nobody waiting asks for one.
+            let short = process.waiting.is_empty() && process.started < process.max_threads;
+            if state.looper && process.requested == 0 && short {
+                process.requested = 1;
+                state.sent += 1;
+                let rest = std::mem::take(&mut frames);
+                put(&mut frames, FromBroker::SpawnLooper);
+                frames.extend_from_slice(&rest);
             }
         }
         out.push(Action::ToThread { thread, frames });
@@ -1090,6 +1127,8 @@ mod tests {
         DeadBinder(u64),
         /// `BR_CLEAR_DEATH_NOTIFICATION_DONE`, with its cookie.
         ClearDone(u64),
+        /// `BR_SPAWN_LOOPER`.
+        Spawn,
     }
 
     impl Got {
@@ -1234,6 +1273,7 @@ mod tests {
                 FromBroker::Acquire(node) => Got::Acquire(node),
                 FromBroker::Release(node) => Got::Release(node),
                 FromBroker::DecRefs(node) => Got::DecRefs(node),
+                FromBroker::SpawnLooper => Got::Spawn,
                 FromBroker::DeadBinder { cookie } => Got::DeadBinder(cookie),
                 FromBroker::ClearDeathNotificationDone { cookie } => Got::ClearDone(cookie),
                 other => panic!("unexpected {other:?}"),
@@ -2270,8 +2310,87 @@ mod tests {
             Err(Violation::Unsupported(_))
         ));
         assert!(out.is_empty());
-        // The looper frames are taken; the request for threads is not made yet.
-        assert_eq!(net.send(serving, ToBroker::EnterLooper), []);
         assert_eq!(net.send(serving, ToBroker::ExitLooper), []);
+    }
+
+    /// A looper given work that leaves nobody waiting is asked for a thread: one request at a time.
+    #[test]
+    fn a_process_is_asked_for_a_thread_when_none_is_left_waiting() {
+        let mut net = Net::default();
+        let (manager, first) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let callers: Vec<ThreadId> = (0..5).map(|_| net.thread(client)).collect();
+        let allow = |net: &mut Net, max: u32| {
+            let mut out = Vec::new();
+            let set = ToBroker::SetMaxThreads(max);
+            assert_eq!(net.broker.process_frame(manager, set, &mut out), Ok(None));
+            assert_eq!(out, []);
+        };
+        let frames = |got: Vec<(To, Vec<Got>)>| -> Vec<Got> {
+            let kind = |frame: &Got| match frame {
+                Got::Call { .. } => Got::Complete,
+                other => other.clone(),
+            };
+            got[0].1.iter().map(kind).collect()
+        };
+        let (call, spawn) = (|| Got::Complete, || Got::Spawn);
+
+        // No thread was allowed, and the thread is no looper: no request.
+        net.wait(first);
+        assert_eq!(frames(net.call(callers[0], 0, 1, b"")), [call()]);
+        net.reply(first, b"");
+        allow(&mut net, 2);
+        net.wait(first);
+        assert_eq!(frames(net.call(callers[0], 0, 1, b"")), [call()]);
+        net.reply(first, b"");
+
+        // A looper, with nobody else waiting: asked ahead of the work, and once.
+        net.send(first, ToBroker::EnterLooper);
+        net.wait(first);
+        assert_eq!(frames(net.call(callers[0], 0, 1, b"")), [spawn(), call()]);
+        assert_eq!(
+            net.reply(first, b"")[0],
+            (To::Thread(first), vec![Got::Complete]),
+            "one request is out"
+        );
+        // The thread asked for registers; with it waiting too, nobody is asked.
+        let second = net.thread(manager);
+        net.send(second, ToBroker::RegisterLooper);
+        net.wait(second);
+        net.wait(first);
+        assert_eq!(frames(net.call(callers[0], 0, 1, b"")), [call()]);
+        // The last one waiting is taken: one more, the second of the two allowed.
+        assert_eq!(frames(net.call(callers[1], 0, 1, b"")), [spawn(), call()]);
+        let third = net.thread(manager);
+        net.send(third, ToBroker::RegisterLooper);
+        // Both allowed threads have started: no more, however busy.
+        net.wait(third);
+        assert_eq!(frames(net.call(callers[2], 0, 1, b"")), [call()]);
+        let state = &net.broker.processes[&manager];
+        assert_eq!((state.requested, state.started), (0, 2));
+
+        // A thread that registers unasked is a looper, and counts for nothing.
+        let fourth = net.thread(manager);
+        net.send(fourth, ToBroker::RegisterLooper);
+        assert_eq!(net.broker.processes[&manager].started, 2);
+        allow(&mut net, 3);
+        net.wait(fourth);
+        assert_eq!(frames(net.call(callers[3], 0, 1, b"")), [spawn(), call()]);
+        // A reply ends a read like any other: a looper that called is asked too.
+        let mut out = Vec::new();
+        let set = ToBroker::SetMaxThreads(8);
+        assert_eq!(net.broker.process_frame(client, set, &mut out), Ok(None));
+        net.send(callers[4], ToBroker::EnterLooper);
+        let fifth = net.thread(manager);
+        net.wait(fifth);
+        assert_eq!(frames(net.call(callers[4], 0, 1, b"")), [call()]);
+        let answered = net.reply(fifth, b"");
+        assert!(
+            matches!(
+                frames_to(&answered, callers[4])[..],
+                [Got::Spawn, Got::Complete, Got::Reply { .. }]
+            ),
+            "{answered:?}"
+        );
     }
 }

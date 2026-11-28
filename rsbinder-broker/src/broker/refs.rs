@@ -812,6 +812,7 @@ mod tests {
                 );
                 let limit = state.receive_limit as usize;
                 assert!(used <= limit && oneway <= limit / 2, "{process:?}");
+                assert!(state.requested <= 1, "{process:?}");
             }
             let manager = self.context_manager;
             assert!(manager.is_none_or(|id| self.owner(id).is_some()));
@@ -1577,6 +1578,9 @@ mod tests {
         for _round in 0..40 {
             let mut net = Net::default();
             let (manager, hub) = net.manager();
+            let allow = ToBroker::SetMaxThreads(3);
+            let allowed = net.broker.process_frame(manager, allow, &mut Vec::new());
+            assert_eq!(allowed, Ok(None));
             let mut processes = vec![manager];
             let mut threads = vec![hub];
             let mut buffers: Vec<(ThreadId, u64)> = Vec::new();
@@ -1659,7 +1663,9 @@ mod tests {
                             0 | 1 => ToBroker::RequestDeathNotification { handle, cookie },
                             2 => ToBroker::ClearDeathNotification { handle, cookie },
                             3 => ToBroker::DeadBinderDone { cookie },
-                            4 => ToBroker::EnterLooper,
+                            4 => {
+                                [ToBroker::EnterLooper, ToBroker::RegisterLooper][next(2) as usize]
+                            }
                             _ => ToBroker::FreeBuffer(next(2000)),
                         };
                         net.send(thread, frame)
