@@ -127,8 +127,14 @@ fn manager(path: &Path) -> ! {
         .become_context_manager(object("manager"))
         .expect("the context manager");
     let state = process.broker_state().expect("the manager reads the state");
-    assert!(state.starts_with("broker: 1 processes, "), "{state}");
-    assert!(state.contains(" manager: "), "{state}");
+    // A client may have connected by now: how many processes there are is not this test's.
+    assert!(state.starts_with("broker: "), "{state}");
+    let me = format!("  pid {} uid ", std::process::id());
+    let mine = state.lines().find(|line| line.starts_with(&me));
+    assert!(
+        mine.is_some_and(|line| line.contains(" manager: ")),
+        "{state}"
+    );
     ProcessState::join_thread_pool().expect("the thread pool");
     unreachable!("the pool serves until the process is killed");
 }
