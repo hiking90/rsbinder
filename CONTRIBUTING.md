@@ -35,7 +35,7 @@ Android cross-compile via [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk):
 
 ```
 cargo ndk -t aarch64-linux-android --platform 29 test --no-run -p rsbinder --features rpc,android_16
-adb push target/aarch64-linux-android/debug/deps/<binary> /data/local/tmp/
+adb push <path> /data/local/tmp/<binary>   # <path>: cargo's "Executable ... (<path>)" line
 adb shell 'chmod 755 /data/local/tmp/<binary> && cd /data/local/tmp && TMPDIR=/data/local/tmp ./<binary>'
 ```
 
@@ -77,7 +77,7 @@ platform service manager, everything but `hub_restarts`:
 cargo ndk -t x86_64-linux-android --platform 29 test --release -p tests --test topic_fleet --no-run
 adb root && adb shell mkdir -p /data/local/tmp/fleet
 adb push target/x86_64-linux-android/release/topic_node /data/local/tmp/fleet/
-adb push target/x86_64-linux-android/release/deps/topic_fleet-<hash> /data/local/tmp/fleet/topic_fleet
+adb push <path> /data/local/tmp/fleet/topic_fleet   # <path>: cargo's "Executable ... (<path>)" line
 adb shell 'cd /data/local/tmp/fleet && TOPIC_NODE_BIN=$PWD/topic_node TOPIC_FLEET_DIR=$PWD/run \
   ./topic_fleet --ignored --test-threads=1 --skip hub_restarts'
 ```

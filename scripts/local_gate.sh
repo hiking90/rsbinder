@@ -157,7 +157,9 @@ s390_is_big_endian() {
 
 big_endian() {
     # A target dir of its own: the container's registry path dirties host units in target/debug.
-    local s390=(cross test -p rsbinder --target s390x-unknown-linux-gnu --target-dir target/cross)
+    # `build.build-dir` pinned to the mount: a host-side setting names a path the container lacks.
+    local s390=(cross test -p rsbinder --target s390x-unknown-linux-gnu --target-dir target/cross
+        --config 'build.build-dir="/target"')
     tpass cargo test -p rsbinder --no-default-features --lib parcel -- --skip shared_memory --skip fmq:: &&
         tpass cargo test -p rsbinder --no-default-features --lib blob:: &&
         s390_is_big_endian "${s390[@]}" &&
