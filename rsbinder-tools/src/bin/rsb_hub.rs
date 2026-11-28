@@ -2110,7 +2110,16 @@ fn open_device(binder_path: &str, device_name: &str) {
         // The path itself, not the status: `NameNotFound` is not only ENOENT.
         let absent = std::fs::metadata(binder_path)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        let hint = if absent {
+        let hint = if !cfg!(any(target_os = "linux", target_os = "android")) {
+            // No driver to make a device with: `rsb_device` is no advice here.
+            let how = if cfg!(feature = "broker") {
+                "Serve through a user-space broker instead:\n    rsb_hub --socket"
+            } else {
+                "A build of rsbinder-tools with the `broker` feature serves through a \
+                 user-space broker instead (rsb_hub --socket)."
+            };
+            format!("\nThis system has no binder driver. {how}")
+        } else if absent {
             format!(
                 "\nCreate it first, for example\n    \
                  sudo rsb_device {device_name} --group binder --mode 0660"
