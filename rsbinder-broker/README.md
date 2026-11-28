@@ -15,6 +15,9 @@ What is here so far:
 
 - `wire`: the frames the two sides exchange, and their codec.
 - `broker` (feature `broker`): the state that routes them, with no I/O in it.
-  So far a synchronous call to the context manager and its reply: which
-  thread a call goes to, a call back into a waiting thread, and what a
-  caller is told when the other end is gone.
+  So far a synchronous call and its reply: which thread a call goes to, a
+  call back into a waiting thread, what a caller is told when the other end
+  is gone; and the objects a parcel carries: handles, the counts on them,
+  and what an object's owner is told as references come and go. Not yet:
+  oneway calls, death notifications, file descriptors, the request for more
+  threads.

@@ -31,6 +31,15 @@
 //!   ended — gets `BR_DEAD_REPLY`. Where the caller is gone too, the
 //!   failure goes up the chain to the first caller still there
 //!   (`binder_send_failed_reply`).
+//! * The objects of a parcel are made the receiver's on the way: a local
+//!   object becomes the receiver's handle for it, a handle the receiver's
+//!   handle for the same object or, at its owner, the object again. A
+//!   handle is the lowest free number of its process, and the same object
+//!   has the same handle for as long as the process holds it.
+//! * An object's owner is told when it gains its first reference and when
+//!   it loses its last, as the driver counts them; a delivered parcel holds
+//!   a reference to each object in it, and to the object it was sent to,
+//!   until its receiver returns it with `BC_FREE_BUFFER`.
 //!
 //! What the broker cannot see, it does not copy. The driver puts a call on
 //! a thread's stack when the thread reads it; the broker does so when it
@@ -39,15 +48,17 @@
 //! its own is refused here (`BR_FAILED_REPLY`) where the driver might take
 //! the reply.
 //!
-//! So far a call can only be to handle 0, the context manager, and carries
-//! no objects: oneway calls, reference counts, death notifications, file
-//! descriptors and the request for more threads are each a
-//! [`Violation::Unsupported`] or taken and ignored (the looper frames,
-//! [`ToBroker::SetMaxThreads`]).
+//! So far: oneway calls, death notifications, file descriptors and the
+//! request for more threads are each a [`Violation::Unsupported`] or taken
+//! and ignored (the looper frames, [`ToBroker::SetMaxThreads`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod object;
+mod refs;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
+use self::refs::{Buffer, Handles, NodeId, NodeState, Untranslated};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use crate::wire::{MAX_RECEIVE_LIMIT, VERSION};
 
@@ -56,7 +67,6 @@ const TF_ONE_WAY: u32 = 0x01;
 // Linux `asm-generic/errno-base.h`, the numbering the wire's statuses use.
 const EPERM: i32 = 1;
 const EBUSY: i32 = 16;
-const EINVAL: i32 = 22;
 
 /// The least a process is given to receive into: a page, the least the driver maps.
 const MIN_RECEIVE_LIMIT: u32 = 4096;
@@ -163,6 +173,24 @@ enum Entry {
     Handling(u64),
 }
 
+/// What a thread is sent with the next frame it gets and not before: the driver's deferred work.
+enum Owed {
+    /// `BR_TRANSACTION_COMPLETE` for a call taken.
+    Complete,
+    /// What the thread's process is told of a node it sent, if `ticket` is still the node's.
+    Node { node: NodeId, ticket: u64 },
+}
+
+/// What waits for any thread of a process: the driver's `proc->todo`.
+enum Work {
+    Call(u64),
+    /// What the process is told of a node of its own, if `ticket` is still the node's.
+    Node {
+        node: NodeId,
+        ticket: u64,
+    },
+}
+
 struct Thread {
     process: ProcessId,
     /// The last entry is the top.
@@ -171,8 +199,8 @@ struct Thread {
     sent: u64,
     /// The last [`ToBroker::Wait`] had read all of `sent`, and nothing went out since.
     reading: bool,
-    /// Calls taken whose `BR_TRANSACTION_COMPLETE` goes with the next frame.
-    owed_completes: u32,
+    /// In the order it came to be owed.
+    owed: Vec<Owed>,
 }
 
 struct Process {
@@ -182,12 +210,15 @@ struct Process {
     greeted: bool,
     receive_limit: u32,
     threads: Vec<ThreadId>,
-    /// Calls for any thread, oldest first.
-    todo: VecDeque<u64>,
+    /// Oldest first.
+    todo: VecDeque<Work>,
     /// Threads that read with nothing to do, longest wait first.
     waiting: VecDeque<ThreadId>,
-    /// Deliveries not yet returned with [`ToBroker::FreeBuffer`].
-    buffers: HashSet<u64>,
+    /// Deliveries not yet returned with [`ToBroker::FreeBuffer`], and what each holds.
+    buffers: HashMap<u64, Buffer>,
+    /// The process's own objects that it has sent, by the first of their two names.
+    nodes: BTreeMap<u64, NodeId>,
+    handles: Handles,
 }
 
 /// A synchronous call from when it is taken until it is answered or fails.
@@ -196,12 +227,16 @@ struct Call {
     from: ThreadId,
     /// What the caller was handling when it made this call.
     from_parent: Option<u64>,
+    to: ProcessId,
     target: Node,
     code: u32,
     flags: u32,
     sender: Peer,
-    /// The parcel, until the call is given to a thread.
+    /// The parcel, its objects already the target's, until the call is given to a thread.
     data: Vec<u8>,
+    offsets: Vec<u8>,
+    /// What the parcel holds, until the call is given to a thread and the process has it.
+    held: Option<Buffer>,
 }
 
 /// The broker's state. See the [module](self) for the rules it keeps.
@@ -210,11 +245,12 @@ pub struct Broker {
     processes: HashMap<ProcessId, Process>,
     threads: HashMap<ThreadId, Thread>,
     calls: HashMap<u64, Call>,
-    context_manager: Option<ProcessId>,
+    nodes: HashMap<NodeId, NodeState>,
+    /// The node handle 0 names.
+    context_manager: Option<NodeId>,
+    /// Processes whose queue gained an entry since they were last served.
+    woken: Vec<ProcessId>,
     last_id: u64,
-    /// Targets by `(caller, handle)`, standing in for the handle table the tests have not.
-    #[cfg(test)]
-    planted: HashMap<(ProcessId, u32), ProcessId>,
 }
 
 fn put(frames: &mut Vec<u8>, frame: FromBroker<'_>) {
@@ -249,7 +285,9 @@ impl Broker {
                 threads: Vec::new(),
                 todo: VecDeque::new(),
                 waiting: VecDeque::new(),
-                buffers: HashSet::new(),
+                buffers: HashMap::new(),
+                nodes: BTreeMap::new(),
+                handles: Handles::default(),
             },
         );
         process
@@ -265,6 +303,17 @@ impl Broker {
     /// A [`Violation`]; the caller closes the connection and reports it
     /// with [`process_closed`](Self::process_closed).
     pub fn process_frame(
+        &mut self,
+        process: ProcessId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action>,
+    ) -> Result<Option<ThreadId>, Violation> {
+        let taken = self.on_process(process, frame, out);
+        self.settle(out);
+        taken
+    }
+
+    fn on_process(
         &mut self,
         process: ProcessId,
         frame: ToBroker<'_>,
@@ -300,7 +349,7 @@ impl Broker {
             return Err(Violation::HelloExpected);
         }
         let answer = match frame {
-            ToBroker::SetMaxThreads(_) => return Ok(None),
+            ToBroker::SetMaxThreads(_) => None,
             ToBroker::AddThread => {
                 let thread = ThreadId(self.id());
                 self.processes
@@ -315,45 +364,66 @@ impl Broker {
                         stack: Vec::new(),
                         sent: 0,
                         reading: false,
-                        owed_completes: 0,
+                        owed: Vec::new(),
                     },
                 );
                 self.write(out, thread, FromBroker::ThreadOk);
                 return Ok(Some(thread));
             }
-            ToBroker::SetContextManager { .. } => FromBroker::Status(if !state.local {
+            ToBroker::SetContextManager { .. } => Some(FromBroker::Status(if !state.local {
                 -EPERM
             } else if self.context_manager.is_some() {
                 -EBUSY
             } else {
-                self.context_manager = Some(process);
+                self.make_manager(process);
                 0
-            }),
-            // No handle but 0 exists yet, and the driver has no node for a caller's own handle 0.
-            ToBroker::NodeInfoForRef { .. } => FromBroker::NodeInfo {
-                status: -EINVAL,
-                strong: 0,
-                weak: 0,
-            },
-            ToBroker::FreeBuffer(buffer) => {
-                state.buffers.remove(&buffer);
-                return Ok(None);
-            }
-            ToBroker::IncRefs(_)
-            | ToBroker::Acquire(_)
-            | ToBroker::Release(_)
-            | ToBroker::DecRefs(_) => {
-                return Err(Violation::Unsupported("a reference count"));
+            })),
+            ToBroker::NodeInfoForRef { handle } => {
+                let (status, strong, weak) = self.node_info(process, handle);
+                Some(FromBroker::NodeInfo {
+                    status,
+                    strong,
+                    weak,
+                })
             }
             ToBroker::ClearDeathNotification { .. } | ToBroker::DeadBinderDone { .. } => {
                 return Err(Violation::Unsupported("a death notification"));
             }
-            _ => return Err(Violation::WrongConnection),
+            other => {
+                if !self.on_either(process, other) {
+                    return Err(Violation::WrongConnection);
+                }
+                None
+            }
         };
-        let mut frames = Vec::new();
-        put(&mut frames, answer);
-        out.push(Action::ToProcess { process, frames });
+        if let Some(answer) = answer {
+            let mut frames = Vec::new();
+            put(&mut frames, answer);
+            out.push(Action::ToProcess { process, frames });
+        }
         Ok(None)
+    }
+
+    /// A frame that needs no thread, taken on either kind of connection; `false` for any other.
+    fn on_either(&mut self, process: ProcessId, frame: ToBroker<'_>) -> bool {
+        match frame {
+            ToBroker::FreeBuffer(buffer) => {
+                let buffer = self
+                    .processes
+                    .get_mut(&process)
+                    .and_then(|state| state.buffers.remove(&buffer));
+                // A number the process was not given is passed over; the driver logs and goes on.
+                if let Some(buffer) = buffer {
+                    self.release(process, buffer);
+                }
+            }
+            ToBroker::IncRefs(handle) => self.count(process, handle, true, false),
+            ToBroker::Acquire(handle) => self.count(process, handle, true, true),
+            ToBroker::Release(handle) => self.count(process, handle, false, true),
+            ToBroker::DecRefs(handle) => self.count(process, handle, false, false),
+            _ => return false,
+        }
+        true
     }
 
     /// A frame arrived on a thread's connection.
@@ -368,10 +438,22 @@ impl Broker {
         frame: ToBroker<'_>,
         out: &mut Vec<Action>,
     ) -> Result<(), Violation> {
+        let taken = self.on_thread(thread, frame, out);
+        self.settle(out);
+        taken
+    }
+
+    fn on_thread(
+        &mut self,
+        thread: ThreadId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), Violation> {
         let state = self
             .threads
             .get_mut(&thread)
             .ok_or(Violation::UnknownConnection)?;
+        let process = state.process;
         match frame {
             ToBroker::EnterLooper | ToBroker::RegisterLooper | ToBroker::ExitLooper => Ok(()),
             ToBroker::Wait { consumed } => {
@@ -387,18 +469,22 @@ impl Broker {
             }
             ToBroker::Transaction(call) => self.call(out, thread, call),
             ToBroker::Reply(reply) => self.reply(out, thread, reply),
-            ToBroker::FreeBuffer(buffer) => {
-                if let Some(process) = self.processes.get_mut(&state.process) {
-                    process.buffers.remove(&buffer);
-                }
-                Ok(())
-            }
-            ToBroker::IncRefs(_)
+            ToBroker::FreeBuffer(_)
+            | ToBroker::IncRefs(_)
             | ToBroker::Acquire(_)
             | ToBroker::Release(_)
-            | ToBroker::DecRefs(_)
-            | ToBroker::IncRefsDone(_)
-            | ToBroker::AcquireDone(_) => Err(Violation::Unsupported("a reference count")),
+            | ToBroker::DecRefs(_) => {
+                self.on_either(process, frame);
+                Ok(())
+            }
+            ToBroker::IncRefsDone(node) => {
+                self.count_done(process, node, false);
+                Ok(())
+            }
+            ToBroker::AcquireDone(node) => {
+                self.count_done(process, node, true);
+                Ok(())
+            }
             ToBroker::RequestDeathNotification { .. }
             | ToBroker::ClearDeathNotification { .. }
             | ToBroker::DeadBinderDone { .. } => {
@@ -421,6 +507,7 @@ impl Broker {
             }
         }
         self.release_thread(out, thread);
+        self.settle(out);
     }
 
     /// A process's connection closed: the process is dead. Its threads'
@@ -429,30 +516,77 @@ impl Broker {
         let Some(state) = self.processes.remove(&process) else {
             return;
         };
-        if self.context_manager == Some(process) {
+        if self.context_manager.and_then(|node| self.owner(node)) == Some(process) {
             self.context_manager = None;
         }
         for thread in state.threads {
             self.release_thread(out, thread);
             out.push(Action::CloseThread(thread));
         }
-        for call in state.todo {
-            self.fail(out, call, FromBroker::DeadReply);
+        // What its parcels held goes with its nodes and handles: nothing is released one by one.
+        self.forget(process, state.nodes, state.handles);
+        for work in state.todo {
+            if let Work::Call(call) = work {
+                self.fail(out, call, FromBroker::DeadReply);
+            }
+        }
+        self.settle(out);
+    }
+
+    /// Serves each process whose queue gained an entry: the driver's wake-up of a waiting thread.
+    fn settle(&mut self, out: &mut Vec<Action>) {
+        while let Some(process) = self.woken.pop() {
+            while let Some(thread) = self.take_waiter(process) {
+                if !self.feed(out, thread) {
+                    // Every entry had come to nothing: the thread waits on.
+                    if let Some(state) = self.processes.get_mut(&process) {
+                        state.waiting.push_front(thread);
+                    }
+                    break;
+                }
+            }
         }
     }
 
-    /// Writes `frame` to `thread`, after the completions it is owed.
+    /// The longest-waiting thread of `process` that is free, off the list of those waiting.
+    fn take_waiter(&mut self, process: ProcessId) -> Option<ThreadId> {
+        let waiting = std::mem::take(&mut self.processes.get_mut(&process)?.waiting);
+        let mut free = waiting.into_iter().filter(|thread| self.is_free(*thread));
+        let first = free.next();
+        let rest: VecDeque<ThreadId> = free.collect();
+        self.processes.get_mut(&process)?.waiting = rest;
+        first
+    }
+
+    /// Writes `frame` to `thread`, after what it is owed.
     fn write(&mut self, out: &mut Vec<Action>, thread: ThreadId, frame: FromBroker<'_>) {
+        let mut frames = Vec::new();
+        put(&mut frames, frame);
+        self.write_frames(out, thread, frames, 1);
+    }
+
+    /// Writes `count` encoded frames to `thread`, after what it is owed in the order it came due.
+    fn write_frames(&mut self, out: &mut Vec<Action>, thread: ThreadId, last: Vec<u8>, count: u64) {
         let Some(state) = self.threads.get_mut(&thread) else {
             return;
         };
+        let owed = std::mem::take(&mut state.owed);
         let mut frames = Vec::new();
-        for _ in 0..std::mem::take(&mut state.owed_completes) {
-            put(&mut frames, FromBroker::TransactionComplete);
-            state.sent += 1;
+        let mut sent = count;
+        for one in owed {
+            match one {
+                Owed::Complete => {
+                    put(&mut frames, FromBroker::TransactionComplete);
+                    sent += 1;
+                }
+                Owed::Node { node, ticket } => sent += self.node_work(node, ticket, &mut frames),
+            }
         }
-        put(&mut frames, frame);
-        state.sent += 1;
+        frames.extend_from_slice(&last);
+        let Some(state) = self.threads.get_mut(&thread) else {
+            return;
+        };
+        state.sent += sent;
         if std::mem::take(&mut state.reading) {
             if let Some(process) = self.processes.get_mut(&state.process) {
                 process.waiting.retain(|other| *other != thread);
@@ -465,34 +599,60 @@ impl Broker {
     fn is_free(&self, thread: ThreadId) -> bool {
         self.threads
             .get(&thread)
-            .is_some_and(|state| state.reading && state.stack.is_empty())
+            .is_some_and(|state| state.reading && state.stack.is_empty() && state.owed.is_empty())
     }
 
-    /// A thread began to read: gives it the oldest queued call, or lists it as waiting.
+    /// A thread began to read: gives it what its process has queued, or lists it as waiting.
     fn offer(&mut self, out: &mut Vec<Action>, thread: ThreadId) {
-        if !self.is_free(thread) {
+        if !self.is_free(thread) || self.feed(out, thread) {
             return;
         }
-        let Some(process) = self
+        let waiting = self
             .threads
             .get(&thread)
             .and_then(|state| self.processes.get_mut(&state.process))
-        else {
-            return;
-        };
-        match process.todo.pop_front() {
-            Some(call) => self.deliver(out, call, thread),
-            None if !process.waiting.contains(&thread) => process.waiting.push_back(thread),
-            None => {}
+            .map(|process| &mut process.waiting);
+        if let Some(waiting) = waiting.filter(|waiting| !waiting.contains(&thread)) {
+            waiting.push_back(thread);
         }
     }
 
-    /// Gives `call` to `thread`: it is on the thread's stack from here, as the driver's is from the read.
-    fn deliver(&mut self, out: &mut Vec<Action>, call: u64, thread: ThreadId) {
-        let Some(taken) = self.calls.get_mut(&call) else {
-            return;
+    /// One read of the driver's: the process's queue up to and with its first call; if it wrote.
+    fn feed(&mut self, out: &mut Vec<Action>, thread: ThreadId) -> bool {
+        let mut wrote = false;
+        loop {
+            let work = self
+                .threads
+                .get(&thread)
+                .and_then(|state| self.processes.get_mut(&state.process))
+                .and_then(|process| process.todo.pop_front());
+            match work {
+                None => return wrote,
+                Some(Work::Call(call)) => {
+                    if self.deliver(out, call, thread) {
+                        return true;
+                    }
+                }
+                Some(Work::Node { node, ticket }) => {
+                    let mut frames = Vec::new();
+                    let count = self.node_work(node, ticket, &mut frames);
+                    if count > 0 {
+                        self.write_frames(out, thread, frames, count);
+                        wrote = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives `call` to `thread`, on whose stack it is from here; `false` if either is gone.
+    fn deliver(&mut self, out: &mut Vec<Action>, call: u64, thread: ThreadId) -> bool {
+        let (Some(taken), Some(state)) = (self.calls.get_mut(&call), self.threads.get_mut(&thread))
+        else {
+            return false;
         };
         let data = std::mem::take(&mut taken.data);
+        let offsets = std::mem::take(&mut taken.offsets);
         let incoming = Incoming {
             buffer: call,
             target: taken.target,
@@ -501,36 +661,38 @@ impl Broker {
             sender_pid: taken.sender.pid,
             sender_euid: taken.sender.euid,
             data: &data,
-            offsets: Offsets::EMPTY,
+            offsets: Offsets::from_le_bytes(&offsets).unwrap_or(Offsets::EMPTY),
             fd_count: 0,
         };
-        let Some(state) = self.threads.get_mut(&thread) else {
-            return;
-        };
         state.stack.push(Entry::Handling(call));
-        if let Some(process) = self.processes.get_mut(&state.process) {
-            process.buffers.insert(call);
+        let held = taken.held.take();
+        if let (Some(process), Some(held)) = (self.processes.get_mut(&state.process), held) {
+            process.buffers.insert(call, held);
         }
         self.write(out, thread, FromBroker::Transaction(incoming));
+        true
     }
 
-    /// The process `handle` of `from` names, or what the caller is told instead.
-    fn target(&self, from: ProcessId, handle: u32) -> Result<ProcessId, FromBroker<'static>> {
-        #[cfg(test)]
-        if let Some(planted) = self.planted.get(&(from, handle)) {
-            return match self.processes.contains_key(planted) {
-                true if *planted != from => Ok(*planted),
-                true => Err(FromBroker::FailedReply),
-                false => Err(FromBroker::DeadReply),
-            };
+    /// A parcel's bytes with its objects made `to`'s, and what it holds; `Ok(None)` fails its call.
+    fn carry(
+        &mut self,
+        thread: ThreadId,
+        to: ProcessId,
+        parcel: &Outgoing<'_>,
+    ) -> Result<Option<(Vec<u8>, Buffer)>, Violation> {
+        if parcel.fd_count != 0 {
+            return Err(Violation::Unsupported("a file descriptor"));
         }
-        if handle != 0 {
-            return Err(FromBroker::FailedReply);
-        }
-        match self.context_manager {
-            None => Err(FromBroker::DeadReply),
-            Some(manager) if manager == from => Err(FromBroker::FailedReply),
-            Some(manager) => Ok(manager),
+        let from = self
+            .threads
+            .get(&thread)
+            .ok_or(Violation::UnknownConnection)?
+            .process;
+        let mut data = parcel.data.to_vec();
+        match self.translate(from, thread, to, &mut data, parcel.offsets) {
+            Ok(held) => Ok(Some((data, Buffer { target: None, held }))),
+            Err(Untranslated::Refused) => Ok(None),
+            Err(Untranslated::Unsupported(what)) => Err(Violation::Unsupported(what)),
         }
     }
 
@@ -544,15 +706,12 @@ impl Broker {
         if call.flags & TF_ONE_WAY != 0 {
             return Err(Violation::Unsupported("a oneway call"));
         }
-        if !call.offsets.is_empty() || call.fd_count != 0 {
-            return Err(Violation::Unsupported("an object in a call"));
-        }
         let state = self
             .threads
             .get(&caller)
             .ok_or(Violation::UnknownConnection)?;
         let (from, top) = (state.process, state.stack.last().copied());
-        let target = match self.target(from, call.handle) {
+        let (node, target) = match self.target(from, call.handle) {
             Ok(target) => target,
             Err(refusal) => {
                 self.write(out, caller, refusal);
@@ -568,19 +727,26 @@ impl Broker {
             Some(Entry::Handling(handling)) => Some(handling),
             None => None,
         };
-        let (Some(sender), Some(limit)) = (
+        let (Some(sender), Some(limit), Some(name)) = (
             self.processes.get(&from).map(|process| process.peer),
             self.processes
                 .get(&target)
                 .map(|process| process.receive_limit),
+            self.nodes.get(&node).map(|node| node.name),
         ) else {
             self.write(out, caller, FromBroker::DeadReply);
             return Ok(());
         };
-        if call.data.len() > limit as usize {
+        if size_of_parcel(&call) > limit as usize {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
+        let Some((data, mut held)) = self.carry(caller, target, &call)? else {
+            self.write(out, caller, FromBroker::FailedReply);
+            return Ok(());
+        };
+        self.hold_target(node);
+        held.target = Some(node);
         // The thread, up the chain of callers, that belongs to the target and waits on this chain.
         let mut waiter = None;
         let mut link = from_parent;
@@ -602,49 +768,39 @@ impl Broker {
             Call {
                 from: caller,
                 from_parent,
-                target: Node { ptr: 0, cookie: 0 },
+                to: target,
+                target: name,
                 code: call.code,
                 flags: call.flags,
                 sender,
-                data: call.data.to_vec(),
+                data,
+                offsets: call.offsets.as_le_bytes().to_vec(),
+                held: Some(held),
             },
         );
         if let Some(state) = self.threads.get_mut(&caller) {
             state.stack.push(Entry::Made(id));
-            state.owed_completes += 1;
+            state.owed.push(Owed::Complete);
         }
-        let thread = waiter.or_else(|| {
-            let process = self.processes.get_mut(&target)?;
-            let waiting = std::mem::take(&mut process.waiting);
-            let mut free = waiting.into_iter().filter(|thread| self.is_free(*thread));
-            let first = free.next();
-            let rest: VecDeque<ThreadId> = free.collect();
-            if let Some(process) = self.processes.get_mut(&target) {
-                process.waiting = rest;
-            }
-            first
-        });
-        match thread {
+        let given = match waiter.or_else(|| self.take_waiter(target)) {
             Some(thread) => self.deliver(out, id, thread),
-            None => {
-                if let Some(process) = self.processes.get_mut(&target) {
-                    process.todo.push_back(id);
-                }
+            None => false,
+        };
+        if !given {
+            if let Some(process) = self.processes.get_mut(&target) {
+                process.todo.push_back(Work::Call(id));
             }
         }
         Ok(())
     }
 
-    /// `BC_REPLY`: from the thread handling the call on top of its stack, to the thread that made it.
+    /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
     fn reply(
         &mut self,
         out: &mut Vec<Action>,
         replier: ThreadId,
         reply: Outgoing<'_>,
     ) -> Result<(), Violation> {
-        if !reply.offsets.is_empty() || reply.fd_count != 0 {
-            return Err(Violation::Unsupported("an object in a reply"));
-        }
         let state = self
             .threads
             .get_mut(&replier)
@@ -666,26 +822,33 @@ impl Broker {
             self.write(out, replier, FromBroker::FailedReply);
             return Ok(());
         }
-        let limit = caller_state
-            .and_then(|state| self.processes.get(&state.process))
-            .map(|process| process.receive_limit);
-        // To the replier its reply was taken, whatever becomes of it.
-        self.write(out, replier, FromBroker::TransactionComplete);
-        let (Some(caller), Some(limit)) = (caller, limit) else {
+        let to = caller_state.and_then(|state| {
+            let process = self.processes.get(&state.process)?;
+            Some((state.process, process.receive_limit))
+        });
+        // The replier is told of the objects it sent before it is told its reply was taken.
+        let (Some(caller), Some((to, limit))) = (caller, to) else {
+            self.write(out, replier, FromBroker::TransactionComplete);
             self.fail(out, id, FromBroker::DeadReply);
             return Ok(());
         };
-        if reply.data.len() > limit as usize {
+        let carried = if size_of_parcel(&reply) > limit as usize {
+            None
+        } else {
+            self.carry(replier, to, &reply)?
+        };
+        self.write(out, replier, FromBroker::TransactionComplete);
+        let Some((data, held)) = carried else {
             self.fail(out, id, FromBroker::FailedReply);
             return Ok(());
-        }
+        };
         self.calls.remove(&id);
         let buffer = self.id();
         if let Some(state) = self.threads.get_mut(&caller) {
             state.stack.pop();
-            if let Some(process) = self.processes.get_mut(&state.process) {
-                process.buffers.insert(buffer);
-            }
+        }
+        if let Some(process) = self.processes.get_mut(&to) {
+            process.buffers.insert(buffer, held);
         }
         let incoming = Incoming {
             buffer,
@@ -694,22 +857,27 @@ impl Broker {
             flags: reply.flags,
             sender_pid: 0,
             sender_euid: euid,
-            data: reply.data,
-            offsets: Offsets::EMPTY,
+            data: &data,
+            offsets: reply.offsets,
             fd_count: 0,
         };
         self.write(out, caller, FromBroker::Reply(incoming));
         Ok(())
     }
 
-    /// `binder_send_failed_reply`: `refusal` to the caller of `call`, or of the first call up the chain
-    /// whose caller is still there; every call passed on the way is over.
+    /// `binder_send_failed_reply`: `refusal` to the first caller left, from `call` up its chain.
     fn fail(&mut self, out: &mut Vec<Action>, call: u64, refusal: FromBroker<'static>) {
         let mut link = Some(call);
         while let Some(id) = link {
-            let Some(over) = self.calls.remove(&id) else {
+            let Some(mut over) = self.calls.remove(&id) else {
                 return;
             };
+            // A parcel no thread was given gives back what it holds; a process that is gone has.
+            if let Some(held) = over.held.take() {
+                if self.processes.contains_key(&over.to) {
+                    self.release(over.to, held);
+                }
+            }
             if let Some(state) = self.threads.get_mut(&over.from) {
                 state.stack.retain(|entry| *entry != Entry::Made(id));
                 self.write(out, over.from, refusal);
@@ -719,54 +887,166 @@ impl Broker {
         }
     }
 
-    /// `binder_thread_release`: the caller of the call on top of the thread's stack, if the thread was
-    /// handling it, is told. The calls the thread made stay until they are answered: a thread id is
-    /// never given twice, so a caller that is gone is one the broker no longer has.
+    /// `binder_thread_release`: fails the call the thread was handling; what it was owed goes.
     fn release_thread(&mut self, out: &mut Vec<Action>, thread: ThreadId) {
         let Some(state) = self.threads.remove(&thread) else {
             return;
         };
+        // The calls it made stay until answered: its id is never given again, so they find nobody.
+        for owed in state.owed {
+            if let Owed::Node { node, ticket } = owed {
+                self.unqueue(node, ticket);
+            }
+        }
         if let Some(Entry::Handling(id)) = state.stack.last() {
             self.fail(out, *id, FromBroker::DeadReply);
         }
     }
 }
 
+/// What a parcel takes of its receiver's limit: the driver's buffer holds data and offsets.
+fn size_of_parcel(parcel: &Outgoing<'_>) -> usize {
+    parcel
+        .data
+        .len()
+        .saturating_add(parcel.offsets.as_le_bytes().len())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::object::{self, Object};
     use super::*;
     use crate::wire::{Header, HEADER_LEN};
 
+    const EINVAL: i32 = 22;
+
     /// A frame the broker wrote, with what a test compares.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Got {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum Got {
         HelloOk(u32),
         ThreadOk,
         Status(i32),
-        NodeInfo(i32),
+        /// The status, the strong count and the weak count.
+        NodeInfo(i32, u32, u32),
         Complete,
         Dead,
         Failed,
         Call {
             buffer: u64,
+            target: Node,
             code: u32,
             pid: i32,
             euid: u32,
             data: Vec<u8>,
+            offsets: Vec<u64>,
         },
         Reply {
             buffer: u64,
             pid: i32,
             euid: u32,
             data: Vec<u8>,
+            offsets: Vec<u64>,
         },
+        IncRefs(Node),
+        Acquire(Node),
+        Release(Node),
+        DecRefs(Node),
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum To {
+    impl Got {
+        /// The objects of a delivered parcel, in the order of its offsets.
+        pub(super) fn objects(&self) -> Vec<Object> {
+            let (Got::Call { data, offsets, .. } | Got::Reply { data, offsets, .. }) = self else {
+                panic!("no parcel in {self:?}");
+            };
+            let read = |offset: &u64| object::read(data, *offset).expect("an object");
+            offsets.iter().map(read).collect()
+        }
+
+        /// The handle a delivered parcel's only object is.
+        pub(super) fn handle(&self) -> u32 {
+            match self.objects()[..] {
+                [Object::Handle { handle, .. }] => handle,
+                ref other => panic!("no single handle in {other:?}"),
+            }
+        }
+
+        pub(super) fn buffer(&self) -> u64 {
+            let (Got::Call { buffer, .. } | Got::Reply { buffer, .. }) = self else {
+                panic!("no parcel in {self:?}");
+            };
+            *buffer
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum To {
         Process(ProcessId),
         Thread(ThreadId),
         Closed(ThreadId),
+    }
+
+    /// The two names a test's local object `ptr` has, and the flags it is sent with.
+    pub(super) fn name(ptr: u64) -> Node {
+        Node {
+            ptr,
+            cookie: ptr + 1,
+        }
+    }
+
+    pub(super) const FLAGS: u32 = 0x17f;
+
+    /// A parcel as a test sends it: bytes, with objects among them.
+    #[derive(Default, Clone)]
+    pub(super) struct Parcel {
+        pub(super) data: Vec<u8>,
+        pub(super) offsets: Vec<u8>,
+    }
+
+    impl Parcel {
+        pub(super) fn bytes(mut self, bytes: &[u8]) -> Self {
+            self.data.extend_from_slice(bytes);
+            self
+        }
+
+        pub(super) fn object(mut self, object: Object) -> Self {
+            self.offsets
+                .extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+            self.bytes(&object::tests::bytes(object, FLAGS))
+        }
+
+        /// One more offset, whatever is or is not there.
+        pub(super) fn offset_at(mut self, offset: u64) -> Self {
+            self.offsets.extend_from_slice(&offset.to_le_bytes());
+            self
+        }
+
+        /// A strong local object.
+        pub(super) fn binder(self, ptr: u64) -> Self {
+            self.object(Object::Binder {
+                strong: true,
+                name: name(ptr),
+            })
+        }
+
+        /// A strong handle.
+        pub(super) fn handle(self, handle: u32) -> Self {
+            self.object(Object::Handle {
+                strong: true,
+                handle,
+            })
+        }
+
+        fn outgoing(&self, handle: u32, code: u32) -> Outgoing<'_> {
+            Outgoing {
+                handle,
+                code,
+                flags: 0,
+                data: &self.data,
+                offsets: Offsets::from_le_bytes(&self.offsets).expect("offsets of 8 bytes"),
+                fd_count: 0,
+            }
+        }
     }
 
     fn decode(mut bytes: &[u8]) -> Vec<Got> {
@@ -780,23 +1060,34 @@ mod tests {
                 FromBroker::HelloOk { receive_limit, .. } => Got::HelloOk(receive_limit),
                 FromBroker::ThreadOk => Got::ThreadOk,
                 FromBroker::Status(status) => Got::Status(status),
-                FromBroker::NodeInfo { status, .. } => Got::NodeInfo(status),
+                FromBroker::NodeInfo {
+                    status,
+                    strong,
+                    weak,
+                } => Got::NodeInfo(status, strong, weak),
                 FromBroker::TransactionComplete => Got::Complete,
                 FromBroker::DeadReply => Got::Dead,
                 FromBroker::FailedReply => Got::Failed,
                 FromBroker::Transaction(call) => Got::Call {
                     buffer: call.buffer,
+                    target: call.target,
                     code: call.code,
                     pid: call.sender_pid,
                     euid: call.sender_euid,
                     data: call.data.to_vec(),
+                    offsets: call.offsets.iter().collect(),
                 },
                 FromBroker::Reply(reply) => Got::Reply {
                     buffer: reply.buffer,
                     pid: reply.sender_pid,
                     euid: reply.sender_euid,
                     data: reply.data.to_vec(),
+                    offsets: reply.offsets.iter().collect(),
                 },
+                FromBroker::IncRefs(node) => Got::IncRefs(node),
+                FromBroker::Acquire(node) => Got::Acquire(node),
+                FromBroker::Release(node) => Got::Release(node),
+                FromBroker::DecRefs(node) => Got::DecRefs(node),
                 other => panic!("unexpected {other:?}"),
             });
         }
@@ -805,13 +1096,15 @@ mod tests {
 
     /// A broker and the count of frames each thread has been sent, which a `wait` reports as read.
     #[derive(Default)]
-    struct Net {
-        broker: Broker,
-        read: HashMap<ThreadId, u64>,
+    pub(super) struct Net {
+        pub(super) broker: Broker,
+        pub(super) read: HashMap<ThreadId, u64>,
     }
 
     impl Net {
-        fn seen(&mut self, out: Vec<Action>) -> Vec<(To, Vec<Got>)> {
+        /// What the broker wrote, decoded; every step of every test checks the counts here.
+        pub(super) fn seen(&mut self, out: Vec<Action>) -> Vec<(To, Vec<Got>)> {
+            self.broker.check();
             out.into_iter()
                 .map(|action| match action {
                     Action::ToProcess { process, frames } => {
@@ -827,7 +1120,7 @@ mod tests {
                 .collect()
         }
 
-        fn join(&mut self, pid: i32, euid: u32, local: bool) -> ProcessId {
+        pub(super) fn join(&mut self, pid: i32, euid: u32, local: bool) -> ProcessId {
             let process = self.broker.connect(Peer { pid, euid }, local);
             let mut out = Vec::new();
             let hello = ToBroker::Hello {
@@ -846,7 +1139,7 @@ mod tests {
         }
 
         /// The context manager: a local process that registered, and one thread of it.
-        fn manager(&mut self) -> (ProcessId, ThreadId) {
+        pub(super) fn manager(&mut self) -> (ProcessId, ThreadId) {
             let process = self.join(1, 0, true);
             assert_eq!(
                 self.ask(process, ToBroker::SetContextManager { flags: 0 }),
@@ -855,7 +1148,7 @@ mod tests {
             (process, self.thread(process))
         }
 
-        fn ask(&mut self, process: ProcessId, frame: ToBroker<'_>) -> Vec<Got> {
+        pub(super) fn ask(&mut self, process: ProcessId, frame: ToBroker<'_>) -> Vec<Got> {
             let mut out = Vec::new();
             assert_eq!(
                 self.broker.process_frame(process, frame, &mut out),
@@ -868,7 +1161,7 @@ mod tests {
             got
         }
 
-        fn thread(&mut self, process: ProcessId) -> ThreadId {
+        pub(super) fn thread(&mut self, process: ProcessId) -> ThreadId {
             let mut out = Vec::new();
             let thread = self
                 .broker
@@ -879,18 +1172,22 @@ mod tests {
             thread
         }
 
-        fn send(&mut self, thread: ThreadId, frame: ToBroker<'_>) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn send(
+            &mut self,
+            thread: ThreadId,
+            frame: ToBroker<'_>,
+        ) -> Vec<(To, Vec<Got>)> {
             let mut out = Vec::new();
             assert_eq!(self.broker.thread_frame(thread, frame, &mut out), Ok(()));
             self.seen(out)
         }
 
-        fn wait(&mut self, thread: ThreadId) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn wait(&mut self, thread: ThreadId) -> Vec<(To, Vec<Got>)> {
             let consumed = self.read[&thread];
             self.send(thread, ToBroker::Wait { consumed })
         }
 
-        fn call(
+        pub(super) fn call(
             &mut self,
             thread: ThreadId,
             handle: u32,
@@ -908,7 +1205,7 @@ mod tests {
             self.send(thread, ToBroker::Transaction(call))
         }
 
-        fn reply(&mut self, thread: ThreadId, data: &[u8]) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn reply(&mut self, thread: ThreadId, data: &[u8]) -> Vec<(To, Vec<Got>)> {
             let reply = Outgoing {
                 handle: 0,
                 code: 0,
@@ -920,20 +1217,86 @@ mod tests {
             self.send(thread, ToBroker::Reply(reply))
         }
 
-        fn close_thread(&mut self, thread: ThreadId) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn call_with(
+            &mut self,
+            thread: ThreadId,
+            handle: u32,
+            code: u32,
+            parcel: &Parcel,
+        ) -> Vec<(To, Vec<Got>)> {
+            self.send(thread, ToBroker::Transaction(parcel.outgoing(handle, code)))
+        }
+
+        pub(super) fn reply_with(
+            &mut self,
+            thread: ThreadId,
+            parcel: &Parcel,
+        ) -> Vec<(To, Vec<Got>)> {
+            self.send(thread, ToBroker::Reply(parcel.outgoing(0, 0)))
+        }
+
+        /// As the library does: acknowledges each `BR_INCREFS`, `BR_ACQUIRE`; returns each reply.
+        pub(super) fn absorb(&mut self, got: &[(To, Vec<Got>)]) {
+            for (to, frames) in got {
+                let To::Thread(thread) = *to else {
+                    continue;
+                };
+                for frame in frames {
+                    let answer = match frame {
+                        Got::IncRefs(node) => ToBroker::IncRefsDone(*node),
+                        Got::Acquire(node) => ToBroker::AcquireDone(*node),
+                        Got::Reply { buffer, .. } => ToBroker::FreeBuffer(*buffer),
+                        _ => continue,
+                    };
+                    self.send(thread, answer);
+                }
+            }
+        }
+
+        /// Publishes `owner`'s object `ptr` to the manager (`serving`), finds it from `to`.
+        pub(super) fn introduce(
+            &mut self,
+            serving: ThreadId,
+            owner: ThreadId,
+            ptr: u64,
+            to: ThreadId,
+        ) -> u32 {
+            self.wait(serving);
+            let published = self.call_with(owner, 0, 1, &Parcel::default().binder(ptr));
+            let call = frames_to(&published, serving).pop().expect("a call");
+            let kept = call.handle();
+            self.send(serving, ToBroker::Acquire(kept));
+            self.send(serving, ToBroker::FreeBuffer(call.buffer()));
+            let answered = self.reply(serving, b"");
+            self.absorb(&answered);
+
+            self.wait(serving);
+            let asked = self.call(to, 0, 2, b"");
+            let call = frames_to(&asked, serving).pop().expect("a call");
+            self.send(serving, ToBroker::FreeBuffer(call.buffer()));
+            let answered = self.reply_with(serving, &Parcel::default().handle(kept));
+            let reply = frames_to(&answered, to).pop().expect("a reply");
+            let handle = reply.handle();
+            self.send(to, ToBroker::Acquire(handle));
+            self.absorb(&answered);
+            // The manager keeps its own count on what it published.
+            handle
+        }
+
+        pub(super) fn close_thread(&mut self, thread: ThreadId) -> Vec<(To, Vec<Got>)> {
             let mut out = Vec::new();
             self.broker.thread_closed(thread, &mut out);
             self.seen(out)
         }
 
-        fn close_process(&mut self, process: ProcessId) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn close_process(&mut self, process: ProcessId) -> Vec<(To, Vec<Got>)> {
             let mut out = Vec::new();
             self.broker.process_closed(process, &mut out);
             self.seen(out)
         }
 
         /// Every call is over and nobody is in the middle of one.
-        fn assert_at_rest(&self) {
+        pub(super) fn assert_at_rest(&self) {
             assert!(
                 self.broker.calls.is_empty(),
                 "calls left: {:?}",
@@ -945,9 +1308,16 @@ mod tests {
                     "{thread:?} still has {:?}",
                     state.stack
                 );
-                assert_eq!(state.owed_completes, 0, "{thread:?} is owed a completion");
+                assert!(state.owed.is_empty(), "{thread:?} is owed something");
             }
         }
+    }
+
+    /// The frames `got` has for `thread`, in order.
+    pub(super) fn frames_to(got: &[(To, Vec<Got>)], thread: ThreadId) -> Vec<Got> {
+        let to_thread = |(to, _): &&(To, Vec<Got>)| *to == To::Thread(thread);
+        let frames = got.iter().filter(to_thread);
+        frames.flat_map(|(_, frames)| frames.clone()).collect()
     }
 
     fn call_of(got: &[(To, Vec<Got>)]) -> u64 {
@@ -1061,9 +1431,14 @@ mod tests {
             net.ask(second, ToBroker::SetContextManager { flags: 0 }),
             [Got::Status(-EBUSY)]
         );
+        // The manager has no handle for its own object, and nobody else may ask.
         assert_eq!(
             net.ask(first, ToBroker::NodeInfoForRef { handle: 0 }),
-            [Got::NodeInfo(-EINVAL)]
+            [Got::NodeInfo(-EINVAL, 0, 0)]
+        );
+        assert_eq!(
+            net.ask(outside, ToBroker::NodeInfoForRef { handle: 0 }),
+            [Got::NodeInfo(-EPERM, 0, 0)]
         );
 
         // The place is free once the manager is gone.
@@ -1074,8 +1449,7 @@ mod tests {
         );
     }
 
-    /// The whole of a call: given to the waiting thread with the caller's identity, answered, and the
-    /// caller told its call was taken only with the reply.
+    /// The whole of a call; the caller is told its call was taken only with the reply.
     #[test]
     fn a_call_goes_to_a_waiting_thread_and_its_reply_comes_back() {
         let mut net = Net::default();
@@ -1092,10 +1466,12 @@ mod tests {
                 To::Thread(serving),
                 vec![Got::Call {
                     buffer,
+                    target: Node { ptr: 0, cookie: 0 },
                     code: 3,
                     pid: 4242,
                     euid: 1000,
-                    data: b"ask".to_vec()
+                    data: b"ask".to_vec(),
+                    offsets: vec![],
                 }]
             )]
         );
@@ -1117,7 +1493,8 @@ mod tests {
                             buffer: reply,
                             pid: 0,
                             euid: 0,
-                            data: b"answer".to_vec()
+                            data: b"answer".to_vec(),
+                            offsets: vec![],
                         }
                     ]
                 ),
@@ -1126,14 +1503,15 @@ mod tests {
         net.assert_at_rest();
 
         // Each side returns what it was given.
-        assert_eq!(
-            net.broker.processes[&manager].buffers,
-            HashSet::from([buffer])
-        );
-        assert_eq!(
-            net.broker.processes[&client].buffers,
-            HashSet::from([reply])
-        );
+        let held = |process: &ProcessId| -> Vec<u64> {
+            net.broker.processes[process]
+                .buffers
+                .keys()
+                .copied()
+                .collect()
+        };
+        assert_eq!(held(&manager), [buffer]);
+        assert_eq!(held(&client), [reply]);
         assert_eq!(net.send(serving, ToBroker::FreeBuffer(buffer)), []);
         assert_eq!(net.send(caller, ToBroker::FreeBuffer(reply)), []);
         assert_eq!(
@@ -1171,8 +1549,7 @@ mod tests {
         net.assert_at_rest();
     }
 
-    /// The longest-waiting thread gets the call, and a thread that waited is not offered a second
-    /// call until it waits again.
+    /// The longest-waiting thread gets the call, and no second one until it waits again.
     #[test]
     fn waiting_threads_are_taken_in_the_order_they_began_to_wait() {
         let mut net = Net::default();
@@ -1196,8 +1573,7 @@ mod tests {
         );
     }
 
-    /// A `Wait` that crossed a frame the broker sent does not count: the thread has that frame to
-    /// read first, as a thread with work of its own is not on the driver's waiting list.
+    /// A `Wait` that crossed a frame the broker sent does not count: that frame is read first.
     #[test]
     fn a_wait_that_crossed_a_frame_does_not_make_the_thread_wait() {
         let mut net = Net::default();
@@ -1227,7 +1603,7 @@ mod tests {
             net.call(caller, 0, 1, b""),
             [(To::Thread(caller), vec![Got::Dead])]
         );
-        // No handle but 0 yet.
+        // A handle the caller has not.
         assert_eq!(
             net.call(caller, 5, 1, b""),
             [(To::Thread(caller), vec![Got::Failed])]
@@ -1364,8 +1740,7 @@ mod tests {
         net.assert_at_rest();
     }
 
-    /// The driver's "bad target transaction stack". The rules do not lead there, so the state is
-    /// made by hand: the caller has something above the call it waits on.
+    /// The driver's "bad target transaction stack"; no rule leads there, so the state is hand-made.
     #[test]
     fn a_reply_to_a_caller_that_waits_on_something_else_is_refused() {
         let mut net = Net::default();
@@ -1390,26 +1765,26 @@ mod tests {
         );
     }
 
-    /// `p` calls `q`, whose handler calls `r`, whose handler calls back into `q`: the call back runs
-    /// on the `q` thread that waits, not on a free one.
+    /// `p` calls `q`, `q` calls `r`, `r` calls back into `q`: on the `q` thread that waits.
     #[test]
     fn a_call_back_into_a_process_runs_on_the_thread_that_waits_for_it() {
         let mut net = Net::default();
+        let (_manager, serving) = net.manager();
         let p = net.join(10, 1000, false);
         let q = net.join(20, 1000, false);
         let r = net.join(30, 1000, false);
         let (p1, q1, q2, r1) = (net.thread(p), net.thread(q), net.thread(q), net.thread(r));
-        net.broker.planted.insert((p, 1), q);
-        net.broker.planted.insert((q, 1), r);
-        net.broker.planted.insert((r, 1), q);
+        let q_of_p = net.introduce(serving, q1, 0x100, p1);
+        let r_of_q = net.introduce(serving, r1, 0x200, q1);
+        let q_of_r = net.introduce(serving, q1, 0x100, r1);
         net.wait(q1);
         net.wait(q2);
         net.wait(r1);
 
-        assert_eq!(net.call(p1, 1, 1, b"")[0].0, To::Thread(q1));
-        assert_eq!(net.call(q1, 1, 2, b"")[0].0, To::Thread(r1));
+        assert_eq!(net.call(p1, q_of_p, 1, b"")[0].0, To::Thread(q1));
+        assert_eq!(net.call(q1, r_of_q, 2, b"")[0].0, To::Thread(r1));
         // `q2` waits and is free; the call back still goes to `q1`.
-        let back = net.call(r1, 1, 3, b"back");
+        let back = net.call(r1, q_of_r, 3, b"back");
         assert_eq!(back[0].0, To::Thread(q1));
         assert!(matches!(
             back[0].1[..],
@@ -1430,26 +1805,26 @@ mod tests {
         net.assert_at_rest();
 
         // A call from outside the chain goes to a free thread as before.
-        assert_eq!(net.call(p1, 1, 4, b"")[0].0, To::Thread(q2));
+        assert_eq!(net.call(p1, q_of_p, 4, b"")[0].0, To::Thread(q2));
     }
 
-    /// The same chain, with the thread in the middle ending: the failure reaches the first caller
-    /// once the chain below it has unwound, as `binder_send_failed_reply` walks `from_parent`.
+    /// The same chain with the middle thread ending: the failure reaches the first caller left.
     #[test]
     fn a_failure_goes_up_the_chain_to_the_first_caller_still_there() {
         let mut net = Net::default();
+        let (_manager, serving) = net.manager();
         let p = net.join(10, 1000, false);
         let q = net.join(20, 1000, false);
         let r = net.join(30, 1000, false);
         let (p1, q1, r1) = (net.thread(p), net.thread(q), net.thread(r));
-        net.broker.planted.insert((p, 1), q);
-        net.broker.planted.insert((q, 1), r);
-        net.broker.planted.insert((r, 1), q);
+        let q_of_p = net.introduce(serving, q1, 0x100, p1);
+        let r_of_q = net.introduce(serving, r1, 0x200, q1);
+        let q_of_r = net.introduce(serving, q1, 0x100, r1);
         net.wait(q1);
         net.wait(r1);
-        net.call(p1, 1, 1, b"");
-        net.call(q1, 1, 2, b"");
-        net.call(r1, 1, 3, b"");
+        net.call(p1, q_of_p, 1, b"");
+        net.call(q1, r_of_q, 2, b"");
+        net.call(r1, q_of_r, 3, b"");
 
         // `q1` handles 1, waits on 2, handles 3. Its end fails 3, the one on top, to `r1` alone.
         assert_eq!(
@@ -1485,23 +1860,22 @@ mod tests {
                 .thread_frame(serving, ToBroker::Transaction(oneway), &mut out),
             Err(Violation::Unsupported(_))
         ));
-        let offsets = Offsets::from_le_bytes(&[0; 8]).expect("8 bytes");
-        let object = Outgoing {
-            handle: 0,
-            code: 1,
-            flags: 0,
-            data: &[0; 24],
-            offsets,
-            fd_count: 0,
-        };
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        let descriptor = Parcel::default().object(Object::Fd);
         assert!(matches!(
-            net.broker
-                .thread_frame(serving, ToBroker::Transaction(object), &mut out),
+            net.broker.thread_frame(
+                caller,
+                ToBroker::Transaction(descriptor.outgoing(0, 1)),
+                &mut out
+            ),
             Err(Violation::Unsupported(_))
         ));
+        let mut counted = descriptor.outgoing(0, 1);
+        (counted.offsets, counted.fd_count) = (Offsets::EMPTY, 1);
         assert!(matches!(
             net.broker
-                .thread_frame(serving, ToBroker::Acquire(0), &mut out),
+                .thread_frame(caller, ToBroker::Transaction(counted), &mut out),
             Err(Violation::Unsupported(_))
         ));
         assert!(matches!(
