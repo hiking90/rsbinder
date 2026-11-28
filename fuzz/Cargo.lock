@@ -531,6 +531,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsbinder-broker"
+version = "0.14.0"
+
+[[package]]
 name = "rsbinder-fmq"
 version = "0.14.0"
 dependencies = [
@@ -545,6 +549,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "rsbinder",
+ "rsbinder-broker",
  "rsbinder-topic",
 ]
 

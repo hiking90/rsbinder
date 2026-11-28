@@ -223,7 +223,7 @@ tier_hermetic() {
     run "clippy (rsbinder-topic, no default features)" cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
     if rustup target list --installed 2>/dev/null | grep -qx x86_64-unknown-freebsd; then
         run "FreeBSD check" cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
-            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p rsbinder-tools
+            -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
     else
         skip "FreeBSD check" "rustup target add x86_64-unknown-freebsd"
     fi
@@ -242,6 +242,7 @@ tier_hermetic() {
     run "tests: boxed_cycles" tpass cargo test -p tests --test boxed_cycles
     linux_run "tests: c_stream_header" tpass cargo test -p tests --test c_stream_header
     run "rsbinder-fmq" tpass cargo test -p rsbinder-fmq
+    run "rsbinder-broker" tpass cargo test -p rsbinder-broker
     # CI does not run loom; a target dir of its own, since the cfg rebuilds every dependency.
     run "rsbinder-fmq loom (EventFlag, Bytes order, unsync reader)" tpass env CARGO_TARGET_DIR=target/loom \
         RUSTFLAGS="--cfg loom" cargo test -p rsbinder-fmq --lib --release loom

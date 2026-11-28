@@ -1,0 +1,16 @@
+# rsbinder-broker
+
+**Experimental, unpublished.** A user-space stand-in for the binder driver, for
+systems that have none (FreeBSD first). An rsbinder process connects to the
+broker over a Unix stream socket and sends it the commands it would write to
+`/dev/binder`; the broker does what the driver does between processes:
+translates handles, records the caller, counts references, reports deaths and
+routes each transaction to a thread of its target.
+
+This path is rsbinder's own. Android's libbinder speaks to the kernel driver
+and cannot connect to the broker; `Parcel` contents and AIDL are the same on
+both.
+
+What is here so far:
+
+- `wire`: the frames the two sides exchange, and their codec.

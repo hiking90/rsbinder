@@ -156,7 +156,7 @@ jobs:
         run: |
           rustup target add x86_64-unknown-freebsd
           cargo check --target x86_64-unknown-freebsd --features rsbinder/rpc \
-            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p rsbinder-tools
+            -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
       - name: Check rustdoc
         # docs.rs builds `rsbinder` with `all-features`, so a link that only
         # resolves with `rpc` on still ships — but anyone running `cargo doc`
@@ -269,6 +269,9 @@ jobs:
         # the C header's peer with the runner's own `cc` and `c++` (plan
         # 10-7b P4).
         run: cargo test -p rsbinder-fmq
+      - name: Broker tests (hermetic — plan 21)
+        # The frame codec; nothing in it opens a socket or a binder device.
+        run: cargo test -p rsbinder-broker
       - name: Topic tests (hermetic — plan 15)
         # Needs memfd only: the ring's writer and reader over heap memory and
         # over two mappings of one memfd, forged memory images, the layout of

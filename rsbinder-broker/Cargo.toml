@@ -1,0 +1,15 @@
+[package]
+name = "rsbinder-broker"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "A user-space stand-in for the binder driver (Experimental): the frames an rsbinder process exchanges with it over a Unix socket, and the broker that routes them."
+homepage = { workspace = true }
+repository = { workspace = true }
+readme = "README.md"
+rust-version = { workspace = true }
+keywords = ["binder", "ipc", "broker", "freebsd", "linux"]
+# Not published while the frames can still change (plan 21).
+publish = false
+
+[dependencies]

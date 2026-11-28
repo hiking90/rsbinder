@@ -6,6 +6,7 @@ members = [
     "rsbinder-aidl",
     "rsbinder-macros",
     "rsbinder-fmq",
+    "rsbinder-broker",
     "rsbinder-topic",
     "rsbinder-tools",
     "tests",
