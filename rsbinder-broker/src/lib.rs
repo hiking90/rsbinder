@@ -16,9 +16,11 @@
 //! transaction codes — which is what lets everything above the driver in
 //! rsbinder run on it as it runs on the kernel.
 //!
-//! [`wire`] is the frames the two sides exchange. `broker`, behind the
-//! feature of that name, is the state that routes them: a process that only
-//! connects to a broker needs the first alone.
+//! [`wire`] is the frames the two sides exchange, and [`socket`] how they
+//! and their file descriptors go over a Unix socket. Behind the feature
+//! `broker` are `broker`, the state that routes the frames, and `server`,
+//! which runs that state on its sockets: a process that only connects to a
+//! broker needs neither.
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -27,4 +29,7 @@
 
 #[cfg(feature = "broker")]
 pub mod broker;
+#[cfg(feature = "broker")]
+pub mod server;
+pub mod socket;
 pub mod wire;

@@ -21,3 +21,4 @@ all-features = true
 broker = []
 
 [dependencies]
+rustix = { workspace = true, features = ["net", "event"] }
