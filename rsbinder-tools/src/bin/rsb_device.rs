@@ -6,7 +6,8 @@ use std::path::Path;
 
 use anstyle::*;
 use rsbinder::*;
-use rsbinder_tools::nss::{gid_for_group, uid_for_owner, NssError, MAX_ID};
+use rsbinder_tools::access::{chown_id, lookup_error, parse_mode};
+use rsbinder_tools::nss::{gid_for_group, uid_for_owner};
 
 /// Exact target match: a substring match on "binder" also hits `hwbinder` / `vndbinder` mounts.
 fn is_mounted(binderfs_path: &Path) -> std::io::Result<bool> {
@@ -48,35 +49,6 @@ fn mounts_text_contains_target(mounts: &str, target: &Path) -> bool {
 /// Root-only: binder has no in-kernel access control, so the node's mode is the only gate.
 const DEFAULT_DEVICE_MODE: u32 = 0o600;
 
-/// Rejects set-uid/set-gid/sticky: meaningless on a char device, and the shape of a typo.
-fn parse_mode(spec: &str) -> std::result::Result<u32, String> {
-    let digits = spec
-        .strip_prefix("0o")
-        .or_else(|| spec.strip_prefix("0O"))
-        .unwrap_or(spec);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() && b < b'8') {
-        return Err(format!("mode must be octal digits, got {spec:?}"));
-    }
-    let mode = u32::from_str_radix(digits, 8).map_err(|e| format!("invalid mode {spec:?}: {e}"))?;
-    if mode > 0o777 {
-        return Err(format!(
-            "mode {spec:?} out of range: set-uid/set-gid/sticky bits are not \
-             accepted on a device node (max 777)"
-        ));
-    }
-    Ok(mode)
-}
-
-/// A name the database maps to `(uid_t)-1`, which chown(2) reads as "leave unchanged".
-fn chown_id(kind: &str, spec: &str, id: u32) -> std::result::Result<u32, String> {
-    if id > MAX_ID {
-        return Err(format!(
-            "{spec:?} has {kind} {id}, which chown(2) reads as \"leave unchanged\""
-        ));
-    }
-    Ok(id)
-}
-
 /// The mode to set before a chown, if any: `old & new` grants nothing that `old` does not.
 fn mode_before_chown(old: u32, new: u32) -> Option<u32> {
     let old = old & 0o7777;
@@ -90,16 +62,6 @@ fn describe_id(kind: &str, spec: &str, id: u32) -> String {
         format!("{kind} {id}")
     } else {
         format!("{spec} ({kind} {id})")
-    }
-}
-
-/// A failed name lookup, with the way around a name the database does not have.
-fn lookup_error(err: NssError, kind: &str, id: &str) -> String {
-    match err {
-        NssError::OutOfRange { .. } => err.to_string(),
-        _ => {
-            format!("{err}\nA {kind} absent from the {kind} database can be given by numeric {id}.")
-        }
     }
 }
 
@@ -417,6 +379,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsbinder_tools::nss::{NssError, MAX_ID};
 
     /// `"binder"` substring matches `hwbinder` / `vndbinder` mounts — must reject.
     #[test]

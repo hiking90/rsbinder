@@ -18,6 +18,15 @@ and `rsb_service topics`:
 $ cargo install rsbinder-tools --features topic
 ```
 
+The feature `broker`, off by default and experimental, lets `rsb_hub` serve
+without a binder device: `rsb_hub --socket` runs a user-space broker on a Unix
+socket (`/var/run/rsbinder/broker` unless a path is given), and processes
+built with rsbinder's `broker` feature reach it with `ProcessState::init` on
+that path, or with `init_default` on a machine that has no binder device.
+`--socket-mode`, `--socket-owner` and `--socket-group` decide who may connect
+(default `0600`). Android's libbinder cannot connect to it. It builds from the
+repository only: the broker's crate is not published yet.
+
 ### From source
 ```bash
 $ git clone https://github.com/hiking90/rsbinder.git

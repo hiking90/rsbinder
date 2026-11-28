@@ -927,6 +927,7 @@ dependencies = [
  "libc",
  "log",
  "rsbinder",
+ "rsbinder-broker",
  "rsbinder-topic",
  "rustix",
  "serde",

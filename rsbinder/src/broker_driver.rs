@@ -330,9 +330,11 @@ impl BrokerProcess {
                 Some(link) => link,
                 empty => empty.insert(self.link()?),
             };
+            let mut consumed = write.len();
+            let reads = !read.is_empty();
             // SAFETY: the caller's contract.
-            let sent = unsafe { self.send_commands(Some(&mut *link), write, !read.is_empty()) };
-            bwr.write_consumed = write.len() as _;
+            let sent = unsafe { self.send_commands(Some(&mut *link), write, reads, &mut consumed) };
+            bwr.write_consumed = consumed as _;
             if let Err(error) = sent {
                 // A reply that could not be sent: the caller is told by the connection's end.
                 if error == Errno::MSGSIZE {
@@ -354,10 +356,11 @@ impl BrokerProcess {
             Ok(done) => done,
             // The thread's locals, its connection among them, are gone: the process's takes over.
             Err(_) => {
+                let mut consumed = write.len();
                 // SAFETY: the caller's contract.
-                unsafe { self.send_commands(None, write, false) }?;
-                bwr.write_consumed = write.len() as _;
-                Ok(())
+                let sent = unsafe { self.send_commands(None, write, false, &mut consumed) };
+                bwr.write_consumed = consumed as _;
+                sent
             }
         }
     }
@@ -372,10 +375,12 @@ impl BrokerProcess {
         mut link: Option<&mut Link>,
         write: &[u8],
         reads: bool,
+        consumed: &mut usize,
     ) -> Result<(), Errno> {
         let mut frames = Vec::new();
         let mut rest = write;
         while let Some((command, tail)) = rest.split_first_chunk::<4>() {
+            let at = write.len() - rest.len();
             let command = u32::from_ne_bytes(*command);
             let size = ((command >> 16) & 0x3fff) as usize;
             let (argument, tail) = tail.split_at_checked(size).ok_or(Errno::INVAL)?;
@@ -451,8 +456,16 @@ impl BrokerProcess {
                 binder::BC_DEAD_BINDER_DONE => ToBroker::DeadBinderDone {
                     cookie: long(0).ok_or(Errno::INVAL)?,
                 },
-                // What the broker has no frame for: the driver's answer to a command it has not.
-                _ => return Err(Errno::INVAL),
+                // No frame for it: the driver's `-EINVAL`, consumed up to it, the ones before sent.
+                _ => {
+                    *consumed = at;
+                    match &link {
+                        Some(link) => link.channel.write(&frames, &[]).map_err(errno)?,
+                        None if frames.is_empty() => {}
+                        None => self.control().write(&frames, &[]).map_err(errno)?,
+                    }
+                    return Err(Errno::INVAL);
+                }
             };
             frame.encode(&mut frames).map_err(|_| Errno::INVAL)?;
         }

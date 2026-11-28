@@ -150,6 +150,21 @@ impl TransportCaps {
         Self::of_driver()
     }
 
+    /// Not part of the API: whether a call on `binder` goes through this process's binder
+    /// driver, the kernel's or a user-space broker, and not through an RPC session. A driver
+    /// of either kind passes file descriptors between processes of one host and tells of a
+    /// death, which is what a shared-memory ring is set up on.
+    #[doc(hidden)]
+    pub fn __on_driver(binder: &crate::SIBinder) -> bool {
+        #[cfg(feature = "rpc")]
+        return !(**binder).as_any().is::<crate::rpc::RpcProxy>();
+        #[cfg(not(feature = "rpc"))]
+        {
+            let _ = binder;
+            true
+        }
+    }
+
     /// What the driver in use has: [`KERNEL`](Self::KERNEL), or on a user-space broker (feature
     /// `broker`) all of it but [`KERNEL_KNOBS`](Self::KERNEL_KNOBS), which are the kernel's.
     pub(crate) fn of_driver() -> Self {

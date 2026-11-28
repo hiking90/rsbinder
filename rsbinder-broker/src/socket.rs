@@ -73,9 +73,12 @@ pub type Frame<'a> = (Header, &'a [u8], Vec<OwnedFd>);
 /// What has been read from a connection and not yet taken as frames.
 #[derive(Default)]
 pub struct Inbox {
+    /// Room to read into, written once when it grows: what was read is `at..end` of it.
     bytes: Vec<u8>,
     /// Where the bytes not yet taken start.
     at: usize,
+    /// Where the bytes read end.
+    end: usize,
     descriptors: VecDeque<OwnedFd>,
 }
 
@@ -94,12 +97,16 @@ impl Inbox {
     /// system dropped descriptors, and the socket's own failures.
     pub fn fill(&mut self, socket: impl AsFd, wait: bool) -> Result<bool, StreamError> {
         // What was taken goes once it is at least half of what is held: each byte moves once.
-        if self.at >= self.bytes.len() - self.at {
-            self.bytes.drain(..self.at);
+        if self.at >= self.end - self.at {
+            self.bytes.copy_within(self.at..self.end, 0);
+            self.end -= self.at;
             self.at = 0;
         }
-        let filled = self.bytes.len();
-        self.bytes.resize(filled + CHUNK, 0);
+        let filled = self.end;
+        // Zeroed when the room grows, not at each read: a read then costs what it reads.
+        if self.bytes.len() < filled + CHUNK {
+            self.bytes.resize(filled + CHUNK, 0);
+        }
         let mut space = [MaybeUninit::uninit(); FD_SPACE];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let flags = if wait {
@@ -117,14 +124,13 @@ impl Inbox {
         let read = match read {
             Ok(read) => read,
             Err(error) => {
-                self.bytes.truncate(filled);
                 if error == Errno::AGAIN || error == Errno::WOULDBLOCK {
                     return Ok(false);
                 }
                 return Err(StreamError::Io(error.into()));
             }
         };
-        self.bytes.truncate(filled + read.bytes);
+        self.end = filled + read.bytes;
         for message in control.drain() {
             if let RecvAncillaryMessage::ScmRights(descriptors) = message {
                 for descriptor in descriptors {
@@ -147,7 +153,7 @@ impl Inbox {
     /// Whether the bytes of a whole frame have been read: [`frame`](Self::frame) would not ask
     /// for more.
     pub fn ready(&self) -> bool {
-        let unread = &self.bytes[self.at..];
+        let unread = &self.bytes[self.at..self.end];
         let header = unread.first_chunk::<HEADER_LEN>();
         // A header that is none counts: `frame` has an answer for it, an error.
         header.is_some_and(|header| match Header::decode(*header) {
@@ -164,7 +170,7 @@ impl Inbox {
     ///
     /// [`StreamError::Wire`] and [`StreamError::Descriptors`]; the connection is to be closed.
     pub fn frame(&mut self) -> Result<Option<Frame<'_>>, StreamError> {
-        let unread = &self.bytes[self.at..];
+        let unread = &self.bytes[self.at..self.end];
         let Some(header) = unread.first_chunk::<HEADER_LEN>() else {
             // Descriptors with no byte of a frame behind them belong to nothing.
             if unread.is_empty() && !self.descriptors.is_empty() {

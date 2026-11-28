@@ -11,15 +11,20 @@ This path is rsbinder's own. Android's libbinder speaks to the kernel driver
 and cannot connect to the broker; `Parcel` contents and AIDL are the same on
 both.
 
-What is here so far:
+What is here:
 
 - `wire`: the frames the two sides exchange, and their codec.
-- `broker` (feature `broker`): the state that routes them, with no I/O in it.
-  So far a synchronous call and its reply: which thread a call goes to, a
-  call back into a waiting thread, what a caller is told when the other end
-  is gone; the objects a parcel carries: handles, the counts on them, and
-  what an object's owner is told as references come and go; oneway calls,
-  one at a time for an object; the bytes a process receives at a time; and
-  death notifications; the request for more threads; and file descriptors,
-  which it passes on with the parcel that lists them. What reads and
-  writes the sockets is not here yet.
+- `socket`: frames and their file descriptors on a Unix stream socket.
+- `broker` (feature `broker`): the state that routes them, with no I/O in it:
+  which thread a call goes to, a call back into a waiting thread, what a
+  caller is told when the other end is gone; the objects a parcel carries:
+  handles, the counts on them, and what an object's owner is told as
+  references come and go; oneway calls, one at a time for an object; the
+  bytes a process receives at a time; death notifications; the request for
+  more threads; and file descriptors, which it passes on with the parcel
+  that lists them.
+- `server` (feature `broker`): that state on its sockets, one thread and
+  `poll(2)`.
+
+`rsb_hub --socket` (rsbinder-tools feature `broker`) runs it beside the
+service manager, and rsbinder's feature `broker` is the process's side.

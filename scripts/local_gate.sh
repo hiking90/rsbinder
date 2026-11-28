@@ -244,6 +244,12 @@ tier_hermetic() {
     run "rsbinder-fmq" tpass cargo test -p rsbinder-fmq
     run "rsbinder-broker" tpass cargo test -p rsbinder-broker --all-features
     linux_run "broker end to end" tpass cargo test -p rsbinder --features broker --test broker_end_to_end
+    # Plan 21: the driver-backed suites with no binder device in sight, in a namespace of its own.
+    if unshare -Urm true 2>/dev/null; then
+        run "broker suite (rsb_hub --socket)" ./scripts/run_broker_suite.sh
+    else
+        skip "broker suite (rsb_hub --socket)" "needs unprivileged user namespaces (unshare -Urm)"
+    fi
     # CI does not run loom; a target dir of its own, since the cfg rebuilds every dependency.
     run "rsbinder-fmq loom (EventFlag, Bytes order, unsync reader)" tpass env CARGO_TARGET_DIR=target/loom \
         RUSTFLAGS="--cfg loom" cargo test -p rsbinder-fmq --lib --release loom
@@ -273,6 +279,7 @@ tier_hermetic() {
     run "rsbinder-tools" tpass cargo test -p rsbinder-tools
     run "rsbinder-tools (topic)" tpass cargo test -p rsbinder-tools --features topic
     run "rsbinder-tools (topic, rpc)" tpass cargo test -p rsbinder-tools --features topic,rpc
+    run "rsbinder-tools (broker)" tpass cargo test -p rsbinder-tools --features broker
 
     run "rpc build matrix" rpc_build_matrix
     run "rsbinder lib (no binder device)" bash scripts/ci_rsbinder_lib_tests.sh

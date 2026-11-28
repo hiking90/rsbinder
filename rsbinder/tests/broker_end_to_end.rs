@@ -134,8 +134,14 @@ fn manager(path: &Path) -> ! {
 
 /// The client's process: the calls, each checked.
 fn client(path: &Path) {
-    let process = ProcessState::init(path.to_str().expect("a path in UTF-8"), 0)
-        .expect("the broker at the path");
+    let path = path.to_str().expect("a path in UTF-8");
+    // Threads that race to be first all get the one state: a broker is connected to once.
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| ProcessState::init(path, 0).expect("the broker at the path"));
+        }
+    });
+    let process = ProcessState::init(path, 0).expect("the broker at the path");
     let manager = process.context_object().expect("handle 0");
     let proxy = manager.as_proxy().expect("a proxy for handle 0");
 

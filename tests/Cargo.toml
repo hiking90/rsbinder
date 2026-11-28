@@ -19,6 +19,8 @@ rpc-tcp-debug = ["rsbinder/rpc-tcp-debug", "rpc"]
 # Plan 10-9: AIDL spans (`tests/aidl_spans.rs`). `tracing` itself is for the
 # test's own subscriber.
 tracing = ["rsbinder/tracing", "dep:tracing"]
+# Plan 21: the suite on a user-space broker (`scripts/run_broker_suite.sh`).
+broker = ["rsbinder/broker"]
 
 [dependencies]
 rsbinder = { workspace = true, features = ["android_10_plus"] }

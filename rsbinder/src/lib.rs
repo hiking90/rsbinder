@@ -484,6 +484,12 @@ pub const DEFAULT_BINDER_PATH: &str = "/dev/binderfs/binder";
 pub const DEFAULT_BINDERFS_PATH: &str = "/dev/binderfs";
 /// Legacy binder device path used on Android 10 and earlier.
 pub const LEGACY_BINDER_PATH: &str = "/dev/binder";
+/// Default path of the socket of a user-space broker (Experimental, plan 21),
+/// where `rsb_hub --socket` listens and `ProcessState::init_default` looks on
+/// a machine without a binder device. Under `/var/run`, which Linux and
+/// FreeBSD both have.
+#[cfg(feature = "broker")]
+pub const DEFAULT_BROKER_PATH: &str = "/var/run/rsbinder/broker";
 
 /// Returns `true` when the runtime Android SDK version is at least `version`.
 /// On non-Android platforms this always returns `true`.

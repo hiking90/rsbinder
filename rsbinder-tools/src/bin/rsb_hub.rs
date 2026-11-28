@@ -2098,6 +2098,111 @@ fn abort_on_a_background_panic() {
     }));
 }
 
+/// Opens the binder device, single-threaded as AOSP's `setThreadPoolMaxThreadCount(0)`.
+fn open_device(binder_path: &str, device_name: &str) {
+    if let Err(e) = ProcessState::init(binder_path, 0) {
+        // The path itself, not the status: `NameNotFound` is not only ENOENT.
+        let absent = std::fs::metadata(binder_path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        let hint = if absent {
+            format!(
+                "\nCreate it first, for example\n    \
+                 sudo rsb_device {device_name} --group binder --mode 0660"
+            )
+        } else {
+            String::new()
+        };
+        fail(format_args!(
+            "rsb_hub: cannot open the binder device {binder_path}: {e}{hint}"
+        ));
+    }
+}
+
+/// The arguments that put the hub on a broker's socket instead of a binder device.
+#[cfg(feature = "broker")]
+fn socket_args(command: clap::Command) -> clap::Command {
+    command
+        .arg(
+            clap::Arg::new("socket")
+                .long("socket")
+                .value_name("PATH")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value(rsbinder::DEFAULT_BROKER_PATH)
+                .conflicts_with("device")
+                .help(
+                    "Experimental. Serve on a Unix socket through a user-space broker \
+                     instead of a binder device, for a system without a binder driver. \
+                     Processes reach the hub with ProcessState::init on the same path \
+                     (rsbinder feature `broker`); libbinder cannot. Without PATH: \
+                     /var/run/rsbinder/broker, where ProcessState::init_default looks \
+                     when there is no device",
+                ),
+        )
+        .arg(
+            clap::Arg::new("socket-mode")
+                .long("socket-mode")
+                .value_name("MODE")
+                .requires("socket")
+                .help("Octal permission bits for the socket (default: 0600, the owner only)"),
+        )
+        .arg(
+            clap::Arg::new("socket-owner")
+                .long("socket-owner")
+                .value_name("USER")
+                .requires("socket")
+                .help("User name or numeric uid to own the socket (default: unchanged)"),
+        )
+        .arg(
+            clap::Arg::new("socket-group")
+                .long("socket-group")
+                .value_name("GROUP")
+                .requires("socket")
+                .help("Group name or numeric gid to own the socket (default: unchanged)"),
+        )
+}
+
+/// `--socket` and who may connect to it, read as `rsb_device` reads its own three.
+#[cfg(feature = "broker")]
+fn requested_socket(
+    matches: &clap::ArgMatches,
+) -> Option<(PathBuf, rsbinder_tools::broker::Access)> {
+    use rsbinder_tools::access::{chown_id, lookup_error, parse_mode};
+    use rsbinder_tools::nss::{gid_for_group, uid_for_owner};
+
+    let path = PathBuf::from(matches.get_one::<String>("socket")?);
+    let stop = |err: String| -> ! { fail(format_args!("rsb_hub: {err}")) };
+    let mut access = rsbinder_tools::broker::Access::default();
+    if let Some(spec) = matches.get_one::<String>("socket-mode") {
+        access.mode = parse_mode(spec).unwrap_or_else(|e| stop(e));
+    }
+    if let Some(spec) = matches.get_one::<String>("socket-owner") {
+        let uid = uid_for_owner(spec).unwrap_or_else(|e| stop(lookup_error(e, "user", "uid")));
+        access.uid = Some(chown_id("uid", spec, uid).unwrap_or_else(|e| stop(e)));
+    }
+    if let Some(spec) = matches.get_one::<String>("socket-group") {
+        let gid = gid_for_group(spec).unwrap_or_else(|e| stop(lookup_error(e, "group", "gid")));
+        access.gid = Some(chown_id("gid", spec, gid).unwrap_or_else(|e| stop(e)));
+    }
+    Some((path, access))
+}
+
+/// Starts the broker on `listener` and makes this process a process of it.
+#[cfg(feature = "broker")]
+fn serve_socket(listener: std::os::unix::net::UnixListener, path: &str) {
+    let ended = |e| fail(format_args!("rsb_hub: the broker ended: {e}"));
+    let stream = rsbinder_tools::broker::start(listener, ended).unwrap_or_else(|e| {
+        fail(format_args!(
+            "rsb_hub: cannot start the broker on {path}: {e}"
+        ))
+    });
+    if let Err(e) = ProcessState::init_on_broker(stream, 0) {
+        fail(format_args!(
+            "rsb_hub: cannot connect to the broker on {path}: {e}"
+        ));
+    }
+}
+
 fn main() {
     let _ = STARTED.set(std::time::Instant::now());
     rsbinder_tools::logging::init_daemon("rsb_hub", "warn");
@@ -2107,7 +2212,7 @@ fn main() {
     }
     let notifier = Arc::new(Notifier::from_environment());
 
-    let matches = clap::Command::new("rsb_hub")
+    let command = clap::Command::new("rsb_hub")
         .version(env!("CARGO_PKG_VERSION"))
         .author(env!("CARGO_PKG_AUTHORS"))
         .about("A service manager for Binder IPC on Linux. Facilitates service registration, discovery, and management.")
@@ -2181,14 +2286,24 @@ fn main() {
             Note: The binder device must be created first using rsb_device.\n    \
             rsb_hub denies every request that its policy does not allow, and \n    \
             refuses to start when no policy can be loaded.",
-        )
-        .get_matches();
+        );
+    #[cfg(feature = "broker")]
+    let command = socket_args(command);
+    let matches = command.get_matches();
 
     abort_on_a_background_panic();
 
     let device_name = matches
         .get_one::<String>("device")
         .expect("device has a default value");
+    #[cfg(feature = "broker")]
+    let socket = requested_socket(&matches);
+    #[cfg(feature = "broker")]
+    let binder_path = match &socket {
+        Some((path, _)) => path.display().to_string(),
+        None => format!("{}/{}", DEFAULT_BINDERFS_PATH, device_name),
+    };
+    #[cfg(not(feature = "broker"))]
     let binder_path = format!("{}/{}", DEFAULT_BINDERFS_PATH, device_name);
     let allow_cross_uid_overwrite = matches.get_flag("allow-cross-uid-overwrite");
     if allow_cross_uid_overwrite {
@@ -2247,26 +2362,31 @@ fn main() {
             format!("serving; {summary}"),
         )
     };
+    // Once the configuration is in: a hub that will not start leaves no socket behind.
+    #[cfg(feature = "broker")]
+    let listener = socket.as_ref().map(|(path, access)| {
+        rsbinder_tools::broker::bind(path, *access).unwrap_or_else(|e| {
+            fail(format_args!(
+                "rsb_hub: cannot listen on {}: {e}",
+                path.display()
+            ))
+        })
+    });
     spawn_signal_thread(reloadable, Arc::clone(&notifier));
 
-    log::info!("Starting rsb_hub with binder device: {}", binder_path);
+    #[cfg(feature = "broker")]
+    let on_socket = listener.is_some();
+    #[cfg(feature = "broker")]
+    if let Some(listener) = listener {
+        log::info!("Starting rsb_hub with a broker on {binder_path}");
+        serve_socket(listener, &binder_path);
+    }
+    #[cfg(not(feature = "broker"))]
+    let on_socket = false;
 
-    // 0 = AOSP's `setThreadPoolMaxThreadCount(0)`: single-threaded like `servicemanager`.
-    if let Err(e) = ProcessState::init(&binder_path, 0) {
-        // The path itself, not the status: `NameNotFound` is not only ENOENT.
-        let absent = std::fs::metadata(&binder_path)
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        let hint = if absent {
-            format!(
-                "\nCreate it first, for example\n    \
-                 sudo rsb_device {device_name} --group binder --mode 0660"
-            )
-        } else {
-            String::new()
-        };
-        fail(format_args!(
-            "rsb_hub: cannot open the binder device {binder_path}: {e}{hint}"
-        ));
+    if !on_socket {
+        log::info!("Starting rsb_hub with binder device: {}", binder_path);
+        open_device(&binder_path, device_name);
     }
     // AOSP `main.cpp`. Before any thread uses binder, so each copies it (plan 16 D1 S2).
     ProcessState::as_self().set_call_restriction(CallRestriction::FatalIfNotOneway);

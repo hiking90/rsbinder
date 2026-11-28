@@ -1054,6 +1054,15 @@ impl ProcessState {
         Ok(ps)
     }
 
+    /// Held from the check for an existing state to setting one, so one caller connects.
+    #[cfg(feature = "broker")]
+    fn connecting() -> std::sync::MutexGuard<'static, ()> {
+        static CONNECTING: Mutex<()> = Mutex::new(());
+        CONNECTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The existing state whatever it was built with, or a new one; callers compare the settings.
     pub(crate) fn init_or_existing(
         driver_name: &str,
@@ -1061,6 +1070,13 @@ impl ProcessState {
         mmap_size: usize,
     ) -> Result<&'static ProcessState> {
         let cell = Self::instance();
+        if let Some(existing) = cell.get() {
+            return Ok(existing);
+        }
+        // A device opened twice by racing callers is closed by the loser; a broker connects once.
+        #[cfg(feature = "broker")]
+        let _connecting = Self::connecting();
+        #[cfg(feature = "broker")]
         if let Some(existing) = cell.get() {
             return Ok(existing);
         }
@@ -1099,6 +1115,7 @@ impl ProcessState {
         max_threads: u32,
     ) -> Result<&'static ProcessState> {
         let cell = Self::instance();
+        let _connecting = Self::connecting();
         if cell.get().is_some() {
             return Err(StatusCode::AlreadyExists);
         }
@@ -1132,6 +1149,14 @@ impl ProcessState {
     /// The path is `DEFAULT_BINDER_PATH` (`/dev/binderfs/binder`), falling
     /// back to `LEGACY_BINDER_PATH` when that does not exist. Errors and
     /// the repeated-call rule are [`init`](Self::init)'s.
+    ///
+    /// With the `broker` feature (Experimental, plan 21) a machine with
+    /// neither device uses the broker's socket, `DEFAULT_BROKER_PATH`. A
+    /// device that exists is always the choice, also when this process may
+    /// not open it: that is an error, not a reason to look elsewhere. On a
+    /// system that has a binder driver the socket is used only when it
+    /// exists, so a machine with nothing to open still names the device in
+    /// its error.
     pub fn init_default() -> Result<&'static ProcessState> {
         Self::init(Self::default_driver_path(), DEFAULT_MAX_BINDER_THREADS)
     }
@@ -1139,10 +1164,17 @@ impl ProcessState {
     /// The driver path [`init_default`](Self::init_default) would use.
     pub(crate) fn default_driver_path() -> &'static str {
         if Path::new(crate::DEFAULT_BINDER_PATH).exists() {
-            crate::DEFAULT_BINDER_PATH
-        } else {
-            crate::LEGACY_BINDER_PATH
+            return crate::DEFAULT_BINDER_PATH;
         }
+        #[cfg(feature = "broker")]
+        {
+            let has_driver = cfg!(any(target_os = "linux", target_os = "android"));
+            let device = has_driver && Path::new(crate::LEGACY_BINDER_PATH).exists();
+            if !device && (!has_driver || Path::new(crate::DEFAULT_BROKER_PATH).exists()) {
+                return crate::DEFAULT_BROKER_PATH;
+            }
+        }
+        crate::LEGACY_BINDER_PATH
     }
 
     /// Register `binder` as this process's binder context manager
