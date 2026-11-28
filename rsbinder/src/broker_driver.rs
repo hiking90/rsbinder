@@ -74,6 +74,9 @@ impl Channel {
 
     /// Writes `bytes`, frames back to back, the descriptors with the first byte.
     fn write(&self, bytes: &[u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let mut sent = send(&self.stream, bytes, descriptors, true)?;
         while sent < bytes.len() {
             sent += send(&self.stream, &bytes[sent..], &[], true)?;
@@ -110,6 +113,13 @@ struct Link {
     taken: u64,
     /// `BR_*` bytes made here and not yet given to a read.
     pending: Vec<u8>,
+}
+
+/// Frames back to back for one `sendmsg`, and the descriptors that go with the first of them.
+#[derive(Default)]
+struct Batch<'a> {
+    frames: Vec<u8>,
+    descriptors: Vec<BorrowedFd<'a>>,
 }
 
 thread_local! {
@@ -391,7 +401,49 @@ impl BrokerProcess {
         reads: bool,
         consumed: &mut usize,
     ) -> Result<(), Errno> {
-        let mut frames = Vec::new();
+        let mut batch = Batch::default();
+        // SAFETY: the caller's contract.
+        let mut done = unsafe { self.frames_of(&mut link, write, consumed, &mut batch) };
+        if let (Ok(()), Some(link)) = (&done, &link) {
+            // With nothing in hand the read will wait: the broker is to know it does.
+            let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
+            if reads && !in_hand {
+                let wait = ToBroker::Wait {
+                    consumed: link.taken,
+                };
+                done = wait.encode(&mut batch.frames).map_err(|_| Errno::INVAL);
+            }
+        }
+        // The frames before a command that failed go all the same: the driver has done those.
+        let sent = self.write_batch(link.as_deref(), &mut batch);
+        done.and(sent)
+    }
+
+    /// Writes `batch` in one `sendmsg`, on the process's connection without a `link`; empties it.
+    fn write_batch(&self, link: Option<&Link>, batch: &mut Batch<'_>) -> Result<(), Errno> {
+        let (frames, with) = (&batch.frames, &batch.descriptors);
+        let written = match link {
+            Some(link) => link.channel.write(frames, with),
+            None if frames.is_empty() => Ok(()),
+            None => self.control().write(frames, with),
+        };
+        batch.frames.clear();
+        batch.descriptors.clear();
+        written.map_err(errno)
+    }
+
+    /// Appends the frames of `write`'s commands to `batch`, written out first where one has fds.
+    ///
+    /// # Safety
+    ///
+    /// As [`write_read`](Self::write_read).
+    unsafe fn frames_of<'a>(
+        &self,
+        link: &mut Option<&mut Link>,
+        write: &[u8],
+        consumed: &mut usize,
+        batch: &mut Batch<'a>,
+    ) -> Result<(), Errno> {
         let mut rest = write;
         while let Some((command, tail)) = rest.split_first_chunk::<4>() {
             let at = write.len() - rest.len();
@@ -417,18 +469,24 @@ impl BrokerProcess {
             let frame = match command {
                 binder::BC_TRANSACTION | binder::BC_REPLY => {
                     let reply = command == binder::BC_REPLY;
-                    let channel = match &link {
-                        Some(link) => &link.channel,
-                        None => return Err(Errno::INVAL),
-                    };
-                    channel.write(&frames, &[]).map_err(errno)?;
-                    frames.clear();
+                    if link.is_none() {
+                        return Err(Errno::INVAL);
+                    }
+                    let mut frame = Vec::new();
                     // SAFETY: the caller's contract.
-                    match unsafe { transaction(channel, argument, reply) } {
-                        Ok(()) => continue,
+                    match unsafe { transaction(argument, reply, &mut frame) } {
+                        Ok(descriptors) => {
+                            // Descriptors go with the first byte of a write: this frame starts one.
+                            if !descriptors.is_empty() {
+                                self.write_batch(link.as_deref(), batch)?;
+                                batch.descriptors = descriptors;
+                            }
+                            batch.frames.extend_from_slice(&frame);
+                            continue;
+                        }
                         Err(Errno::MSGSIZE) => {
                             let refused = binder::BR_FAILED_REPLY.to_ne_bytes();
-                            if let Some(link) = &mut link {
+                            if let Some(link) = link {
                                 link.pending.extend_from_slice(&refused);
                             }
                             if reply {
@@ -470,34 +528,15 @@ impl BrokerProcess {
                 binder::BC_DEAD_BINDER_DONE => ToBroker::DeadBinderDone {
                     cookie: long(0).ok_or(Errno::INVAL)?,
                 },
-                // No frame for it: the driver's `-EINVAL`, consumed up to it, the ones before sent.
+                // No frame for it: the driver's `-EINVAL`, consumed up to it.
                 _ => {
                     *consumed = at;
-                    match &link {
-                        Some(link) => link.channel.write(&frames, &[]).map_err(errno)?,
-                        None if frames.is_empty() => {}
-                        None => self.control().write(&frames, &[]).map_err(errno)?,
-                    }
                     return Err(Errno::INVAL);
                 }
             };
-            frame.encode(&mut frames).map_err(|_| Errno::INVAL)?;
+            frame.encode(&mut batch.frames).map_err(|_| Errno::INVAL)?;
         }
-        match link {
-            Some(link) => {
-                // With nothing in hand the read will wait: the broker is to know it does.
-                let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
-                if reads && !in_hand {
-                    let wait = ToBroker::Wait {
-                        consumed: link.taken,
-                    };
-                    wait.encode(&mut frames).map_err(|_| Errno::INVAL)?;
-                }
-                link.channel.write(&frames, &[]).map_err(errno)
-            }
-            None if frames.is_empty() => Ok(()),
-            None => self.control().write(&frames, &[]).map_err(errno),
-        }
+        Ok(())
     }
 
     /// Fills `read`: `BR_NOOP`, then each frame's command up to one that ends a read or will not fit.
@@ -556,13 +595,11 @@ impl Channel {
                 let frame = FromBroker::decode(header, body).map_err(StreamError::Wire)?;
                 return Ok(Some(take(frame, descriptors)));
             }
-            // What is on the socket already is read without waiting, whatever `waits` says.
-            if !self.inbox.fill(&self.stream, false)? {
-                if !waits {
-                    return Ok(None);
-                }
-                self.inbox.fill(&self.stream, true)?;
+            // The socket is read to wait only: frames sent together have come together.
+            if !waits {
+                return Ok(None);
             }
+            self.inbox.fill(&self.stream, true)?;
         }
     }
 }
@@ -677,13 +714,17 @@ fn delivery(
     });
 }
 
-/// Sends the transaction a `binder_transaction_data` describes; `EMSGSIZE` if no frame holds it.
+/// Appends a described transaction's frame to `out`; its descriptors, or `EMSGSIZE` and no frame.
 ///
 /// # Safety
 ///
 /// The data and the offsets it names are readable for their sizes, and the file descriptors in
-/// its `BINDER_TYPE_FD` objects are open.
-unsafe fn transaction(channel: &Channel, argument: &[u8], reply: bool) -> Result<(), Errno> {
+/// its `BINDER_TYPE_FD` objects are open, for as long as `'a`.
+unsafe fn transaction<'a>(
+    argument: &[u8],
+    reply: bool,
+    out: &mut Vec<u8>,
+) -> Result<Vec<BorrowedFd<'a>>, Errno> {
     let size = std::mem::size_of::<binder::binder_transaction_data>();
     if argument.len() < size {
         return Err(Errno::INVAL);
@@ -708,10 +749,10 @@ unsafe fn transaction(channel: &Channel, argument: &[u8], reply: bool) -> Result
         .flat_map(|word| u64::from_ne_bytes(*word.first_chunk().unwrap_or(&[0; 8])).to_le_bytes())
         .collect();
     let offsets = Offsets::from_le_bytes(&listed).ok_or(Errno::INVAL)?;
-    let descriptors: Vec<BorrowedFd<'_>> = descriptor_objects(data, offsets)
+    let descriptors: Vec<BorrowedFd<'a>> = descriptor_objects(data, offsets)
         .into_iter()
         .filter_map(|at| word_at(data, at + 8))
-        // SAFETY: the caller's contract: open for as long as this call lasts.
+        // SAFETY: the caller's contract: open for as long as `'a`.
         .map(|number| unsafe { BorrowedFd::borrow_raw(number as i32) })
         .collect();
     let parcel = Outgoing {
@@ -727,7 +768,10 @@ unsafe fn transaction(channel: &Channel, argument: &[u8], reply: bool) -> Result
     } else {
         ToBroker::Transaction(parcel)
     };
-    let mut bytes = Vec::new();
-    frame.encode(&mut bytes).map_err(|_| Errno::MSGSIZE)?;
-    channel.write(&bytes, &descriptors).map_err(errno)
+    let before = out.len();
+    if frame.encode(out).is_err() {
+        out.truncate(before);
+        return Err(Errno::MSGSIZE);
+    }
+    Ok(descriptors)
 }

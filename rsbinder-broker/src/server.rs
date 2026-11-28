@@ -95,6 +95,11 @@ impl Connection {
             return;
         }
         self.queued += bytes.len();
+        // Bytes with no descriptors of their own follow the last chunk's: one `sendmsg` for both.
+        if let Some(last) = self.outbox.back_mut().filter(|_| descriptors.is_empty()) {
+            last.bytes.extend_from_slice(&bytes);
+            return;
+        }
         let written = 0;
         self.outbox.push_back(Chunk {
             bytes,
@@ -312,6 +317,8 @@ impl Server {
     /// Writes what the broker answered and closes what ended, until neither leaves anything.
     fn settle(&mut self, mut out: Vec<Action<OwnedFd>>, mut ended: Vec<Key>) {
         loop {
+            // Written once each, after every answer is queued: a turn's frames in one `sendmsg`.
+            let mut written: Vec<Key> = Vec::new();
             for action in out.drain(..) {
                 let (key, frames, descriptors, at) = match action {
                     Action::ToProcess { process, frames } => {
@@ -331,12 +338,21 @@ impl Server {
                 let Some(connection) = self.connections.get_mut(&key) else {
                     continue;
                 };
-                // The descriptors go with the first byte of their frame: a write of its own.
+                // Descriptors go with the first byte of their frame: a write that starts there.
                 let mut frames = frames;
-                let with = frames.split_off(at.min(frames.len()));
-                connection.queue(frames, Vec::new());
-                connection.queue(with, descriptors);
-                if !connection.flush() {
+                if !descriptors.is_empty() {
+                    let with = frames.split_off(at.min(frames.len()));
+                    connection.queue(frames, Vec::new());
+                    frames = with;
+                }
+                connection.queue(frames, descriptors);
+                if !written.contains(&key) {
+                    written.push(key);
+                }
+            }
+            for key in written {
+                let flushed = self.connections.get_mut(&key).map(Connection::flush);
+                if flushed == Some(false) {
                     ended.push(key);
                 }
             }
@@ -694,5 +710,23 @@ mod tests {
         }
         assert!(closed, "the server kept queueing");
         assert_eq!(running.stop().connections(), 0);
+    }
+
+    #[test]
+    fn queued_bytes_share_a_write_up_to_a_frame_with_descriptors() {
+        let (mine, theirs) = UnixStream::pair().expect("a pair");
+        let mut connection = Connection::new(mine);
+        connection.queue(vec![1, 2], Vec::new());
+        connection.queue(vec![3], Vec::new());
+        assert_eq!(connection.outbox.len(), 1);
+        connection.queue(vec![4, 5], vec![OwnedFd::from(theirs)]);
+        connection.queue(vec![6], Vec::new());
+        let chunks: Vec<(&[u8], usize)> = connection
+            .outbox
+            .iter()
+            .map(|chunk| (&chunk.bytes[..], chunk.descriptors.len()))
+            .collect();
+        assert_eq!(chunks, [(&[1, 2, 3][..], 0), (&[4, 5, 6][..], 1)]);
+        assert_eq!(connection.queued, 6);
     }
 }
