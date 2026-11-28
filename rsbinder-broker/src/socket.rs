@@ -144,6 +144,18 @@ impl Inbox {
         Ok(true)
     }
 
+    /// Whether the bytes of a whole frame have been read: [`frame`](Self::frame) would not ask
+    /// for more.
+    pub fn ready(&self) -> bool {
+        let unread = &self.bytes[self.at..];
+        let header = unread.first_chunk::<HEADER_LEN>();
+        // A header that is none counts: `frame` has an answer for it, an error.
+        header.is_some_and(|header| match Header::decode(*header) {
+            Ok(header) => unread.len() >= HEADER_LEN + header.body_len as usize,
+            Err(_) => true,
+        })
+    }
+
     /// The next whole frame read, with its descriptors, or `None` when more bytes are needed.
     ///
     /// The body borrows the inbox: it is taken, and gone from the inbox, when the borrow ends.

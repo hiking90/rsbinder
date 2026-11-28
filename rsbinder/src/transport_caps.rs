@@ -147,6 +147,16 @@ impl TransportCaps {
         }
         #[cfg(not(feature = "rpc"))]
         let _ = binder;
+        Self::of_driver()
+    }
+
+    /// What the driver in use has: [`KERNEL`](Self::KERNEL), or on a user-space broker (feature
+    /// `broker`) all of it but [`KERNEL_KNOBS`](Self::KERNEL_KNOBS), which are the kernel's.
+    pub(crate) fn of_driver() -> Self {
+        #[cfg(feature = "broker")]
+        if crate::broker_driver::active().is_some() {
+            return Self(Self::KERNEL.0 & !Self::KERNEL_KNOBS.0);
+        }
         Self::KERNEL
     }
 

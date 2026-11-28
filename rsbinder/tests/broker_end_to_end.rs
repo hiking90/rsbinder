@@ -1,0 +1,247 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Processes that talk through a user-space broker instead of the binder
+//! driver (feature `broker`, plan 21).
+//!
+//! `ProcessState` is one a process, so the test runs itself again as two
+//! more processes, their roles given in the environment:
+//!
+//! * the manager runs a broker on a socket path, connects to it over a
+//!   socket pair, and registers as the context manager with an object that
+//!   answers three calls;
+//! * the client connects by the path, takes handle 0, and makes the calls.
+//!
+//! What the calls cover: a parcel each way; the caller's process id and
+//! user id as the broker read them from the socket; a local object sent in
+//! a call and called back from inside the call's handler, which is a call
+//! into the thread that waits for the reply; a oneway call; and the same
+//! proxy and native code as on the driver, since nothing above the driver
+//! knows which it is.
+
+#![cfg(all(feature = "broker", any(target_os = "linux", target_os = "android")))]
+
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rsbinder::{
+    Binder, CallingContext, Interface, Parcel, ProcessState, Remotable, Result, SIBinder,
+    StatusCode, TransactionCode, FIRST_CALL_TRANSACTION, FLAG_ONEWAY,
+};
+use rsbinder_broker::broker::Peer;
+use rsbinder_broker::server::{peer_credentials, Server};
+
+const ROLE: &str = "RSBINDER_BROKER_TEST_ROLE";
+const PATH: &str = "RSBINDER_BROKER_TEST_PATH";
+
+const DESCRIPTOR: &str = "rsbinder.test.IBrokerEcho";
+/// A string in; `"echo:"` and the string, the caller's pid and uid out.
+const TX_ECHO: TransactionCode = FIRST_CALL_TRANSACTION;
+/// A binder in; what that binder answers to `TX_ECHO("back")` out.
+const TX_CALL_BACK: TransactionCode = FIRST_CALL_TRANSACTION + 1;
+/// Oneway: adds the number in to a count `TX_COUNT` reads.
+const TX_ADD: TransactionCode = FIRST_CALL_TRANSACTION + 2;
+const TX_COUNT: TransactionCode = FIRST_CALL_TRANSACTION + 3;
+
+/// The object both sides have: the manager's answers the client, the client's the call back.
+struct Echo {
+    name: &'static str,
+    count: Arc<AtomicU32>,
+}
+
+impl Interface for Echo {}
+
+impl Remotable for Echo {
+    fn descriptor() -> &'static str {
+        DESCRIPTOR
+    }
+
+    fn on_transact(
+        &self,
+        code: TransactionCode,
+        reader: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<()> {
+        match code {
+            TX_ECHO => {
+                let text: String = reader.read()?;
+                let caller = CallingContext::current();
+                reply.write(&format!("{}:{text}", self.name))?;
+                reply.write(&caller.pid)?;
+                reply.write(&caller.uid)
+            }
+            TX_CALL_BACK => {
+                let back: SIBinder = reader.read()?;
+                let (text, _, _) = echo(&back, "back")?;
+                reply.write(&text)
+            }
+            TX_ADD => {
+                let number: u32 = reader.read()?;
+                self.count.fetch_add(number, Ordering::SeqCst);
+                Ok(())
+            }
+            TX_COUNT => reply.write(&self.count.load(Ordering::SeqCst)),
+            _ => Err(StatusCode::UnknownTransaction),
+        }
+    }
+
+    fn on_dump(&self, _writer: &mut dyn std::io::Write, _args: &[String]) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn object(name: &'static str) -> SIBinder {
+    let count = Arc::new(AtomicU32::new(0));
+    Binder::new(Echo { name, count }).as_binder()
+}
+
+/// `TX_ECHO` on `target`: the text, the pid and the uid it answers.
+fn echo(target: &SIBinder, text: &str) -> Result<(String, i32, u32)> {
+    let proxy = target.as_proxy().ok_or(StatusCode::BadType)?;
+    let mut data = proxy.prepare_transact(true)?;
+    data.write(&text)?;
+    let mut reply = proxy
+        .submit_transact(TX_ECHO, &data, 0)?
+        .ok_or(StatusCode::UnexpectedNull)?;
+    Ok((reply.read()?, reply.read()?, reply.read()?))
+}
+
+/// The manager's process: a broker on `path`, and this process its context manager.
+fn manager(path: &Path) -> ! {
+    let _ = std::fs::remove_file(path);
+    let mut server = Server::new(peer_credentials);
+    server
+        .listen(UnixListener::bind(path).expect("the socket path"))
+        .expect("listening");
+    let (mine, theirs) = UnixStream::pair().expect("a socket pair");
+    let me = peer_credentials(&mine).expect("this process");
+    server.adopt(theirs, Peer { ..me }, true);
+    std::thread::spawn(move || loop {
+        server.turn(None).expect("a turn of the broker");
+    });
+
+    let process = ProcessState::init_on_broker(mine, 0).expect("the broker's handshake");
+    process
+        .become_context_manager(object("manager"))
+        .expect("the context manager");
+    ProcessState::join_thread_pool().expect("the thread pool");
+    unreachable!("the pool serves until the process is killed");
+}
+
+/// The client's process: the calls, each checked.
+fn client(path: &Path) {
+    let process = ProcessState::init(path.to_str().expect("a path in UTF-8"), 0)
+        .expect("the broker at the path");
+    let manager = process.context_object().expect("handle 0");
+    let proxy = manager.as_proxy().expect("a proxy for handle 0");
+
+    let (text, pid, uid) = echo(&manager, "hello").expect("a call");
+    assert_eq!(text, "manager:hello");
+    assert_eq!(
+        pid,
+        std::process::id() as i32,
+        "the caller's pid, from the socket"
+    );
+    assert_eq!(uid, rustix::process::geteuid().as_raw());
+
+    // A local object goes over, and is called from inside the call that carries it.
+    let mut data = proxy.prepare_transact(true).expect("a parcel");
+    data.write(&object("client"))
+        .expect("a binder in the parcel");
+    let mut reply = proxy
+        .submit_transact(TX_CALL_BACK, &data, 0)
+        .expect("a call that calls back")
+        .expect("its reply");
+    assert_eq!(reply.read::<String>().expect("the text"), "client:back");
+
+    // Oneway calls arrive, each once; the count is the manager's, and outlives a client.
+    let count = |proxy: &rsbinder::ProxyHandle| -> u32 {
+        let data = proxy.prepare_transact(true).expect("a parcel");
+        let reply = proxy.submit_transact(TX_COUNT, &data, 0).expect("a call");
+        reply.expect("its reply").read().expect("the count")
+    };
+    let before = count(proxy);
+    for number in [1u32, 20, 300] {
+        let mut data = proxy.prepare_transact(true).expect("a parcel");
+        data.write(&number).expect("a number");
+        let nothing = proxy
+            .submit_transact(TX_ADD, &data, FLAG_ONEWAY)
+            .expect("a oneway call");
+        assert!(nothing.is_none());
+    }
+    let asked = Instant::now();
+    while count(proxy) != before + 321 {
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "the oneway calls did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Many calls, larger than one read of the socket.
+    let long = "x".repeat(200_000);
+    for _ in 0..50 {
+        let (text, ..) = echo(&manager, &long).expect("a large call");
+        assert_eq!(text.len(), "manager:".len() + long.len());
+    }
+}
+
+/// Not a test of its own: the body of the two other processes, by the role in the environment.
+#[test]
+fn role() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    let path = PathBuf::from(std::env::var(PATH).expect("the socket path"));
+    match role.as_str() {
+        "manager" => manager(&path),
+        "client" => client(&path),
+        other => panic!("no role {other}"),
+    }
+}
+
+fn spawn(role: &str, path: &Path) -> Child {
+    Command::new(std::env::current_exe().expect("this test's binary"))
+        .args(["--exact", "role", "--nocapture", "--test-threads", "1"])
+        .env(ROLE, role)
+        .env(PATH, path)
+        .spawn()
+        .expect("a process")
+}
+
+/// Kills the manager when the test ends, however it ends.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn processes_call_each_other_through_a_broker() {
+    if std::env::var(ROLE).is_ok() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("rsbinder-broker-e2e-{}", std::process::id()));
+    let _manager = Killed(spawn("manager", &path));
+    let started = Instant::now();
+    while UnixStream::connect(&path).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the broker did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Twice: a second client finds the manager as the first left it.
+    for _ in 0..2 {
+        let status = spawn("client", &path).wait().expect("the client's end");
+        assert!(status.success(), "the client failed: {status}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

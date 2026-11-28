@@ -221,6 +221,20 @@ peers; peers of either release still subscribe to each other.
 
 ### Added
 
+- **Experimental:** feature `broker` (off by default, plan 21). On a system
+  without the binder driver, `ProcessState::init` on the path of a Unix
+  socket connects to a user-space broker (`rsbinder-broker`, unpublished)
+  that does the driver's work between processes; a device node is the
+  driver as before. Everything above the driver is the same code: proxies,
+  native objects, `Parcel`, death notifications, file descriptors, the
+  thread pool. `ProcessState::init_on_broker` is for the process the broker
+  runs in, the only one that can become the context manager. This is
+  rsbinder's own path: Android's libbinder cannot connect to a broker.
+  Not there: freezing, extended errors, the oneway spam report, SELinux
+  contexts and priority inheritance, which `TransportCaps` reports by
+  leaving `KERNEL_KNOBS` out. Tested on Linux only
+  (`tests/broker_end_to_end.rs`); nothing starts a broker yet but that
+  test.
 - `Parcel::write_fd` and `Parcel::read_fd`: a file descriptor as a bare fd
   object, the wire of an AIDL `FileDescriptor` argument (AOSP
   `Parcel::writeDupFileDescriptor` / `readUniqueFileDescriptor`, Java

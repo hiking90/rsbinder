@@ -405,7 +405,10 @@ fn enclosing_fn<'a>(lines: &[&'a str], line: usize) -> Option<&'a str> {
         .iter()
         .rev()
         .map(|l| l.trim_start())
-        .find(|l| l.starts_with("fn ") || (l.starts_with("pub") && l.contains(" fn ")))
+        .find(|l| {
+            let private = l.starts_with("fn ") || l.starts_with("unsafe fn ");
+            private || (l.starts_with("pub") && l.contains(" fn "))
+        })
 }
 
 /// Pins where byte-order primitives appear; see module doc "Byte order".
@@ -435,6 +438,8 @@ fn byte_order_primitives_stay_pinned() {
                 ("binder_object.rs", 16),
                 // `TransactionData`'s L3 codec and `target` accessors (15) + layout tests (8).
                 ("transaction_data.rs", 23),
+                // The broker in the driver's place (plan 21) reads and writes L2 streams as the driver.
+                ("broker_driver.rs", 15),
             ],
         },
         Pin {
@@ -524,6 +529,8 @@ fn raw_fd_numbers_become_fds_only_at_the_pinned_sites() {
         ("parcel.rs", "fn kernel_fd_at("),
         // A test taking back the fd `into_raw_fd` released.
         ("file_descriptor.rs", "fn test_parcel_file_descriptor("),
+        // The broker in the driver's place borrows a `BC_TRANSACTION`'s fds for its `sendmsg`.
+        ("broker_driver.rs", "unsafe fn transaction("),
     ];
     let mut found: Vec<(String, String)> = Vec::new();
     visit(&src_root, &mut |path, content| {

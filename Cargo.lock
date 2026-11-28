@@ -859,6 +859,7 @@ dependencies = [
  "pretty-hex",
  "rsbinder",
  "rsbinder-aidl",
+ "rsbinder-broker",
  "rsbinder-fmq",
  "rsbinder-macros",
  "rsproperties",

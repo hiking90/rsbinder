@@ -308,6 +308,9 @@ pub mod proxy_count;
 /// stubs so a heap fd can travel over the kernel binder or
 /// Unix-socket RPC. See the module docs.
 pub mod shared_memory;
+// The user-space broker in the driver's place (Experimental, plan 21).
+#[cfg(feature = "broker")]
+mod broker_driver;
 // Condvar waits with a deadline and a thread-and-future signal; `__sync` is the topic's path.
 mod signal;
 // Status and exception handling, re-exported at the crate root.

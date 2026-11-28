@@ -273,6 +273,11 @@ jobs:
         # The frame codec and the broker's state machine; nothing in either opens a socket or
         # a binder device. `--all-features`: the state machine is behind `broker`.
         run: cargo test -p rsbinder-broker --all-features
+
+      - name: Broker end to end (hermetic — plan 21)
+        # Three processes of the test itself: a broker with its context manager, and two
+        # clients that connect by the socket's path. Unix sockets only, no binder device.
+        run: cargo test -p rsbinder --features broker --test broker_end_to_end
       - name: Topic tests (hermetic — plan 15)
         # Needs memfd only: the ring's writer and reader over heap memory and
         # over two mappings of one memfd, forged memory images, the layout of

@@ -43,6 +43,12 @@ macros = ["dep:rsbinder-macros"]
 # with `rsbinder_aidl::Builder::trace(true)`. Off by default; without it the
 # client hook in generated code compiles to a plain call.
 tracing = ["dep:tracing"]
+# Experimental (plan 21): `ProcessState` on the Unix socket of a user-space
+# broker (`rsbinder-broker`) where the system has no binder driver. A path
+# given to `ProcessState::init` that is a socket selects it; a device node is
+# the driver as before. rsbinder's own path: libbinder cannot connect to a
+# broker. Off by default, and nothing of it is compiled without it.
+broker = ["dep:rsbinder-broker"]
 # RPC transport (binder-over-socket) — a separate stack from the kernel
 # binder path. Off by default; enabling it pulls in `getrandom` (CSPRNG for
 # 32-byte RPC session ids — subplan 2-12 A0a/A0b makes the id a
@@ -115,6 +121,9 @@ tokio = { workspace = true, optional = true }
 # compiles everywhere and reports `Unsupported` where there is no shared
 # memory or futex.
 rsbinder-fmq = { workspace = true }
+# Plan 21 (Experimental): the frames a process exchanges with a user-space
+# broker where there is no binder driver. Only with feature `broker`.
+rsbinder-broker = { workspace = true, optional = true }
 # RPC additive backends (subplan 2-4) — all optional, feature-gated,
 # so default / `rpc` / `rpc-tcp-debug` builds pull none of them.
 vsock = { version = "0.5", optional = true }
@@ -183,9 +192,16 @@ serial_test = { workspace = true }
 # itself: with the defaults left on it re-enables `default`/`tokio`/`async`
 # under `--no-default-features`, and no run in CI builds that combination.
 rsbinder = { path = ".", default-features = false, features = ["test-util"] }
+# `tests/broker_end_to_end.rs` runs a broker in one of its processes.
+rsbinder-broker = { workspace = true, features = ["broker"] }
 
 # Declared so a missing feature is an error rather than a file that `#![cfg]`
 # compiles away to zero tests and a green run.
+[[test]]
+name = "broker_end_to_end"
+path = "tests/broker_end_to_end.rs"
+required-features = ["broker"]
+
 [[test]]
 name = "macro_interface"
 path = "tests/macro_interface.rs"
