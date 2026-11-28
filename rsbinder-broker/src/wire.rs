@@ -29,8 +29,10 @@
 //!   descriptor; the number in the object's handle field is the sender's
 //!   and means nothing to the receiver until its library writes the
 //!   descriptor it received there.
-//! * A thread says when it starts to read: [`ToBroker::Wait`]. The driver
-//!   knows a thread waits because the thread is inside its `ioctl`.
+//! * A thread says when it starts to read, and how many frames of its
+//!   connection it has read by then: [`ToBroker::Wait`]. The driver knows a
+//!   thread waits, and with nothing left to take, because the thread is
+//!   inside its `ioctl`.
 //!
 //! The data of a transaction is a `Parcel` in the kernel layout: 24-byte
 //! `flat_binder_object`s at the listed offsets, their fields little-endian.
@@ -344,7 +346,18 @@ pub enum ToBroker<'a> {
     /// `BC_EXIT_LOOPER`.
     ExitLooper,
     /// The thread reads next, having sent everything before this frame.
-    Wait,
+    ///
+    /// The broker gives work that is for any thread of a process only to
+    /// one that waits with nothing unread, as the driver gives it only to
+    /// a thread whose own queue is empty. A frame the broker sent while
+    /// this one was on its way leaves `consumed` behind what the broker
+    /// has sent, and the thread is then not counted as waiting until its
+    /// next `Wait`.
+    Wait {
+        /// The frames the thread has read from this connection so far,
+        /// [`FromBroker::ThreadOk`] included.
+        consumed: u64,
+    },
     /// `BC_TRANSACTION`.
     Transaction(Outgoing<'a>),
     /// `BC_REPLY`.
@@ -640,7 +653,9 @@ impl<'a> ToBroker<'a> {
             op::ENTER_LOOPER => ToBroker::EnterLooper,
             op::REGISTER_LOOPER => ToBroker::RegisterLooper,
             op::EXIT_LOOPER => ToBroker::ExitLooper,
-            op::WAIT => ToBroker::Wait,
+            op::WAIT => ToBroker::Wait {
+                consumed: body.u64()?,
+            },
             op::FREE_BUFFER => ToBroker::FreeBuffer(body.u64()?),
             op::INCREFS => ToBroker::IncRefs(body.u32()?),
             op::ACQUIRE => ToBroker::Acquire(body.u32()?),
@@ -697,7 +712,7 @@ impl<'a> ToBroker<'a> {
             ToBroker::EnterLooper => frame(out, op::ENTER_LOOPER, 0, |_| {}),
             ToBroker::RegisterLooper => frame(out, op::REGISTER_LOOPER, 0, |_| {}),
             ToBroker::ExitLooper => frame(out, op::EXIT_LOOPER, 0, |_| {}),
-            ToBroker::Wait => frame(out, op::WAIT, 0, |_| {}),
+            ToBroker::Wait { consumed } => frame(out, op::WAIT, 0, |out| put_u64(out, consumed)),
             ToBroker::Transaction(outgoing) => encode_outgoing(out, op::TRANSACTION, outgoing),
             ToBroker::Reply(outgoing) => encode_outgoing(out, op::REPLY, outgoing),
             ToBroker::FreeBuffer(buffer) => {
@@ -899,6 +914,7 @@ mod tests {
     use super::*;
 
     const DATA: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const WAIT: ToBroker<'static> = ToBroker::Wait { consumed: 3 };
     const OFFSETS: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0];
 
     fn offsets() -> Offsets<'static> {
@@ -950,7 +966,7 @@ mod tests {
             ToBroker::EnterLooper,
             ToBroker::RegisterLooper,
             ToBroker::ExitLooper,
-            ToBroker::Wait,
+            WAIT,
             ToBroker::Transaction(outgoing()),
             ToBroker::Reply(Outgoing {
                 handle: 0,
@@ -1051,7 +1067,7 @@ mod tests {
             .encode(&mut bytes)
             .expect("encode");
         let first = bytes.len();
-        ToBroker::Wait.encode(&mut bytes).expect("encode");
+        WAIT.encode(&mut bytes).expect("encode");
         let (header, rest) = split(&bytes);
         assert_eq!(header.body_len as usize, first - HEADER_LEN);
         let (body, next) = rest.split_at(header.body_len as usize);
@@ -1060,7 +1076,7 @@ mod tests {
             Ok(ToBroker::Reply(outgoing()))
         );
         let (header, body) = split(next);
-        assert_eq!(ToBroker::decode(header, body), Ok(ToBroker::Wait));
+        assert_eq!(ToBroker::decode(header, body), Ok(WAIT));
     }
 
     #[test]
@@ -1193,7 +1209,7 @@ mod tests {
     #[test]
     fn a_frame_carries_the_descriptors_its_op_allows() {
         let mut bytes = Vec::new();
-        ToBroker::Wait.encode(&mut bytes).expect("encode");
+        WAIT.encode(&mut bytes).expect("encode");
         let (header, body) = split(&bytes);
         let with_fd = Header {
             fd_count: 1,
@@ -1281,7 +1297,7 @@ mod tests {
         );
 
         bytes.clear();
-        ToBroker::Wait.encode(&mut bytes).expect("encode");
+        WAIT.encode(&mut bytes).expect("encode");
         let (header, body) = split(&bytes);
         assert_eq!(
             FromBroker::decode(header, body),

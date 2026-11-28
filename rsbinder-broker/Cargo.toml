@@ -12,4 +12,12 @@ keywords = ["binder", "ipc", "broker", "freebsd", "linux"]
 # Not published while the frames can still change (plan 21).
 publish = false
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# The broker itself. Off by default: a process that only connects to one
+# needs the frames (`wire`), not the state that routes them.
+broker = []
+
 [dependencies]

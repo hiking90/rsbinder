@@ -14,3 +14,7 @@ both.
 What is here so far:
 
 - `wire`: the frames the two sides exchange, and their codec.
+- `broker` (feature `broker`): the state that routes them, with no I/O in it.
+  So far a synchronous call to the context manager and its reply: which
+  thread a call goes to, a call back into a waiting thread, and what a
+  caller is told when the other end is gone.

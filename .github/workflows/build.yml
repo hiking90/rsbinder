@@ -270,8 +270,9 @@ jobs:
         # 10-7b P4).
         run: cargo test -p rsbinder-fmq
       - name: Broker tests (hermetic — plan 21)
-        # The frame codec; nothing in it opens a socket or a binder device.
-        run: cargo test -p rsbinder-broker
+        # The frame codec and the broker's state machine; nothing in either opens a socket or
+        # a binder device. `--all-features`: the state machine is behind `broker`.
+        run: cargo test -p rsbinder-broker --all-features
       - name: Topic tests (hermetic — plan 15)
         # Needs memfd only: the ring's writer and reader over heap memory and
         # over two mappings of one memfd, forged memory images, the layout of
