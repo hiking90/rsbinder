@@ -41,7 +41,9 @@
 //! for), the broker passes over too. It also passes over the one count the
 //! driver fails the whole write for, the context manager acquiring handle 0.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::ids::IdMap;
 
 use super::death::DeathId;
 use super::object::{self, Object};
@@ -97,7 +99,7 @@ pub(super) struct Ref {
 #[derive(Default)]
 pub(super) struct Handles {
     by_handle: BTreeMap<u32, Ref>,
-    by_node: HashMap<NodeId, u32>,
+    by_node: IdMap<NodeId, u32>,
     /// The free numbers below `next`; 0 is never one.
     free: BTreeSet<u32>,
     /// One past the highest number given from 1 up.

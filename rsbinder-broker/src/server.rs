@@ -31,7 +31,7 @@
 //! connection is the descriptor that comes with
 //! [`ToBroker::AddThread`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
+use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
 use crate::socket::{send, Inbox};
 use crate::wire::{ToBroker, MAX_RECEIVE_LIMIT};
@@ -135,7 +136,7 @@ pub struct Server {
     broker: Broker<OwnedFd>,
     listener: Option<UnixListener>,
     credentials: Credentials,
-    connections: HashMap<Key, Connection>,
+    connections: IdMap<Key, Connection>,
 }
 
 impl Server {
@@ -146,7 +147,7 @@ impl Server {
             broker: Broker::new(),
             listener: None,
             credentials,
-            connections: HashMap::new(),
+            connections: IdMap::default(),
         }
     }
 

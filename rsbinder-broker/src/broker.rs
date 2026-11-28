@@ -84,14 +84,16 @@
 //! spam report, extended errors and security contexts, which have no frame.
 
 mod death;
+pub(crate) mod ids;
 mod object;
 mod refs;
 mod state;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use self::death::{Death, DeathId};
+use self::ids::IdMap;
 use self::refs::{Buffer, Handles, NodeId, NodeState, Refused};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use crate::wire::{MAX_RECEIVE_LIMIT, VERSION};
@@ -275,7 +277,7 @@ struct Process {
     /// The deaths the process was told of and has not answered, oldest first.
     delivered: Vec<DeathId>,
     /// Deliveries not yet returned with [`ToBroker::FreeBuffer`], and what each holds.
-    buffers: HashMap<u64, Buffer>,
+    buffers: IdMap<u64, Buffer>,
     /// The bytes of `receive_limit` taken by parcels delivered or on their way.
     used: usize,
     /// The part of `used` that oneway calls take: at most half the limit, as the driver has it.
@@ -319,13 +321,13 @@ struct Call<D> {
 /// [`Action::ToThread`], and drops those of a transaction that fails or
 /// whose target ends first.
 pub struct Broker<D> {
-    processes: HashMap<ProcessId, Process>,
-    threads: HashMap<ThreadId, Thread>,
-    calls: HashMap<u64, Call<D>>,
-    nodes: HashMap<NodeId, NodeState>,
+    processes: IdMap<ProcessId, Process>,
+    threads: IdMap<ThreadId, Thread>,
+    calls: IdMap<u64, Call<D>>,
+    nodes: IdMap<NodeId, NodeState>,
     /// The node handle 0 names.
     context_manager: Option<NodeId>,
-    deaths: HashMap<DeathId, Death>,
+    deaths: IdMap<DeathId, Death>,
     /// Processes whose queue gained an entry since they were last served.
     woken: Vec<ProcessId>,
     last_id: u64,
@@ -340,12 +342,12 @@ fn put(frames: &mut Vec<u8>, frame: FromBroker<'_>) {
 impl<D> Default for Broker<D> {
     fn default() -> Self {
         Broker {
-            processes: HashMap::new(),
-            threads: HashMap::new(),
-            calls: HashMap::new(),
-            nodes: HashMap::new(),
+            processes: IdMap::default(),
+            threads: IdMap::default(),
+            calls: IdMap::default(),
+            nodes: IdMap::default(),
             context_manager: None,
-            deaths: HashMap::new(),
+            deaths: IdMap::default(),
             woken: Vec::new(),
             last_id: 0,
         }
@@ -379,7 +381,7 @@ impl<D> Broker<D> {
                 todo: VecDeque::new(),
                 waiting: VecDeque::new(),
                 delivered: Vec::new(),
-                buffers: HashMap::new(),
+                buffers: IdMap::default(),
                 used: 0,
                 used_oneway: 0,
                 max_threads: 0,
@@ -1440,7 +1442,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Net {
         pub(super) broker: Broker<D>,
-        pub(super) read: HashMap<ThreadId, u64>,
+        pub(super) read: IdMap<ThreadId, u64>,
         /// The descriptors written so far: to whom, at which byte of the write, and which.
         pub(super) passed: Vec<(ThreadId, usize, Vec<D>)>,
     }
@@ -1899,6 +1901,61 @@ mod tests {
         );
         assert!(net.broker.processes[&manager].buffers.is_empty());
         assert!(net.broker.processes[&client].buffers.is_empty());
+    }
+
+    /// A measurement, not a check: what the seven frames of a sync call take with no socket.
+    #[test]
+    #[ignore = "prints a time: cargo test --release -p rsbinder-broker --features broker \
+                time_of_a_sync_call -- --ignored --nocapture"]
+    fn time_of_a_sync_call_in_the_state_machine() {
+        const CALLS: u32 = 500_000;
+        fn step(broker: &mut Broker<D>, out: &mut Vec<Action<D>>, to: ThreadId, frame: ToBroker) {
+            broker
+                .thread_frame(to, frame, Vec::new(), out)
+                .expect("taken");
+        }
+        let mut net = Net::default();
+        let (manager, serving) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        net.wait(serving);
+        let (broker, mut out) = (&mut net.broker, Vec::new());
+        let parcel = |data| Outgoing {
+            handle: 0,
+            code: 1,
+            flags: 0,
+            data,
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        let data = [0u8; 64];
+        let started = std::time::Instant::now();
+        for _ in 0..CALLS {
+            step(
+                broker,
+                &mut out,
+                caller,
+                ToBroker::Transaction(parcel(&data)),
+            );
+            let call = broker.last_id;
+            let consumed = broker.threads[&caller].sent;
+            step(broker, &mut out, caller, ToBroker::Wait { consumed });
+            step(broker, &mut out, serving, ToBroker::FreeBuffer(call));
+            step(broker, &mut out, serving, ToBroker::Reply(parcel(&data)));
+            let reply = broker.last_id;
+            // The library's two: one sent with the reply, one after its completion is read.
+            for _ in 0..2 {
+                let consumed = broker.threads[&serving].sent;
+                step(broker, &mut out, serving, ToBroker::Wait { consumed });
+            }
+            step(broker, &mut out, caller, ToBroker::FreeBuffer(reply));
+            assert_eq!(out.len(), 3, "a call, its completion, its reply");
+            out.clear();
+        }
+        let each = started.elapsed() / CALLS;
+        println!("a sync call of 64 bytes each way, state machine alone: {each:?}");
+        assert!(broker.processes[&manager].buffers.is_empty());
+        assert!(broker.processes[&client].buffers.is_empty());
     }
 
     #[test]
