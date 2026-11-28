@@ -109,6 +109,11 @@ impl Handles {
         self.by_handle.get(&handle)
     }
 
+    /// How many handles the process has.
+    pub(super) fn count(&self) -> usize {
+        self.by_handle.len()
+    }
+
     /// The requests on these handles.
     #[cfg(test)]
     pub(super) fn deaths(&self) -> impl Iterator<Item = DeathId> + '_ {

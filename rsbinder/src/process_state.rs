@@ -2069,6 +2069,28 @@ impl ProcessState {
         Ok(())
     }
 
+    /// **Experimental** (feature `broker`, plan 21): what the user-space
+    /// broker this process is on holds, as text for a person to read. One
+    /// line for the whole, then one for each connected process: its threads,
+    /// handles and objects, the bytes it is receiving, and what waits for
+    /// it. It is what the `stats` file of binderfs is to a kernel binder
+    /// device. The wording is no interface and changes with any release.
+    ///
+    /// Only the context manager may ask, so this is for a service manager's
+    /// own dump: `rsb_service --socket dump manager` prints it.
+    ///
+    /// # Errors
+    ///
+    /// [`StatusCode::InvalidOperation`] when this process is on a kernel
+    /// binder device, [`StatusCode::PermissionDenied`] when it is not the
+    /// context manager, and [`StatusCode::DeadObject`] when the broker is
+    /// gone.
+    #[cfg(feature = "broker")]
+    pub fn broker_state(&self) -> Result<String> {
+        let broker = crate::broker_driver::active().ok_or(StatusCode::InvalidOperation)?;
+        broker.state().map_err(errno_status)
+    }
+
     pub fn strong_ref_count_for_node(&self, node: &ProxyHandle) -> Result<usize> {
         #[cfg(feature = "broker")]
         if let Some(broker) = crate::broker_driver::active() {

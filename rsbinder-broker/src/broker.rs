@@ -86,6 +86,7 @@
 mod death;
 mod object;
 mod refs;
+mod state;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -488,6 +489,14 @@ impl<D> Broker<D> {
                     weak,
                 })
             }
+            ToBroker::State => {
+                let (status, text) = self.state_text(process);
+                let text = text.as_bytes();
+                let mut frames = Vec::new();
+                put(&mut frames, FromBroker::State { status, text });
+                out.push(Action::ToProcess { process, frames });
+                None
+            }
             other => {
                 if !self.on_either(out, process, None, other) {
                     return Err(Violation::WrongConnection);
@@ -625,7 +634,8 @@ impl<D> Broker<D> {
             | ToBroker::SetMaxThreads(_)
             | ToBroker::AddThread
             | ToBroker::SetContextManager { .. }
-            | ToBroker::NodeInfoForRef { .. } => Err(Violation::WrongConnection),
+            | ToBroker::NodeInfoForRef { .. }
+            | ToBroker::State => Err(Violation::WrongConnection),
         }
     }
 
@@ -1220,6 +1230,8 @@ mod tests {
         Status(i32),
         /// The status, the strong count and the weak count.
         NodeInfo(i32, u32, u32),
+        /// The status and the text.
+        State(i32, String),
         Complete,
         Dead,
         Failed,
@@ -1389,6 +1401,9 @@ mod tests {
                     strong,
                     weak,
                 } => Got::NodeInfo(status, strong, weak),
+                FromBroker::State { status, text } => {
+                    Got::State(status, String::from_utf8(text.to_vec()).expect("UTF-8"))
+                }
                 FromBroker::TransactionComplete => Got::Complete,
                 FromBroker::DeadReply => Got::Dead,
                 FromBroker::FailedReply => Got::Failed,

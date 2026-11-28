@@ -1132,6 +1132,12 @@ impl Interface for ServiceManager {
             let mut text = Vec::new();
             let snap = self.dump_snapshot(&config, caller.as_ref(), args.to_vec());
             render_dump(&mut text, &snap).map_err(|_| StatusCode::NoMemory)?;
+            // On a broker the hub is the one process that may read its state: binderfs's `stats`.
+            #[cfg(feature = "broker")]
+            if let Ok(state) = ProcessState::as_self().broker_state() {
+                text.push(b'\n');
+                text.extend_from_slice(state.as_bytes());
+            }
             Ok(text)
         })
     }

@@ -126,6 +126,9 @@ fn manager(path: &Path) -> ! {
     process
         .become_context_manager(object("manager"))
         .expect("the context manager");
+    let state = process.broker_state().expect("the manager reads the state");
+    assert!(state.starts_with("broker: 1 processes, "), "{state}");
+    assert!(state.contains(" manager: "), "{state}");
     ProcessState::join_thread_pool().expect("the thread pool");
     unreachable!("the pool serves until the process is killed");
 }
@@ -142,6 +145,11 @@ fn client(path: &Path) {
     let process = ProcessState::init(path, 0).expect("the broker at the path");
     let manager = process.context_object().expect("handle 0");
     let proxy = manager.as_proxy().expect("a proxy for handle 0");
+    assert_eq!(
+        process.broker_state().err(),
+        Some(StatusCode::PermissionDenied),
+        "the broker's state is the manager's to read"
+    );
 
     let (text, pid, uid) = echo(&manager, "hello").expect("a call");
     assert_eq!(text, "manager:hello");

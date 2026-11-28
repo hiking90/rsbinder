@@ -79,6 +79,7 @@ mod op {
     pub const ADD_THREAD: u16 = 0x03;
     pub const SET_CONTEXT_MANAGER: u16 = 0x04;
     pub const NODE_INFO_FOR_REF: u16 = 0x05;
+    pub const STATE: u16 = 0x06;
     pub const ENTER_LOOPER: u16 = 0x10;
     pub const REGISTER_LOOPER: u16 = 0x11;
     pub const EXIT_LOOPER: u16 = 0x12;
@@ -100,6 +101,7 @@ mod op {
     pub const THREAD_OK: u16 = 0x82;
     pub const STATUS: u16 = 0x83;
     pub const NODE_INFO: u16 = 0x84;
+    pub const STATE_TEXT: u16 = 0x85;
     pub const TRANSACTION_COMPLETE: u16 = 0x90;
     pub const DEAD_REPLY: u16 = 0x91;
     pub const FAILED_REPLY: u16 = 0x92;
@@ -339,6 +341,11 @@ pub enum ToBroker<'a> {
         /// The handle whose node is counted.
         handle: u32,
     },
+    /// What the broker holds, as text for a person to read: its processes
+    /// and what each has. The driver's `stats` file in binderfs. Answered
+    /// with [`FromBroker::State`]; only the context manager may ask, as
+    /// with [`NodeInfoForRef`](Self::NodeInfoForRef).
+    State,
     /// `BC_ENTER_LOOPER`.
     EnterLooper,
     /// `BC_REGISTER_LOOPER`.
@@ -421,6 +428,14 @@ pub enum FromBroker<'a> {
         strong: u32,
         /// Weak references to the node.
         weak: u32,
+    },
+    /// The answer to [`ToBroker::State`].
+    State {
+        /// 0, or a negative errno as in [`Status`](Self::Status); the text
+        /// is empty when it is not 0.
+        status: i32,
+        /// UTF-8 lines. Their wording is for a person and is no interface.
+        text: &'a [u8],
     },
     /// `BR_TRANSACTION_COMPLETE`.
     TransactionComplete,
@@ -650,6 +665,7 @@ impl<'a> ToBroker<'a> {
             op::NODE_INFO_FOR_REF => ToBroker::NodeInfoForRef {
                 handle: body.u32()?,
             },
+            op::STATE => ToBroker::State,
             op::ENTER_LOOPER => ToBroker::EnterLooper,
             op::REGISTER_LOOPER => ToBroker::RegisterLooper,
             op::EXIT_LOOPER => ToBroker::ExitLooper,
@@ -709,6 +725,7 @@ impl<'a> ToBroker<'a> {
             ToBroker::NodeInfoForRef { handle } => {
                 frame(out, op::NODE_INFO_FOR_REF, 0, |out| put_u32(out, handle))
             }
+            ToBroker::State => frame(out, op::STATE, 0, |_| {}),
             ToBroker::EnterLooper => frame(out, op::ENTER_LOOPER, 0, |_| {}),
             ToBroker::RegisterLooper => frame(out, op::REGISTER_LOOPER, 0, |_| {}),
             ToBroker::ExitLooper => frame(out, op::EXIT_LOOPER, 0, |_| {}),
@@ -833,6 +850,14 @@ impl<'a> FromBroker<'a> {
                 strong: body.u32()?,
                 weak: body.u32()?,
             },
+            op::STATE_TEXT => {
+                let status = body.i32()?;
+                let len = body.u32()?;
+                FromBroker::State {
+                    status,
+                    text: body.take(len as usize)?,
+                }
+            }
             op::TRANSACTION_COMPLETE => FromBroker::TransactionComplete,
             op::DEAD_REPLY => FromBroker::DeadReply,
             op::FAILED_REPLY => FromBroker::FailedReply,
@@ -882,6 +907,15 @@ impl<'a> FromBroker<'a> {
                 put_u32(out, strong);
                 put_u32(out, weak);
             }),
+            FromBroker::State { status, text } => {
+                let len =
+                    u32::try_from(text.len()).map_err(|_| WireError::BodyTooLarge(text.len()))?;
+                frame(out, op::STATE_TEXT, 0, |out| {
+                    out.extend_from_slice(&status.to_le_bytes());
+                    put_u32(out, len);
+                    out.extend_from_slice(text);
+                })
+            }
             FromBroker::TransactionComplete => frame(out, op::TRANSACTION_COMPLETE, 0, |_| {}),
             FromBroker::DeadReply => frame(out, op::DEAD_REPLY, 0, |_| {}),
             FromBroker::FailedReply => frame(out, op::FAILED_REPLY, 0, |_| {}),
@@ -963,6 +997,7 @@ mod tests {
             ToBroker::AddThread,
             ToBroker::SetContextManager { flags: 0x100 },
             ToBroker::NodeInfoForRef { handle: 9 },
+            ToBroker::State,
             ToBroker::EnterLooper,
             ToBroker::RegisterLooper,
             ToBroker::ExitLooper,
@@ -1009,6 +1044,14 @@ mod tests {
                 status: 0,
                 strong: 2,
                 weak: 3,
+            },
+            FromBroker::State {
+                status: 0,
+                text: b"broker: 1 processes\n",
+            },
+            FromBroker::State {
+                status: -1,
+                text: b"",
             },
             FromBroker::TransactionComplete,
             FromBroker::DeadReply,

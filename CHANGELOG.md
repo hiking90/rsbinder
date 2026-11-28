@@ -247,6 +247,13 @@ peers; peers of either release still subscribe to each other.
   - A stream's ring and a topic are set up on a broker as on the kernel
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
+  - `ProcessState::broker_state` is what the broker holds, as text: its
+    processes with their threads, handles, objects, the bytes each is
+    receiving and what waits for it; the `stats` file of binderfs on this
+    path. Only the context manager may read it, and
+    `rsb_service --socket dump manager` prints it after the hub's own
+    dump.
+  - The book has a chapter, *Without a Binder Driver (broker)*.
   - `scripts/run_broker_suite.sh` runs the driver-backed test suites
     against `rsb_hub --socket`: on Linux in a namespace with no binder
     device, on FreeBSD as it is. The tests marked as needing a binder

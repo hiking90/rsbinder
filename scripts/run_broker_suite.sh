@@ -34,6 +34,8 @@ SKIP=(--skip test_vintf_parcelable_holder_cannot_contain_unstable_parcelable
       --skip test_versioned_unknown_union_field_triggers_error)
 # rsbinder's unit tests that name a binderfs path themselves; `--exact`, or a name is a prefix.
 EXCLUDED=(--exact --skip binderfs::tests::test_add_device --skip tests::process_state)
+# The tests of tests/tests/freeze_kernel.rs that call `supported_or_refused`.
+FREEZE_REFUSALS=3
 # Not run at all: tests/tests/reconnect_hub_restart.rs restarts the hub, and
 # on this path the hub is the broker, so every connection ends with it.
 
@@ -121,11 +123,25 @@ T=(-p tests --features broker,rpc)
 step "tests (sync service)" "${T[@]}" -- "${SKIP[@]}"
 DRIVER_TESTS=(death_reorder_kernel lazy_descriptor_kernel local_async_kernel reconnect_kernel
               mesh_kernel gateway_kernel)
-# Linux alone: one reads binderfs's feature files, the other needs shared memory.
-$LINUX && DRIVER_TESTS+=(freeze_kernel fmq_binder)
+# Linux alone: it needs shared memory.
+$LINUX && DRIVER_TESTS+=(fmq_binder)
 for t in "${DRIVER_TESTS[@]}"; do
     step "tests: $t" "${T[@]}" --test "$t" -- --ignored --test-threads=1
 done
+# Linux alone: it reads binderfs's feature files. A broker has no freeze notifications, so the
+# tests that need them check the refusal and say so; how many do is fixed, so that a test which
+# starts to skip more does not pass unseen.
+if $LINUX; then
+    step "tests: freeze_kernel" "${T[@]}" --test freeze_kernel -- --ignored --test-threads=1 \
+        --nocapture
+    refusals=$(grep -c 'checked the refusal only' "$LOG_DIR/tests__freeze_kernel.log")
+    if [ "$refusals" -ne "$FREEZE_REFUSALS" ]; then
+        FAIL=$((FAIL + 1))
+        FAILED+=("freeze_kernel refusals")
+        printf '  FAIL  freeze_kernel: %s tests checked the refusal only, expected %s\n' \
+            "$refusals" "$FREEZE_REFUSALS"
+    fi
+fi
 step "tests: async_wait + entry_kernel_options" "${T[@]}" --test async_wait \
     --test entry_kernel_options -- --ignored --test-threads=1
 step "rsbinder lib" -p rsbinder --features broker --lib -- "${EXCLUDED[@]}"

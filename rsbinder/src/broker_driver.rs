@@ -285,6 +285,20 @@ impl BrokerProcess {
         }
     }
 
+    /// What the broker holds, as its text for a person: the driver's binderfs `stats`.
+    pub(crate) fn state(&self) -> Result<String, Errno> {
+        let answer = self.ask(ToBroker::State, |frame| match frame {
+            FromBroker::State { status, text } => {
+                (status, String::from_utf8_lossy(text).into_owned())
+            }
+            _ => (-(Errno::PROTO.raw_os_error()), String::new()),
+        })?;
+        match answer {
+            (0, text) => Ok(text),
+            (failed, _) => Err(Errno::from_raw_os_error(-failed)),
+        }
+    }
+
     /// `BINDER_THREAD_EXIT`: the thread's connection closes, which is how the broker knows.
     pub(crate) fn thread_exit(&self) {
         let _ = LINK.try_with(|link| link.borrow_mut().take());
@@ -593,7 +607,8 @@ fn command(
         FromBroker::HelloOk { .. }
         | FromBroker::ThreadOk
         | FromBroker::Status(_)
-        | FromBroker::NodeInfo { .. } => return Err(Errno::PROTO),
+        | FromBroker::NodeInfo { .. }
+        | FromBroker::State { .. } => return Err(Errno::PROTO),
     }
     Ok(false)
 }
