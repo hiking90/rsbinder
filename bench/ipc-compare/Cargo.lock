@@ -1453,6 +1453,7 @@ dependencies = [
  "miette",
  "pretty-hex",
  "rsbinder-aidl",
+ "rsbinder-broker",
  "rsbinder-fmq",
  "rsbinder-macros",
  "rsproperties",
@@ -1470,6 +1471,13 @@ dependencies = [
  "serde",
  "tera",
  "thiserror",
+]
+
+[[package]]
+name = "rsbinder-broker"
+version = "0.14.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]
