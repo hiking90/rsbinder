@@ -68,8 +68,20 @@
 //!   process waiting, no such request is out and fewer threads have
 //!   registered for one than [`ToBroker::SetMaxThreads`] allowed
 //!   (`binder_thread_read`). The request goes first in what is sent.
+//! * File descriptors go with their parcel: the `n`-th `BINDER_TYPE_FD`
+//!   object is the `n`-th descriptor, and the broker hands them on with the
+//!   frame that delivers the parcel ([`Action::ToThread`]). A call may carry
+//!   them to an object first sent with `FLAT_BINDER_FLAG_ACCEPTS_FDS`, a
+//!   reply to a call made with `TF_ACCEPT_FDS`; any other fails with
+//!   `BR_FAILED_REPLY` (`binder_translate_fd`). The driver takes a
+//!   descriptor out of the sender's table by the number in the object; here
+//!   the number means nothing, and a parcel that would be delivered with a
+//!   count of descriptors other than its descriptor objects is a
+//!   [`Violation::Descriptors`].
 //!
-//! So far: file descriptors are a [`Violation::Unsupported`].
+//! Not carried: the scatter-gather objects (`BINDER_TYPE_PTR`,
+//! `BINDER_TYPE_FDA`), which fail their transaction; freezing, the oneway
+//! spam report, extended errors and security contexts, which have no frame.
 
 mod death;
 mod object;
@@ -79,11 +91,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
 use self::death::{Death, DeathId};
-use self::refs::{Buffer, Handles, NodeId, NodeState, Untranslated};
+use self::refs::{Buffer, Handles, NodeId, NodeState, Refused};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use crate::wire::{MAX_RECEIVE_LIMIT, VERSION};
 
 const TF_ONE_WAY: u32 = 0x01;
+const TF_ACCEPT_FDS: u32 = 0x10;
 
 // Linux `asm-generic/errno-base.h`, the numbering the wire's statuses use.
 const EPERM: i32 = 1;
@@ -111,9 +124,10 @@ pub struct Peer {
     pub euid: u32,
 }
 
-/// What the owner of the sockets does next.
+/// What the owner of the sockets does next. `D` is a file descriptor as that
+/// owner holds one; the broker only passes them on.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Action {
+pub enum Action<D> {
     /// Write `frames`, one frame or several back to back, to the process's
     /// connection.
     ToProcess {
@@ -128,6 +142,13 @@ pub enum Action {
         thread: ThreadId,
         /// The bytes to write.
         frames: Vec<u8>,
+        /// The file descriptors of the one transaction or reply among
+        /// `frames`, in the order of its `BINDER_TYPE_FD` objects; none
+        /// when it carries none.
+        descriptors: Vec<D>,
+        /// Where in `frames` that frame starts: the byte the descriptors
+        /// are sent with.
+        descriptors_at: usize,
     },
     /// Close a thread's connection: its process is gone. The broker has
     /// already forgotten the thread; no [`Broker::thread_closed`] is owed.
@@ -155,8 +176,14 @@ pub enum Violation {
         /// What the broker has sent.
         sent: u64,
     },
-    /// What the broker does not do yet.
-    Unsupported(&'static str),
+    /// A transaction or a reply whose file descriptors are not one for each
+    /// `BINDER_TYPE_FD` object it lists.
+    Descriptors {
+        /// The `BINDER_TYPE_FD` objects listed.
+        objects: usize,
+        /// The descriptors that came with the frame.
+        sent: usize,
+    },
 }
 
 impl fmt::Display for Violation {
@@ -178,7 +205,12 @@ impl fmt::Display for Violation {
                     "a wait that has read {consumed} frames of the {sent} sent"
                 )
             }
-            Violation::Unsupported(what) => write!(f, "{what}: not supported yet"),
+            Violation::Descriptors { objects, sent } => {
+                write!(
+                    f,
+                    "{sent} file descriptors for {objects} descriptor objects"
+                )
+            }
         }
     }
 }
@@ -259,7 +291,7 @@ struct Process {
 }
 
 /// A call from when it is taken until it is answered or fails; a oneway call, until given.
-struct Call {
+struct Call<D> {
     /// The caller, gone when the broker has no such thread any more; `None` for a oneway call.
     from: Option<ThreadId>,
     /// What the caller was handling when it made this call.
@@ -274,14 +306,21 @@ struct Call {
     offsets: Vec<u8>,
     /// What the parcel holds, until the call is given to a thread and the process has it.
     held: Option<Buffer>,
+    /// The parcel's file descriptors, until the call is given to a thread.
+    descriptors: Vec<D>,
 }
 
 /// The broker's state. See the [module](self) for the rules it keeps.
-#[derive(Default)]
-pub struct Broker {
+///
+/// `D` is a file descriptor as the owner of the sockets holds one, an
+/// `OwnedFd` as a rule. The broker keeps the descriptors of a transaction
+/// from when it takes the frame until it hands them back in
+/// [`Action::ToThread`], and drops those of a transaction that fails or
+/// whose target ends first.
+pub struct Broker<D> {
     processes: HashMap<ProcessId, Process>,
     threads: HashMap<ThreadId, Thread>,
-    calls: HashMap<u64, Call>,
+    calls: HashMap<u64, Call<D>>,
     nodes: HashMap<NodeId, NodeState>,
     /// The node handle 0 names.
     context_manager: Option<NodeId>,
@@ -297,7 +336,22 @@ fn put(frames: &mut Vec<u8>, frame: FromBroker<'_>) {
     );
 }
 
-impl Broker {
+impl<D> Default for Broker<D> {
+    fn default() -> Self {
+        Broker {
+            processes: HashMap::new(),
+            threads: HashMap::new(),
+            calls: HashMap::new(),
+            nodes: HashMap::new(),
+            context_manager: None,
+            deaths: HashMap::new(),
+            woken: Vec::new(),
+            last_id: 0,
+        }
+    }
+}
+
+impl<D> Broker<D> {
     /// A broker nobody is connected to.
     pub fn new() -> Self {
         Self::default()
@@ -350,7 +404,7 @@ impl Broker {
         &mut self,
         process: ProcessId,
         frame: ToBroker<'_>,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
     ) -> Result<Option<ThreadId>, Violation> {
         let taken = self.on_process(process, frame, out);
         self.settle(out);
@@ -361,7 +415,7 @@ impl Broker {
         &mut self,
         process: ProcessId,
         frame: ToBroker<'_>,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
     ) -> Result<Option<ThreadId>, Violation> {
         let state = self
             .processes
@@ -418,12 +472,12 @@ impl Broker {
                 self.write(out, thread, FromBroker::ThreadOk);
                 return Ok(Some(thread));
             }
-            ToBroker::SetContextManager { .. } => Some(FromBroker::Status(if !state.local {
+            ToBroker::SetContextManager { flags } => Some(FromBroker::Status(if !state.local {
                 -EPERM
             } else if self.context_manager.is_some() {
                 -EBUSY
             } else {
-                self.make_manager(process);
+                self.make_manager(process, flags);
                 0
             })),
             ToBroker::NodeInfoForRef { handle } => {
@@ -452,7 +506,7 @@ impl Broker {
     /// A frame that needs no thread, taken on either kind of connection; `false` for any other.
     fn on_either(
         &mut self,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
         process: ProcessId,
         thread: Option<ThreadId>,
         frame: ToBroker<'_>,
@@ -487,7 +541,8 @@ impl Broker {
         true
     }
 
-    /// A frame arrived on a thread's connection.
+    /// A frame arrived on a thread's connection, and with it `descriptors`,
+    /// the file descriptors its header counts.
     ///
     /// # Errors
     ///
@@ -497,9 +552,10 @@ impl Broker {
         &mut self,
         thread: ThreadId,
         frame: ToBroker<'_>,
-        out: &mut Vec<Action>,
+        descriptors: Vec<D>,
+        out: &mut Vec<Action<D>>,
     ) -> Result<(), Violation> {
-        let taken = self.on_thread(thread, frame, out);
+        let taken = self.on_thread(thread, frame, descriptors, out);
         self.settle(out);
         taken
     }
@@ -508,7 +564,8 @@ impl Broker {
         &mut self,
         thread: ThreadId,
         frame: ToBroker<'_>,
-        out: &mut Vec<Action>,
+        descriptors: Vec<D>,
+        out: &mut Vec<Action<D>>,
     ) -> Result<(), Violation> {
         let state = self
             .threads
@@ -543,8 +600,8 @@ impl Broker {
                 self.offer(out, thread);
                 Ok(())
             }
-            ToBroker::Transaction(call) => self.call(out, thread, call),
-            ToBroker::Reply(reply) => self.reply(out, thread, reply),
+            ToBroker::Transaction(call) => self.call(out, thread, call, descriptors),
+            ToBroker::Reply(reply) => self.reply(out, thread, reply, descriptors),
             ToBroker::FreeBuffer(_)
             | ToBroker::IncRefs(_)
             | ToBroker::Acquire(_)
@@ -573,7 +630,7 @@ impl Broker {
     }
 
     /// A thread's connection closed: the driver's `BINDER_THREAD_EXIT`.
-    pub fn thread_closed(&mut self, thread: ThreadId, out: &mut Vec<Action>) {
+    pub fn thread_closed(&mut self, thread: ThreadId, out: &mut Vec<Action<D>>) {
         if let Some(process) = self.threads.get(&thread).map(|state| state.process) {
             if let Some(process) = self.processes.get_mut(&process) {
                 process.threads.retain(|other| *other != thread);
@@ -586,7 +643,7 @@ impl Broker {
 
     /// A process's connection closed: the process is dead. Its threads'
     /// connections are closed with it ([`Action::CloseThread`]).
-    pub fn process_closed(&mut self, process: ProcessId, out: &mut Vec<Action>) {
+    pub fn process_closed(&mut self, process: ProcessId, out: &mut Vec<Action<D>>) {
         let Some(state) = self.processes.remove(&process) else {
             return;
         };
@@ -609,7 +666,7 @@ impl Broker {
     }
 
     /// Serves each process whose queue gained an entry: the driver's wake-up of a waiting thread.
-    fn settle(&mut self, out: &mut Vec<Action>) {
+    fn settle(&mut self, out: &mut Vec<Action<D>>) {
         while let Some(process) = self.woken.pop() {
             while let Some(thread) = self.take_waiter(process) {
                 if !self.feed(out, thread) {
@@ -634,16 +691,48 @@ impl Broker {
     }
 
     /// Writes `frame` to `thread`, after what it is owed.
-    fn write(&mut self, out: &mut Vec<Action>, thread: ThreadId, frame: FromBroker<'_>) {
+    fn write(&mut self, out: &mut Vec<Action<D>>, thread: ThreadId, frame: FromBroker<'_>) {
         let mut frames = Vec::new();
         put(&mut frames, frame);
         self.write_frames(out, thread, frames, 1);
     }
 
-    /// Writes `count` encoded frames to `thread`, after what it is owed in the order it came due.
-    fn write_frames(&mut self, out: &mut Vec<Action>, thread: ThreadId, last: Vec<u8>, count: u64) {
-        let Some(state) = self.threads.get_mut(&thread) else {
+    /// Writes a transaction or a reply to `thread` as `write` does, its descriptors with it.
+    fn write_parcel(
+        &mut self,
+        out: &mut Vec<Action<D>>,
+        thread: ThreadId,
+        frame: FromBroker<'_>,
+        descriptors: Vec<D>,
+    ) {
+        let mut last = Vec::new();
+        put(&mut last, frame);
+        let len = last.len();
+        if !self.write_frames(out, thread, last, 1) {
             return;
+        }
+        let Some(Action::ToThread {
+            frames,
+            descriptors: with,
+            descriptors_at,
+            ..
+        }) = out.last_mut()
+        else {
+            return;
+        };
+        (*with, *descriptors_at) = (descriptors, frames.len() - len);
+    }
+
+    /// Writes `count` encoded frames to `thread`, after what it is owed in the order it came due.
+    fn write_frames(
+        &mut self,
+        out: &mut Vec<Action<D>>,
+        thread: ThreadId,
+        last: Vec<u8>,
+        count: u64,
+    ) -> bool {
+        let Some(state) = self.threads.get_mut(&thread) else {
+            return false;
         };
         let owed = std::mem::take(&mut state.owed);
         let mut frames = Vec::new();
@@ -659,7 +748,7 @@ impl Broker {
         }
         frames.extend_from_slice(&last);
         let Some(state) = self.threads.get_mut(&thread) else {
-            return;
+            return false;
         };
         state.sent += sent;
         let was_reading = std::mem::take(&mut state.reading);
@@ -677,7 +766,14 @@ impl Broker {
                 frames.extend_from_slice(&rest);
             }
         }
-        out.push(Action::ToThread { thread, frames });
+        let (descriptors, descriptors_at) = (Vec::new(), 0);
+        out.push(Action::ToThread {
+            thread,
+            frames,
+            descriptors,
+            descriptors_at,
+        });
+        true
     }
 
     /// `binder_available_for_proc_work_ilocked`: reads, nothing unread, no call in progress.
@@ -688,7 +784,7 @@ impl Broker {
     }
 
     /// A thread began to read: gives it what its process has queued, or lists it as waiting.
-    fn offer(&mut self, out: &mut Vec<Action>, thread: ThreadId) {
+    fn offer(&mut self, out: &mut Vec<Action<D>>, thread: ThreadId) {
         if !self.is_free(thread) || self.feed(out, thread) {
             return;
         }
@@ -703,7 +799,7 @@ impl Broker {
     }
 
     /// One read of the driver's: the process's queue up to and with its first call; if it wrote.
-    fn feed(&mut self, out: &mut Vec<Action>, thread: ThreadId) -> bool {
+    fn feed(&mut self, out: &mut Vec<Action<D>>, thread: ThreadId) -> bool {
         let mut wrote = false;
         loop {
             let work = self
@@ -741,7 +837,7 @@ impl Broker {
     }
 
     /// Gives `call` to `thread`, on whose stack it is from here; `false` if either is gone.
-    fn deliver(&mut self, out: &mut Vec<Action>, call: u64, thread: ThreadId) -> bool {
+    fn deliver(&mut self, out: &mut Vec<Action<D>>, call: u64, thread: ThreadId) -> bool {
         if !self.threads.contains_key(&thread) {
             return false;
         }
@@ -759,9 +855,10 @@ impl Broker {
             sender_euid: taken.sender.euid,
             data: &taken.data,
             offsets: Offsets::from_le_bytes(&taken.offsets).unwrap_or(Offsets::EMPTY),
-            fd_count: 0,
+            fd_count: u16::try_from(taken.descriptors.len()).unwrap_or(u16::MAX),
         };
-        self.write(out, thread, FromBroker::Transaction(incoming));
+        let descriptors = std::mem::take(&mut taken.descriptors);
+        self.write_parcel(out, thread, FromBroker::Transaction(incoming), descriptors);
         let held = taken.held.take();
         let state = self.threads.get_mut(&thread);
         let process = state
@@ -822,18 +919,22 @@ impl Broker {
         thread: ThreadId,
         to: ProcessId,
         parcel: &Outgoing<'_>,
+        fds: bool,
+        sent: usize,
     ) -> Result<Option<(Vec<u8>, Buffer)>, Violation> {
-        if parcel.fd_count != 0 {
-            return Err(Violation::Unsupported("a file descriptor"));
-        }
         let from = self
             .threads
             .get(&thread)
             .ok_or(Violation::UnknownConnection)?
             .process;
         let mut data = parcel.data.to_vec();
-        match self.translate(from, thread, to, &mut data, parcel.offsets) {
-            Ok(held) => {
+        match self.translate(from, thread, to, &mut data, parcel.offsets, fds) {
+            // A parcel that would be delivered has a descriptor for each descriptor object.
+            Ok((held, objects)) if objects != sent || usize::from(parcel.fd_count) != sent => {
+                self.release_held(to, held);
+                Err(Violation::Descriptors { objects, sent })
+            }
+            Ok((held, _)) => {
                 let (size, oneway) = (size_of_parcel(parcel), parcel.flags & TF_ONE_WAY != 0);
                 let target = None;
                 Ok(Some((
@@ -846,17 +947,17 @@ impl Broker {
                     },
                 )))
             }
-            Err(Untranslated::Refused) => Ok(None),
-            Err(Untranslated::Unsupported(what)) => Err(Violation::Unsupported(what)),
+            Err(Refused) => Ok(None),
         }
     }
 
     /// `BC_TRANSACTION`. A call that is not taken is answered to its caller, as the driver does.
     fn call(
         &mut self,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
         caller: ThreadId,
         call: Outgoing<'_>,
+        descriptors: Vec<D>,
     ) -> Result<(), Violation> {
         let oneway = call.flags & TF_ONE_WAY != 0;
         let state = self
@@ -880,9 +981,11 @@ impl Broker {
             Some(Entry::Handling(handling)) if !oneway => Some(handling),
             _ => None,
         };
-        let (Some(sender), Some(name)) = (
+        let (Some(sender), Some((name, fds))) = (
             self.processes.get(&from).map(|process| process.peer),
-            self.nodes.get(&node).map(|node| node.name),
+            self.nodes
+                .get(&node)
+                .map(|node| (node.name, node.accepts_fds)),
         ) else {
             self.write(out, caller, FromBroker::DeadReply);
             return Ok(());
@@ -891,7 +994,8 @@ impl Broker {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
-        let Some((data, mut held)) = self.carry(caller, target, &call)? else {
+        let carried = self.carry(caller, target, &call, fds, descriptors.len())?;
+        let Some((data, mut held)) = carried else {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         };
@@ -927,6 +1031,7 @@ impl Broker {
                 data,
                 offsets: call.offsets.as_le_bytes().to_vec(),
                 held: Some(held),
+                descriptors,
             },
         );
         if oneway {
@@ -953,7 +1058,13 @@ impl Broker {
     }
 
     /// `binder_proc_transaction`: to `thread`, else the longest-waiting free one, else the queue.
-    fn hand(&mut self, out: &mut Vec<Action>, call: u64, to: ProcessId, thread: Option<ThreadId>) {
+    fn hand(
+        &mut self,
+        out: &mut Vec<Action<D>>,
+        call: u64,
+        to: ProcessId,
+        thread: Option<ThreadId>,
+    ) {
         let given = match thread.or_else(|| self.take_waiter(to)) {
             Some(thread) => self.deliver(out, call, thread),
             None => false,
@@ -968,9 +1079,10 @@ impl Broker {
     /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
     fn reply(
         &mut self,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
         replier: ThreadId,
         reply: Outgoing<'_>,
+        descriptors: Vec<D>,
     ) -> Result<(), Violation> {
         let state = self
             .threads
@@ -1000,8 +1112,13 @@ impl Broker {
             self.fail(out, id, FromBroker::DeadReply);
             return Ok(());
         };
+        // `TF_ACCEPT_FDS` on the call is what lets its reply carry them.
+        let fds = self
+            .calls
+            .get(&id)
+            .is_some_and(|call| call.flags & TF_ACCEPT_FDS != 0);
         let carried = if self.has_room(to, size_of_parcel(&reply), false) {
-            self.carry(replier, to, &reply)?
+            self.carry(replier, to, &reply, fds, descriptors.len())?
         } else {
             None
         };
@@ -1030,14 +1147,14 @@ impl Broker {
             sender_euid: euid,
             data: &data,
             offsets: reply.offsets,
-            fd_count: 0,
+            fd_count: reply.fd_count,
         };
-        self.write(out, caller, FromBroker::Reply(incoming));
+        self.write_parcel(out, caller, FromBroker::Reply(incoming), descriptors);
         Ok(())
     }
 
     /// `binder_send_failed_reply`: `refusal` to the first caller left, from `call` up its chain.
-    fn fail(&mut self, out: &mut Vec<Action>, call: u64, refusal: FromBroker<'static>) {
+    fn fail(&mut self, out: &mut Vec<Action<D>>, call: u64, refusal: FromBroker<'static>) {
         let mut link = Some(call);
         while let Some(id) = link {
             let Some(mut over) = self.calls.remove(&id) else {
@@ -1061,7 +1178,7 @@ impl Broker {
     }
 
     /// `binder_thread_release`: fails the call the thread was handling; what it was owed goes.
-    fn release_thread(&mut self, out: &mut Vec<Action>, thread: ThreadId) {
+    fn release_thread(&mut self, out: &mut Vec<Action<D>>, thread: ThreadId) {
         let Some(state) = self.threads.remove(&thread) else {
             return;
         };
@@ -1091,6 +1208,9 @@ mod tests {
     use crate::wire::{Header, HEADER_LEN};
 
     const EINVAL: i32 = 22;
+
+    /// The tests pass numbers where the owner of the sockets passes file descriptors.
+    pub(super) type D = u32;
 
     /// A frame the broker wrote, with what a test compares.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1180,9 +1300,28 @@ mod tests {
         pub(super) data: Vec<u8>,
         pub(super) offsets: Vec<u8>,
         flags: u32,
+        /// The `BINDER_TYPE_FD` objects in it: the descriptors sent with it.
+        fds: u16,
     }
 
     impl Parcel {
+        /// Sent with `TF_ACCEPT_FDS`: its reply may carry descriptors.
+        pub(super) fn accepting(mut self) -> Self {
+            self.flags |= TF_ACCEPT_FDS;
+            self
+        }
+
+        /// A `BINDER_TYPE_FD` object, and one more descriptor to send.
+        pub(super) fn fd(mut self) -> Self {
+            self.fds += 1;
+            self.object(Object::Fd)
+        }
+
+        /// The numbers that stand for its descriptors.
+        pub(super) fn descriptors(&self) -> Vec<D> {
+            (0..D::from(self.fds)).map(|n| 40 + n).collect()
+        }
+
         /// Sent with `TF_ONE_WAY`.
         pub(super) fn oneway(mut self) -> Self {
             self.flags |= TF_ONE_WAY;
@@ -1229,7 +1368,7 @@ mod tests {
                 flags: self.flags,
                 data: &self.data,
                 offsets: Offsets::from_le_bytes(&self.offsets).expect("offsets of 8 bytes"),
-                fd_count: 0,
+                fd_count: self.fds,
             }
         }
     }
@@ -1285,20 +1424,30 @@ mod tests {
     /// A broker and the count of frames each thread has been sent, which a `wait` reports as read.
     #[derive(Default)]
     pub(super) struct Net {
-        pub(super) broker: Broker,
+        pub(super) broker: Broker<D>,
         pub(super) read: HashMap<ThreadId, u64>,
+        /// The descriptors written so far: to whom, at which byte of the write, and which.
+        pub(super) passed: Vec<(ThreadId, usize, Vec<D>)>,
     }
 
     impl Net {
         /// What the broker wrote, decoded; every step of every test checks the counts here.
-        pub(super) fn seen(&mut self, out: Vec<Action>) -> Vec<(To, Vec<Got>)> {
+        pub(super) fn seen(&mut self, out: Vec<Action<D>>) -> Vec<(To, Vec<Got>)> {
             self.broker.check();
             out.into_iter()
                 .map(|action| match action {
                     Action::ToProcess { process, frames } => {
                         (To::Process(process), decode(&frames))
                     }
-                    Action::ToThread { thread, frames } => {
+                    Action::ToThread {
+                        thread,
+                        frames,
+                        descriptors,
+                        descriptors_at,
+                    } => {
+                        if !descriptors.is_empty() {
+                            self.passed.push((thread, descriptors_at, descriptors));
+                        }
                         let got = decode(&frames);
                         *self.read.entry(thread).or_default() += got.len() as u64;
                         (To::Thread(thread), got)
@@ -1376,8 +1525,20 @@ mod tests {
             thread: ThreadId,
             frame: ToBroker<'_>,
         ) -> Vec<(To, Vec<Got>)> {
+            self.send_with(thread, frame, Vec::new())
+        }
+
+        pub(super) fn send_with(
+            &mut self,
+            thread: ThreadId,
+            frame: ToBroker<'_>,
+            descriptors: Vec<D>,
+        ) -> Vec<(To, Vec<Got>)> {
             let mut out = Vec::new();
-            assert_eq!(self.broker.thread_frame(thread, frame, &mut out), Ok(()));
+            let taken = self
+                .broker
+                .thread_frame(thread, frame, descriptors, &mut out);
+            assert_eq!(taken, Ok(()));
             self.seen(out)
         }
 
@@ -1423,7 +1584,8 @@ mod tests {
             code: u32,
             parcel: &Parcel,
         ) -> Vec<(To, Vec<Got>)> {
-            self.send(thread, ToBroker::Transaction(parcel.outgoing(handle, code)))
+            let frame = ToBroker::Transaction(parcel.outgoing(handle, code));
+            self.send_with(thread, frame, parcel.descriptors())
         }
 
         pub(super) fn reply_with(
@@ -1431,7 +1593,8 @@ mod tests {
             thread: ThreadId,
             parcel: &Parcel,
         ) -> Vec<(To, Vec<Got>)> {
-            self.send(thread, ToBroker::Reply(parcel.outgoing(0, 0)))
+            let frame = ToBroker::Reply(parcel.outgoing(0, 0));
+            self.send_with(thread, frame, parcel.descriptors())
         }
 
         /// As the library does: acknowledges each `BR_INCREFS`, `BR_ACQUIRE`; returns each reply.
@@ -1531,7 +1694,7 @@ mod tests {
 
     #[test]
     fn a_process_says_hello_first_and_once() {
-        let mut broker = Broker::new();
+        let mut broker = Broker::<D>::new();
         let mut out = Vec::new();
         let process = broker.connect(Peer { pid: 7, euid: 1000 }, false);
         assert_eq!(
@@ -1594,16 +1757,17 @@ mod tests {
         );
         assert_eq!(
             net.broker
-                .thread_frame(thread, ToBroker::AddThread, &mut out),
+                .thread_frame(thread, ToBroker::AddThread, Vec::new(), &mut out),
             Err(Violation::WrongConnection)
         );
         assert_eq!(
-            net.broker.thread_frame(ThreadId(999), wait, &mut out),
+            net.broker
+                .thread_frame(ThreadId(999), wait, Vec::new(), &mut out),
             Err(Violation::UnknownConnection)
         );
         assert_eq!(
             net.broker
-                .thread_frame(thread, ToBroker::Wait { consumed: 2 }, &mut out),
+                .thread_frame(thread, ToBroker::Wait { consumed: 2 }, Vec::new(), &mut out),
             Err(Violation::WaitAhead {
                 consumed: 2,
                 sent: 1
@@ -2286,31 +2450,89 @@ mod tests {
         );
     }
 
+    /// Descriptors go with their parcel, at its frame's first byte, to a target that accepts them.
     #[test]
-    fn what_is_not_done_yet_is_a_violation_and_not_a_guess() {
+    fn descriptors_go_with_their_parcel() {
         let mut net = Net::default();
-        let (_manager, serving) = net.manager();
+        let (_manager, hub) = net.manager();
+        let server = net.join(20, 1020, false);
+        let client = net.join(30, 1030, false);
+        let (serving, caller) = (net.thread(server), net.thread(client));
+        // `FLAGS` has `FLAT_BINDER_FLAG_ACCEPTS_FDS`; the manager's object was registered without.
+        let handle = net.introduce(hub, serving, 0x100, caller);
+
+        // Queued while nobody reads, and handed over with the call.
+        let two = Parcel::default().bytes(b"head").fd().bytes(b"mid!").fd();
+        assert_eq!(
+            net.call_with(caller, handle, 1, &two.clone().accepting()),
+            []
+        );
+        assert_eq!(net.passed, []);
+        let delivered = net.wait(serving);
+        assert_eq!(delivered[0].1[0].objects(), [Object::Fd, Object::Fd]);
+        assert_eq!(net.passed, [(serving, 0, vec![40, 41])]);
+
+        // In a reply, after the completion that goes out with it.
+        let answered = net.reply_with(serving, &Parcel::default().fd());
+        assert!(matches!(
+            frames_to(&answered, caller)[..],
+            [Got::Complete, Got::Reply { .. }]
+        ));
+        assert_eq!(net.passed[1], (caller, HEADER_LEN, vec![40]));
+
+        // A call that did not say it accepts them gets no reply with one.
+        net.wait(serving);
+        net.call(caller, handle, 2, b"");
+        assert_eq!(
+            net.reply_with(serving, &Parcel::default().fd()),
+            [
+                (To::Thread(serving), vec![Got::Complete]),
+                (To::Thread(caller), vec![Got::Complete, Got::Failed])
+            ]
+        );
+        // Nor does an object take them that was sent without the flag.
+        net.wait(hub);
+        assert_eq!(
+            net.call_with(caller, 0, 3, &two),
+            [(To::Thread(caller), vec![Got::Failed])]
+        );
+        assert_eq!(net.passed.len(), 2, "what was refused went nowhere");
+        net.assert_at_rest();
+    }
+
+    /// A frame's descriptors are one for each descriptor object it lists, or the frame is no frame.
+    #[test]
+    fn descriptors_that_do_not_match_their_objects_are_a_violation() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let server = net.join(20, 1020, false);
+        let client = net.join(30, 1030, false);
+        let (serving, caller) = (net.thread(server), net.thread(client));
+        let handle = net.introduce(hub, serving, 0x100, caller);
+        let nodes = net.broker.nodes.len();
+        // A local object ahead of the descriptor: what it took is given back.
+        let one = Parcel::default().binder(0x700).fd();
         let mut out = Vec::new();
-        let client = net.join(4242, 1000, false);
-        let caller = net.thread(client);
-        let descriptor = Parcel::default().object(Object::Fd);
-        assert!(matches!(
-            net.broker.thread_frame(
-                caller,
-                ToBroker::Transaction(descriptor.outgoing(0, 1)),
-                &mut out
-            ),
-            Err(Violation::Unsupported(_))
-        ));
-        let mut counted = descriptor.outgoing(0, 1);
-        (counted.offsets, counted.fd_count) = (Offsets::EMPTY, 1);
-        assert!(matches!(
-            net.broker
-                .thread_frame(caller, ToBroker::Transaction(counted), &mut out),
-            Err(Violation::Unsupported(_))
-        ));
-        assert!(out.is_empty());
-        assert_eq!(net.send(serving, ToBroker::ExitLooper), []);
+        let mut send = |parcel: Outgoing<'_>, descriptors: Vec<D>| {
+            let frame = ToBroker::Transaction(parcel);
+            let taken = net
+                .broker
+                .thread_frame(caller, frame, descriptors, &mut out);
+            net.broker.check();
+            taken
+        };
+        let mismatch = |objects, sent| Err(Violation::Descriptors { objects, sent });
+        assert_eq!(send(one.outgoing(handle, 1), vec![]), mismatch(1, 0));
+        assert_eq!(send(one.outgoing(handle, 1), vec![7, 8]), mismatch(1, 2));
+        let none = Parcel::default();
+        assert_eq!(send(none.outgoing(handle, 1), vec![7]), mismatch(0, 1));
+        // The header's count is the third that has to agree.
+        let mut counted = one.outgoing(handle, 1);
+        counted.fd_count = 2;
+        assert_eq!(send(counted, vec![7]), mismatch(1, 1));
+        assert_eq!(out, []);
+        assert_eq!(net.broker.nodes.len(), nodes);
+        assert!(net.broker.calls.is_empty());
     }
 
     /// A looper given work that leaves nobody waiting is asked for a thread: one request at a time.

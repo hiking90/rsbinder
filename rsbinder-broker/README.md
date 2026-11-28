@@ -20,5 +20,6 @@ What is here so far:
   is gone; the objects a parcel carries: handles, the counts on them, and
   what an object's owner is told as references come and go; oneway calls,
   one at a time for an object; the bytes a process receives at a time; and
-  death notifications; the request for more threads. Not yet: file
-  descriptors.
+  death notifications; the request for more threads; and file descriptors,
+  which it passes on with the parcel that lists them. What reads and
+  writes the sockets is not here yet.

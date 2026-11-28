@@ -54,7 +54,7 @@ pub(super) struct Death {
     pub(super) stage: Stage,
 }
 
-impl Broker {
+impl<D> Broker<D> {
     /// `BC_REQUEST_DEATH_NOTIFICATION`.
     pub(super) fn request_death(&mut self, process: ProcessId, handle: u32, cookie: u64) {
         let id = DeathId(self.id());
@@ -98,7 +98,7 @@ impl Broker {
     /// `BC_CLEAR_DEATH_NOTIFICATION`, from `thread` or on the process's connection.
     pub(super) fn clear_death(
         &mut self,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
         process: ProcessId,
         thread: Option<ThreadId>,
         handle: u32,
@@ -127,7 +127,7 @@ impl Broker {
     /// `BC_DEAD_BINDER_DONE`: the oldest delivered notification with this cookie is done.
     pub(super) fn dead_binder_done(
         &mut self,
-        out: &mut Vec<Action>,
+        out: &mut Vec<Action<D>>,
         process: ProcessId,
         thread: Option<ThreadId>,
         cookie: u64,
@@ -151,7 +151,7 @@ impl Broker {
     }
 
     /// `BR_CLEAR_DEATH_NOTIFICATION_DONE` is due: to `thread` now if a looper, else queued.
-    fn confirm_clear(&mut self, out: &mut Vec<Action>, thread: Option<ThreadId>, id: DeathId) {
+    fn confirm_clear(&mut self, out: &mut Vec<Action<D>>, thread: Option<ThreadId>, id: DeathId) {
         let looper = thread.filter(|thread| self.threads.get(thread).is_some_and(|t| t.looper));
         let Some(death) = self.deaths.get_mut(&id) else {
             return;
@@ -212,7 +212,7 @@ mod tests {
     use super::*;
     use crate::wire::ToBroker;
 
-    impl Broker {
+    impl<D> Broker<D> {
         /// Each request is on its handle or on its way out, and listed where it stands.
         pub(in crate::broker) fn check_deaths(&self) {
             let mut on_handle = Vec::new();

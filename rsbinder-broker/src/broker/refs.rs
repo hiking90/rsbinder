@@ -61,6 +61,8 @@ pub(super) struct NodeState {
     /// The process whose object it is; `None` once that process is gone.
     pub(super) owner: Option<ProcessId>,
     pub(super) name: Node,
+    /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` was set when it was first sent: a call to it may carry them.
+    pub(super) accepts_fds: bool,
     /// The handles that hold it strongly, one each however often acquired.
     internal_strong: u32,
     /// The strong holds that are no handle's.
@@ -146,29 +148,28 @@ pub(super) enum Held {
     Handle { handle: u32, strong: bool },
 }
 
-/// Why a parcel's objects were not made the receiver's. Nothing of it is left held.
-pub(super) enum Untranslated {
-    /// The transaction fails: `BR_FAILED_REPLY`.
-    Refused,
-    /// An object the broker does not carry yet.
-    Unsupported(&'static str),
-}
+/// A parcel's objects were not made the receiver's: `BR_FAILED_REPLY`. Nothing of it is left held.
+pub(super) struct Refused;
+
+/// `FLAT_BINDER_FLAG_ACCEPTS_FDS`.
+const ACCEPTS_FDS: u32 = 0x100;
 
 fn drop_one(count: &mut u32) {
     debug_assert!(*count > 0, "a count released that was not held");
     *count = count.saturating_sub(1);
 }
 
-impl Broker {
+impl<D> Broker<D> {
     fn node_of(&self, owner: ProcessId, ptr: u64) -> Option<NodeId> {
         self.processes.get(&owner)?.nodes.get(&ptr).copied()
     }
 
-    fn new_node(&mut self, owner: ProcessId, name: Node) -> NodeId {
+    fn new_node(&mut self, owner: ProcessId, name: Node, flags: u32) -> NodeId {
         let id = NodeId(self.id());
         let node = NodeState {
             owner: Some(owner),
             name,
+            accepts_fds: flags & ACCEPTS_FDS != 0,
             internal_strong: 0,
             local_strong: 0,
             local_weak: 0,
@@ -551,11 +552,11 @@ impl Broker {
     }
 
     /// `BINDER_SET_CONTEXT_MGR_EXT`: the process's node 0 answers handle 0, held and not told so.
-    pub(super) fn make_manager(&mut self, process: ProcessId) {
+    pub(super) fn make_manager(&mut self, process: ProcessId, flags: u32) {
         let name = Node { ptr: 0, cookie: 0 };
         let id = match self.node_of(process, name.ptr) {
             Some(id) => id,
-            None => self.new_node(process, name),
+            None => self.new_node(process, name, flags),
         };
         if let Some(node) = self.nodes.get_mut(&id) {
             node.local_weak += 1;
@@ -616,7 +617,7 @@ impl Broker {
         self.inc_node(node, true, false, None);
     }
 
-    /// Makes the objects of a parcel `thread` of `from` sends `to`'s, in place; what it then holds.
+    /// Makes a parcel's objects `to`'s in place: what it then holds, and its descriptor objects.
     pub(super) fn translate(
         &mut self,
         from: ProcessId,
@@ -624,18 +625,20 @@ impl Broker {
         to: ProcessId,
         data: &mut [u8],
         offsets: Offsets<'_>,
-    ) -> Result<Vec<Held>, Untranslated> {
-        let mut held = Vec::new();
+        fds: bool,
+    ) -> Result<(Vec<Held>, usize), Refused> {
+        let (mut held, mut descriptors) = (Vec::new(), 0);
         // An object starts at or after the end of the one before it.
         let mut least = 0u64;
         for offset in offsets.iter() {
             let step = if offset < least {
-                Err(Untranslated::Refused)
+                Err(Refused)
             } else {
-                self.translate_one(from, thread, to, data, offset)
+                self.translate_one(from, thread, to, data, offset, fds)
             };
             match step {
-                Ok(one) => held.push(one),
+                Ok(Some(one)) => held.push(one),
+                Ok(None) => descriptors += 1,
                 Err(why) => {
                     self.release_held(to, held);
                     return Err(why);
@@ -643,7 +646,7 @@ impl Broker {
             }
             least = offset.saturating_add(object::SIZE as u64);
         }
-        Ok(held)
+        Ok((held, descriptors))
     }
 
     fn translate_one(
@@ -653,12 +656,13 @@ impl Broker {
         to: ProcessId,
         data: &mut [u8],
         offset: u64,
-    ) -> Result<Held, Untranslated> {
-        match object::read(data, offset).ok_or(Untranslated::Refused)? {
+        fds: bool,
+    ) -> Result<Option<Held>, Refused> {
+        match object::read(data, offset).ok_or(Refused)? {
             Object::Binder { strong, name } => {
                 let node = match self.node_of(from, name.ptr) {
                     Some(id) => id,
-                    None => self.new_node(from, name),
+                    None => self.new_node(from, name, object::flags(data, offset)),
                 };
                 let same = self
                     .nodes
@@ -668,9 +672,9 @@ impl Broker {
                     .then(|| self.inc_ref_for_node(to, node, strong, Some(thread)))
                     .flatten();
                 self.put_node(node);
-                let handle = handle.ok_or(Untranslated::Refused)?;
+                let handle = handle.ok_or(Refused)?;
                 object::write(data, offset, Object::Handle { strong, handle });
-                Ok(Held::Handle { handle, strong })
+                Ok(Some(Held::Handle { handle, strong }))
             }
             Object::Handle { strong, handle } => {
                 let node = self
@@ -679,21 +683,23 @@ impl Broker {
                     .and_then(|state| state.handles.get(handle))
                     .filter(|held| !strong || held.strong > 0)
                     .map(|held| held.node)
-                    .ok_or(Untranslated::Refused)?;
-                let known = self.nodes.get(&node).ok_or(Untranslated::Refused)?;
+                    .ok_or(Refused)?;
+                let known = self.nodes.get(&node).ok_or(Refused)?;
                 if known.owner == Some(to) {
                     let name = known.name;
                     self.inc_node(node, strong, false, None);
                     object::write(data, offset, Object::Binder { strong, name });
-                    return Ok(Held::Local { node, strong });
+                    return Ok(Some(Held::Local { node, strong }));
                 }
                 let handle = self
                     .inc_ref_for_node(to, node, strong, None)
-                    .ok_or(Untranslated::Refused)?;
+                    .ok_or(Refused)?;
                 object::write(data, offset, Object::Handle { strong, handle });
-                Ok(Held::Handle { handle, strong })
+                Ok(Some(Held::Handle { handle, strong }))
             }
-            Object::Fd => Err(Untranslated::Unsupported("a file descriptor")),
+            // `binder_translate_fd`: the descriptor itself travels beside the frame.
+            Object::Fd if fds => Ok(None),
+            Object::Fd => Err(Refused),
         }
     }
 
@@ -711,7 +717,7 @@ impl Broker {
         self.release_held(process, buffer.held);
     }
 
-    fn release_held(&mut self, process: ProcessId, held: Vec<Held>) {
+    pub(super) fn release_held(&mut self, process: ProcessId, held: Vec<Held>) {
         for one in held {
             match one {
                 Held::Local { node, strong } => self.dec_node(node, strong, false),
@@ -766,7 +772,7 @@ mod tests {
     use super::*;
     use crate::wire::ToBroker;
 
-    impl Broker {
+    impl<D> Broker<D> {
         pub(in crate::broker) fn context_manager_process(&self) -> ProcessId {
             let manager = self.context_manager.and_then(|id| self.owner(id));
             manager.expect("a context manager")
@@ -1601,6 +1607,7 @@ mod tests {
                             strong: false,
                             handle: next(5) as u32,
                         }),
+                        4 if next(2) == 0 => parcel.fd().accepting(),
                         4 => parcel.bytes(&[0; 8]),
                         _ => parcel.binder(0x100).offset_at(next(64)),
                     };

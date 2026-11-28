@@ -73,6 +73,14 @@ pub(super) fn read(data: &[u8], offset: u64) -> Option<Object> {
     }
 }
 
+/// The flags of the object at `offset`, one that [`read`] took.
+pub(super) fn flags(data: &[u8], offset: u64) -> u32 {
+    let at = usize::try_from(offset)
+        .ok()
+        .and_then(|at| at.checked_add(4));
+    at.and_then(|at| word(data, at)).unwrap_or(0)
+}
+
 /// Makes the object at `offset`, one that [`read`] took, into `object`. Its flags stay.
 pub(super) fn write(data: &mut [u8], offset: u64, object: Object) {
     let (kind, value, cookie) = match object {
