@@ -45,6 +45,7 @@ LINUX=false
 if [ "${1:-}" != --inside ]; then
     cargo build -p rsbinder-tools --features broker --bins || exit 1
     cargo test -p tests --features broker,rpc --no-run || exit 1
+    cargo build -p tests --features broker,rpc --bins || exit 1
     cargo test -p rsbinder --features broker --lib --no-run || exit 1
     mkdir -p "$LOG_DIR"
     if $LINUX; then
@@ -153,6 +154,27 @@ if $LINUX; then
 fi
 start_service test_service_async || exit 1
 step "tests (async service)" "${T[@]}" -- "${SKIP[@]}"
+
+# The AC scripts whose hub runs without a policy file, each with its own hub on the socket. The
+# others start theirs with --config, which the namespace's unmapped owner of `/` rules out.
+if $LINUX; then
+    stop
+    SVC_PID=
+    HUB_PID=
+    for ac in pipe cancel observer work_source mmap_size stream; do
+        log="$LOG_DIR/ac_$ac.log"
+        if RSB_HUB_ARGS="--socket --socket-mode 0666" bash "tests/scripts/run_${ac}_ac.sh" \
+            > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then
+            PASS=$((PASS + 1))
+            printf '  PASS  run_%s_ac.sh (%s checks)\n' "$ac" "$(grep -c 'PASS' "$log")"
+        else
+            FAIL=$((FAIL + 1))
+            FAILED+=("run_${ac}_ac.sh")
+            printf '  FAIL  run_%s_ac.sh — %s\n' "$ac" "$log"
+            grep -E 'FAIL|panicked' "$log" | head -10
+        fi
+    done
+fi
 
 printf '\nbroker suite: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || { printf '  failed: %s\n' "${FAILED[@]}"; exit 1; }
