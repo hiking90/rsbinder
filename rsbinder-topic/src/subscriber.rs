@@ -105,6 +105,11 @@ pub enum Wake {
     /// A futex on a word of the topic's memory: one wake system call per commit serves every
     /// subscriber of this kind that sleeps, however many. A wait holds a thread: `recv` the
     /// calling one, `recv_async` a wait thread of rsbinder's own, which is never queued.
+    ///
+    /// Linux and Android. FreeBSD has no futex wait on a word of a read-only mapping, which is
+    /// how a subscriber maps the topic's memory (`rsbinder::fmq::shm::RO_WAIT`): there a
+    /// subscriber that asks for this one, or takes the default, is woken as with
+    /// [`Fd`](Self::Fd), its file descriptors and its publish cost included.
     #[default]
     Futex,
     /// A byte on a socket of this subscription alone, which the publisher sends without waiting
@@ -115,6 +120,18 @@ pub enum Wake {
     /// to poll; the subscription holds two in this process (both ends of a socket pair it makes,
     /// one to poll and one to wake its own waits with) and the publisher one.
     Fd,
+}
+
+impl Wake {
+    /// The wake a subscription asking for this one gets here: [`Fd`](Self::Fd) where a subscriber
+    /// cannot sleep on the topic's read-only memory (`shm::RO_WAIT`), else this one.
+    pub(crate) const fn on_this_system(self) -> Self {
+        if rsbinder::fmq::shm::RO_WAIT {
+            self
+        } else {
+            Wake::Fd
+        }
+    }
 }
 
 /// The largest ring a subscriber maps unless its builder says otherwise (plan 15 field D12).
@@ -146,7 +163,7 @@ impl Default for Settings {
             start: Start::Auto,
             max_ring_bytes: DEFAULT_MAX_RING,
             max_pool_bytes: DEFAULT_MAX_POOL,
-            wake: Wake::Futex,
+            wake: Wake::Futex.on_this_system(),
             unwaited: false,
         }
     }
@@ -599,7 +616,8 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// # Panics
     ///
     /// With [`Wake::Fd`], outside a Tokio runtime or in one whose IO driver is off, as
-    /// `AsyncFd::register` does.
+    /// `AsyncFd::register` does. On FreeBSD that is every subscriber, whatever wake it asked
+    /// for (see [`Wake::Futex`]).
     #[cfg(feature = "tokio")]
     pub async fn recv_async(&mut self) -> Result<T, RecvError> {
         self.wait_async_with(|subscriber| subscriber.look(false))
@@ -939,20 +957,32 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     }
 
     /// The publisher's pool as this subscriber mapped it, for tests of the subscription.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn pool(&self) -> Option<&LoadedPool> {
         self.reader.pool().map(PoolReader::pool)
     }
 
     /// This subscriber's waiting state, for tests that pause or watch a wait.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn local(&self) -> &Arc<Local<Parts>> {
         &self.local
     }
 
     /// The death recipient of this subscription, for tests that run it on a publisher of this
     /// process, which has none.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn death_notice(&self) -> Died {
         Died {
             local: self.local.clone(),
@@ -1370,7 +1400,11 @@ impl Interrupter {
     }
 
     /// `interrupt`, and the wakes it tried, those that failed included.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn interrupt_counting(&self) -> usize {
         match &self.target {
             Target::Subscriber(local) => {

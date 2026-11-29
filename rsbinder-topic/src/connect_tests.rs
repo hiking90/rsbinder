@@ -29,7 +29,9 @@ use crate::aidl::Pool::Pool;
 use crate::aidl::SubscribeRequest::SubscribeRequest;
 use crate::aidl::TopicEndpoint::TopicEndpoint;
 use crate::connect::Token;
-use crate::layout::{self, ControlView, CLOSED, HEADER_OFFSET, MIN_RING, NO_FUTURE_WRITE, VERSION};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::layout::NO_FUTURE_WRITE;
+use crate::layout::{self, ControlView, CLOSED, HEADER_OFFSET, MIN_RING, VERSION};
 use crate::pool::GenerationLoads;
 use crate::publish::PoolSpec;
 use crate::{
@@ -54,7 +56,8 @@ pub(crate) fn alone(name: &str) -> bool {
     false
 }
 
-/// This process's memfds: the fds open on one, and the mappings of one.
+/// This process's memfds: the fds open on one, and the mappings of one (`/proc`, Linux).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn memfds() -> (usize, usize) {
     let fds = std::fs::read_dir("/proc/self/fd")
         .unwrap()
@@ -88,6 +91,10 @@ fn sealed(size: u64, words: &[(u64, &[u8; 4])], seals: Seals) -> OwnedFd {
         file.write_at(*word, *at).unwrap();
     }
     let fd = OwnedFd::from(file);
+    // A write seal, as the library hands memory on: `F_SEAL_FUTURE_WRITE` or capsicum rights.
+    if seals.contains(Seals::FUTURE_WRITE) {
+        return shm::share_read_only(fd, seals.difference(Seals::FUTURE_WRITE)).unwrap();
+    }
     shm::add_seals(fd.as_fd(), seals).unwrap();
     fd
 }
@@ -108,14 +115,15 @@ fn control(magic: &[u8; 4], version: u32, pins: u32, size: u64) -> OwnedFd {
 
 /// A request as `SubscriberBuilder::subscribe` makes it, with `control` and `token` given.
 fn request(control: OwnedFd, token: SIBinder) -> SubscribeRequest {
+    let (wake, wake_fd) = crate::connect::wake_for_test();
     SubscribeRequest {
         version: VERSION as i32,
         r#type: Bytes::type_name().to_owned(),
         token: Some(token),
         control: Some(ParcelFileDescriptor::from(control)),
         pins: 0,
-        wake: WAKE_FUTEX,
-        wakeFd: None,
+        wake,
+        wakeFd: wake_fd,
         flags: 0,
     }
 }
@@ -1166,6 +1174,7 @@ fn a_panic_in_encode_leaves_the_publisher_working() {
     assert_eq!(publisher.subscriber_count(), 1);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn without_the_future_write_seal_nothing_is_made_and_nothing_is_left() {
     if !alone("connect_tests::without_the_future_write_seal_nothing_is_made_and_nothing_is_left") {
@@ -1188,6 +1197,7 @@ fn without_the_future_write_seal_nothing_is_made_and_nothing_is_left() {
     assert_eq!(publisher.subscriber_count(), 0);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_refused_or_ended_subscription_leaves_no_memfd_behind() {
     if !alone("connect_tests::a_refused_or_ended_subscription_leaves_no_memfd_behind") {
@@ -1210,6 +1220,8 @@ fn a_refused_or_ended_subscription_leaves_no_memfd_behind() {
     assert_eq!(memfds(), before);
 }
 
+// An abstract unix socket, which Linux alone has.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn an_rpc_binder_of_a_session_with_no_incoming_connection_is_refused() {
     use rsbinder::rpc::{RpcServer, RpcSession};

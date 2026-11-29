@@ -23,12 +23,12 @@
 //! Either way the publisher added the subscription and holds the control page mapped; the
 //! subscriber, still alive, closed it and told the publisher, which takes the subscription out.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 
 mod common;
 
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
@@ -42,18 +42,22 @@ use rsbinder_topic::{
     ServiceManager, Subscriber, Wait, Wake,
 };
 
-/// This process's memfds: the fds open on one, and the mappings of one.
-fn memfds() -> (usize, usize) {
+/// This process's memfds: the fds open on one, and the mappings of one. `None` where `/proc`
+/// does not tell them (FreeBSD): the tests then compare `None` with `None`, and check the rest.
+fn memfds() -> Option<(usize, usize)> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return None;
+    }
     let fds = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
         .filter(|target| target.to_string_lossy().starts_with("/memfd:"))
         .count();
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    (
+    Some((
         fds,
         maps.lines().filter(|line| line.contains("/memfd:")).count(),
-    )
+    ))
 }
 
 fn publish(tag: &str) -> (String, Publisher<Bytes>) {
@@ -76,7 +80,7 @@ fn a_killed_or_dropped_subscriber_is_taken_out_and_its_page_unmapped() {
     assert_eq!(peer.says(), "subscribed");
     assert_eq!(publisher.subscriber_count(), 1);
     // The control page is mapped, and its fd closed once the thread that replied drops the call.
-    let mapped = (before.0, before.1 + 1);
+    let mapped = before.map(|(fds, maps)| (fds, maps + 1));
     eventually("the page's fd to close", || memfds() == mapped);
     peer.kill();
     // The death notification alone, with no publish or count to look at the page.
@@ -280,7 +284,10 @@ fn subscribers_killed_while_they_subscribe_leave_nothing() {
     }
     // The last kill's subscribe may land after the last publish: its death takes it out.
     eventually("every page unmapped", || memfds() == before);
-    assert_eq!(publisher.subscriber_count(), 0);
+    // Where `memfds` tells nothing, the count is what waits for that death.
+    eventually("every subscription taken out", || {
+        publisher.subscriber_count() == 0
+    });
 }
 
 #[test]
@@ -327,8 +334,14 @@ fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
     let (name, publisher) = publish("nofile");
     let before = memfds();
     let peer = Peer::spawn("nofile", &name);
-    // The C driver's `BR_FAILED_REPLY`: no fd number for the topic memory, and no errno.
-    assert_eq!(peer.says(), "failed: FailedTransaction");
+    // The C driver's `BR_FAILED_REPLY`; a FreeBSD broker's `EMFILE` of the parcel's fd copy.
+    let failed = peer.says();
+    let expected: &[&str] = if cfg!(target_os = "freebsd") {
+        &["failed: FailedTransaction", "failed: Errno(-24)"]
+    } else {
+        &["failed: FailedTransaction"]
+    };
+    assert!(expected.contains(&failed.as_str()), "{failed}");
     // The subscriber closed the page and told the publisher, which takes it out with no commit.
     eventually("the notice to unmap the page", || memfds() == before);
     assert_eq!(publisher.subscriber_count(), 0);
@@ -612,7 +625,9 @@ fn fd_subscribers_of_two_publishers_wait_on_one_thread_and_learn_of_a_death() {
 }
 
 /// AC-15.2.41: receives after dropped `recv_async`s get each record, then `PublisherDied`.
-#[cfg(feature = "tokio")]
+/// The futex wake's wait threads, on a runtime with no IO driver: Linux and Android alone have
+/// that wake, and FreeBSD serves the default as `Wake::Fd`, which waits on the reactor.
+#[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
 #[test]
 #[ignore = "needs a binder device and rsb_hub"]
 fn a_receive_after_a_dropped_async_receive_learns_that_the_publisher_died() {
@@ -789,7 +804,8 @@ fn child() {
             use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
             let topic = hub::check_service(&name).unwrap();
             let (_read_end, write_end) = rustix::pipe::pipe().unwrap();
-            // One page, filled before the call: the dump waits whatever its size.
+            // One page, filled before the call (elsewhere the writes fill the pipe's own size).
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             rustix::pipe::fcntl_setpipe_size(&write_end, 4096).unwrap();
             let blocking = fcntl_getfl(&write_end).unwrap();
             fcntl_setfl(&write_end, blocking | OFlags::NONBLOCK).unwrap();
@@ -872,11 +888,12 @@ fn child() {
         }
         "nofile" => {
             let topic = hub::check_service(&name).unwrap();
-            // Two free fds: the control page and the parcel's copy; the reply's needs a third.
+            // Free: the control page, its parcel copy, and a socket wake's four; the reply's fails.
+            let wake_fds = if rsbinder::fmq::shm::RO_WAIT { 0 } else { 4 };
             let lowest = File::open("/dev/null").unwrap().as_raw_fd();
             let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
             let lowered = rustix::process::Rlimit {
-                current: Some(lowest as u64 + 2),
+                current: Some(lowest as u64 + 2 + wake_fds),
                 maximum: limit.maximum,
             };
             rustix::process::setrlimit(rustix::process::Resource::Nofile, lowered).unwrap();
@@ -953,9 +970,8 @@ fn control_page() -> OwnedFd {
     file.write_at(b"RSTC", 0).unwrap();
     file.write_at(&LAYOUT.to_ne_bytes(), 4).unwrap();
     let fd = OwnedFd::from(file);
-    let seals = Seals::GROW | Seals::SHRINK | Seals::FUTURE_WRITE | Seals::SEAL;
-    shm::add_seals(fd.as_fd(), seals).unwrap();
-    fd
+    // Read-only for the publisher as the crate hands it over (a seal, or FreeBSD's fd rights).
+    shm::share_read_only(fd, Seals::GROW | Seals::SHRINK | Seals::SEAL).unwrap()
 }
 
 /// A payload of another name.

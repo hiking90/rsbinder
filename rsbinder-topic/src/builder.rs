@@ -549,9 +549,10 @@ impl<T: Payload + 'static> PublisherBuilder<T, EventTopic> {
     ///
     /// `EX_ILLEGAL_ARGUMENT` when the ring is outside 4 KiB to 1 GiB, the pool is larger than
     /// 4 GiB, or a setting of the pool was given without [`lend`](Self::lend); the status's
-    /// message names the check that failed. `EX_UNSUPPORTED_OPERATION` off Linux and Android, on
-    /// a target where a 64-bit word of a read-only mapping cannot be loaded, and on a kernel
-    /// without `F_SEAL_FUTURE_WRITE`. The status code of the OS error when the memory cannot be
+    /// message names the check that failed. `EX_UNSUPPORTED_OPERATION` off Linux, Android and
+    /// FreeBSD, on a target where a 64-bit word of a read-only mapping cannot be loaded, on a
+    /// Linux kernel without `F_SEAL_FUTURE_WRITE`, and on a FreeBSD kernel without capsicum.
+    /// The status code of the OS error when the memory cannot be
     /// made (`NoMemory` for `ENOMEM`).
     pub fn build(self) -> BinderResult<Publisher<T>> {
         Publisher::from_spec(&self.event_spec()?)
@@ -675,9 +676,10 @@ impl<T: Payload> SubscriberBuilder<T> {
         self
     }
 
-    /// How the publisher wakes this subscriber. Default [`Wake::Futex`].
+    /// How the publisher wakes this subscriber. Default [`Wake::Futex`], which FreeBSD serves as
+    /// [`Wake::Fd`] (see there).
     pub fn wake(mut self, wake: Wake) -> Self {
-        self.settings.wake = wake;
+        self.settings.wake = wake.on_this_system();
         self
     }
 
@@ -743,8 +745,8 @@ impl<T: Payload> SubscriberBuilder<T> {
     /// (`TransportCaps::CALLBACKS`: one the publisher can call on, whichever end opened it), which
     /// the publisher could not tell of an eviction, `DeadObject` for one of a session that has
     /// ended, what the parcel answers to the fds of a session that passes none,
-    /// `EX_UNSUPPORTED_OPERATION` where topics cannot work (off Linux and Android, or on a kernel
-    /// without `F_SEAL_FUTURE_WRITE`),
+    /// `EX_UNSUPPORTED_OPERATION` where topics cannot work (off Linux, Android and FreeBSD, on a
+    /// Linux kernel without `F_SEAL_FUTURE_WRITE`, or on a FreeBSD kernel without capsicum),
     /// [`ITopic::ERROR_VERSION`](crate::aidl::ITopic::ERROR_VERSION) for a publisher of another
     /// layout version, and `BadValue` for a reply it cannot use: a `topicKind` of no
     /// [`TopicKind`], topic memory that is not a sealed memfd of the expected layout, a ring

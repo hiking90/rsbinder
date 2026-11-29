@@ -629,13 +629,21 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
     }
 
     /// The futex wakes this topic has sent.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn wakes(&self) -> u64 {
         self.lock().writer.wakes()
     }
 
     /// The wake bytes this topic has sent.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn sends(&self) -> u64 {
         self.lock().links.sends()
     }

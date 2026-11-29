@@ -97,10 +97,13 @@
 //! a Unix domain socket is subscribed to as any other; a session that cannot pass fds, or has no
 //! callback connection for the publisher to tell it of an eviction on, is refused.
 //!
-//! Topics need Linux or Android: a kernel with `F_SEAL_FUTURE_WRITE` (mainline 5.1, the
-//! Android common kernels from 4.14) and a target on which a 64-bit word of a read-only
-//! mapping can be loaded (`rsbinder::fmq::shm::RoWord64::PRESENT`). Elsewhere the crate
-//! compiles and every constructor returns `Unsupported`.
+//! Topics need Linux or Android with a kernel that has `F_SEAL_FUTURE_WRITE` (mainline 5.1, the
+//! Android common kernels from 4.14), or FreeBSD with a kernel built with capsicum (the
+//! default), and a target on which a 64-bit word of a read-only mapping can be loaded
+//! (`rsbinder::fmq::shm::RoWord64::PRESENT`). Elsewhere the crate compiles and every
+//! constructor returns `Unsupported`. FreeBSD has no kernel binder: there both ends reach each
+//! other through rsbinder's user-space broker (`rsb_hub --socket`), and every subscription is
+//! woken through a socket ([`Wake::Futex`] is served as [`Wake::Fd`]).
 
 // `allow`, not `expect`: clippy 1.86 (rust_min) fires this, newer clippy does not.
 #![cfg_attr(
@@ -172,7 +175,7 @@ mod typed_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -181,6 +184,7 @@ mod typed_tests;
 ))]
 mod connect_tests;
 
+// Its sessions are on abstract unix sockets, which Linux alone has.
 #[cfg(all(
     test,
     not(loom),
@@ -198,7 +202,7 @@ mod rpc_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -211,7 +215,7 @@ mod subscribers_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -224,7 +228,7 @@ mod any_type_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -238,7 +242,7 @@ mod status_tests;
     feature = "tracing",
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -251,7 +255,7 @@ mod trace_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -264,7 +268,7 @@ mod loan_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -280,7 +284,7 @@ mod builder_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -293,7 +297,7 @@ mod state_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -302,6 +306,7 @@ mod state_tests;
 ))]
 mod named_tests;
 
+// The futex wake's tests: FreeBSD has none (`shm::RO_WAIT`), and serves `Wake::Futex` as `Fd`.
 #[cfg(all(
     test,
     not(loom),
@@ -319,7 +324,7 @@ mod wait_tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -328,7 +333,10 @@ mod wait_tests;
 ))]
 mod fd_wait_tests;
 
-#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+))]
 mod unsupported_tests {
     use rsbinder::ExceptionCode;
 

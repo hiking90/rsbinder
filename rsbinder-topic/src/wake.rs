@@ -20,18 +20,20 @@
 //! after the publisher's process dies, so that death is told by the death notice, not by an end
 //! of file; an end of file is a publisher that shut the socket down, taken as its death too.
 //!
-//! Linux and Android only; elsewhere the types are empty and nothing makes them.
+//! Linux, Android and FreeBSD. On FreeBSD every subscription is woken this way: a subscriber maps
+//! the topic memory read-only, and FreeBSD has no futex wait on a read-only word
+//! (`rsbinder::fmq::shm::RO_WAIT`). The one part that differs is [`NamedFds`]: an epoll instance
+//! on Linux and Android, a kqueue on FreeBSD. Elsewhere the types are empty and nothing makes them.
 
 pub(crate) use imp::*;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod imp {
     use std::io;
     use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use rustix::event::epoll::{self, EventData, EventFlags};
     use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
     use rustix::io::Errno;
     use rustix::net::{
@@ -66,8 +68,11 @@ mod imp {
 
     /// The kernel's least send buffer: bounds the unread wakes a subscriber can make queue.
     pub(crate) fn limit_send_buffer(fd: impl AsFd) -> io::Result<()> {
-        Ok(sockopt::set_socket_send_buffer_size(fd, 0)?)
+        Ok(sockopt::set_socket_send_buffer_size(fd, LEAST_SEND_BUFFER)?)
     }
+
+    /// Linux raises 0 to its least; FreeBSD refuses a size below 1 (`EINVAL`).
+    const LEAST_SEND_BUFFER: usize = if cfg!(target_os = "freebsd") { 1 } else { 0 };
 
     /// How a wake byte went.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,31 +198,27 @@ mod imp {
         }
     }
 
-    /// A name subscriber's fd, the same through its reconnections: an epoll instance that holds
-    /// an eventfd its changes of state add to, and the current connection's fd.
+    /// A name subscriber's fd, the same through its reconnections: an fd set (`Set`) that holds
+    /// an eventfd its changes of state add to, and the current connection's fd. Polling the set's
+    /// fd for reading returns when either is readable.
     pub(crate) struct NamedFds {
-        epoll: OwnedFd,
+        set: set::Set,
         event: OwnedFd,
     }
 
     impl NamedFds {
         pub(crate) fn new() -> io::Result<Self> {
             let fds = Self {
-                epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
+                set: set::Set::new()?,
                 event: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
             };
-            epoll::add(
-                &fds.epoll,
-                &fds.event,
-                EventData::new_u64(0),
-                EventFlags::IN,
-            )?;
+            fds.set.add(fds.event.as_fd())?;
             Ok(fds)
         }
 
-        /// The epoll instance, the fd to poll.
+        /// The set's fd, the fd to poll.
         pub(crate) fn fd(&self) -> BorrowedFd<'_> {
-            self.epoll.as_fd()
+            self.set.fd()
         }
 
         /// Make the next poll of the fd return.
@@ -232,25 +233,114 @@ mod imp {
             let _ = rustix::io::read(&self.event, &mut count);
         }
 
-        /// Put a connection's fd in the epoll instance.
+        /// Put a connection's fd in the set.
         pub(crate) fn join(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
-            Ok(epoll::add(
-                &self.epoll,
-                fd,
-                EventData::new_u64(1),
-                EventFlags::IN,
-            )?)
+            self.set.add(fd)
         }
 
-        /// Take a connection's fd out of the epoll instance.
+        /// Take a connection's fd out of the set.
         pub(crate) fn leave(&self, fd: BorrowedFd<'_>) {
             // Closing it takes it out too: a failure here leaves nothing behind.
-            let _ = epoll::delete(&self.epoll, fd);
+            self.set.remove(fd);
+        }
+
+        /// After the eventfd and the connection's fds are drained: make the set's fd report
+        /// what is still readable, and nothing that a drain emptied.
+        pub(crate) fn settle(&self) {
+            self.set.settle();
+        }
+    }
+
+    /// An fd set to poll as one fd, readable when one of its fds is: epoll.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod set {
+        use std::io;
+        use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+        use rustix::event::epoll::{self, EventData, EventFlags};
+
+        pub(super) struct Set(OwnedFd);
+
+        impl Set {
+            pub(super) fn new() -> io::Result<Self> {
+                Ok(Set(epoll::create(epoll::CreateFlags::CLOEXEC)?))
+            }
+
+            pub(super) fn fd(&self) -> BorrowedFd<'_> {
+                self.0.as_fd()
+            }
+
+            pub(super) fn add(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+                Ok(epoll::add(
+                    &self.0,
+                    fd,
+                    EventData::new_u64(0),
+                    EventFlags::IN,
+                )?)
+            }
+
+            pub(super) fn remove(&self, fd: BorrowedFd<'_>) {
+                let _ = epoll::delete(&self.0, fd);
+            }
+
+            /// Nothing to do: a poll of an epoll fd looks at each fd again.
+            pub(super) fn settle(&self) {}
+        }
+    }
+
+    /// An fd set to poll as one: a kqueue, readable while an event is queued; lost by `fork`.
+    #[cfg(target_os = "freebsd")]
+    mod set {
+        use std::io;
+        use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+
+        use rustix::event::kqueue::{kevent, kqueue, Event, EventFilter, EventFlags};
+
+        pub(super) struct Set(OwnedFd);
+
+        impl Set {
+            pub(super) fn new() -> io::Result<Self> {
+                Ok(Set(kqueue()?))
+            }
+
+            pub(super) fn fd(&self) -> BorrowedFd<'_> {
+                self.0.as_fd()
+            }
+
+            fn change(&self, fd: BorrowedFd<'_>, flags: EventFlags) -> io::Result<()> {
+                let change = [Event::new(
+                    EventFilter::Read(fd.as_raw_fd()),
+                    flags,
+                    std::ptr::null_mut(),
+                )];
+                let mut none: [Event; 0] = [];
+                // SAFETY: the kernel drops the event of a closed fd; the set waits for nothing.
+                unsafe { kevent(&self.0, &change, &mut none, None) }
+                    .map(drop)
+                    .map_err(io::Error::from)
+            }
+
+            pub(super) fn add(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+                self.change(fd, EventFlags::ADD)
+            }
+
+            pub(super) fn remove(&self, fd: BorrowedFd<'_>) {
+                let _ = self.change(fd, EventFlags::DELETE);
+            }
+
+            /// Take the queued events: only `kevent` looks at the fds again, and re-queues.
+            pub(super) fn settle(&self) {
+                // The set holds two fds: the eventfd and the connection's.
+                let mut taken = [const { std::mem::MaybeUninit::<Event>::uninit() }; 4];
+                // SAFETY: no change is made, so no fd is named; the wait is for nothing (zero).
+                let _ =
+                    unsafe { kevent(&self.0, &[], &mut taken, Some(std::time::Duration::ZERO)) };
+            }
         }
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 mod imp {
     use std::io;
     use std::os::fd::{BorrowedFd, OwnedFd};
@@ -343,6 +433,10 @@ mod imp {
         }
 
         pub(crate) fn leave(&self, _: BorrowedFd<'_>) {
+            match *self {}
+        }
+
+        pub(crate) fn settle(&self) {
             match *self {}
         }
     }

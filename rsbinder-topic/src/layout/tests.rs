@@ -8,7 +8,14 @@ use super::*;
 use crate::image::Got;
 use crate::ring::{Kind, Reader, Start, Writer};
 
-const EPERM: Errno = Errno::from_raw(rustix::io::Errno::PERM.raw_os_error());
+use rsbinder::fmq::Errno;
+
+/// What a writable mapping of a shared fd is refused with: a seal's `EPERM`, or on FreeBSD the
+/// fd's capsicum rights' `ENOTCAPABLE`.
+#[cfg(not(target_os = "freebsd"))]
+const REFUSED: Errno = Errno::from_raw(rustix::io::Errno::PERM.raw_os_error());
+#[cfg(target_os = "freebsd")]
+const REFUSED: Errno = Errno::from_raw(rustix::io::Errno::NOTCAPABLE.raw_os_error());
 
 /// A populated, sealed memfd of `size` bytes holding the 4-byte `words` and zeros.
 fn sealed(size: u64, words: &[(usize, u32)]) -> OwnedFd {
@@ -17,8 +24,7 @@ fn sealed(size: u64, words: &[(usize, u32)]) -> OwnedFd {
     for (at, value) in words {
         carve.word32(*at).unwrap().store(*value, Ordering::Relaxed);
     }
-    seal(fd.as_fd()).unwrap();
-    fd
+    share(fd).unwrap()
 }
 
 fn bad_value<T>(result: Result<T>) -> &'static str {
@@ -69,9 +75,11 @@ fn a_ring_is_rounded_up_to_eight_bytes_and_bounded() {
 fn a_subscriber_can_neither_write_nor_resize_topic_memory() {
     let (fd, _stored) = create_topic(MIN_RING).unwrap();
     let sealed = shm::seals(fd.as_fd()).unwrap();
-    assert!(sealed.contains(Seals::GROW | Seals::SHRINK | Seals::FUTURE_WRITE | Seals::SEAL));
+    // The write protection is `F_SEAL_FUTURE_WRITE`, or on FreeBSD the fd's capsicum rights.
+    assert!(sealed.contains(Seals::GROW | Seals::SHRINK | Seals::SEAL));
+    assert!(shm::write_refused(fd.as_fd()));
     let writable = Mapping::map(fd.as_fd(), 0, TOPIC_SIZE);
-    assert_eq!(writable.err(), Some(Error::Os(EPERM)));
+    assert_eq!(writable.err(), Some(Error::Os(REFUSED)));
     // What `shm::verify_received` asks of a peer's memfd is what this crate makes.
     assert_eq!(shm::verify_received(fd.as_fd()), Ok(TOPIC_SIZE));
 }
@@ -128,7 +136,7 @@ fn a_control_page_is_written_by_the_subscriber_and_read_by_the_publisher() {
 
     // The publisher's side has no way to a writable mapping.
     let writable = Mapping::map(fd.as_fd(), 0, 0x80);
-    assert_eq!(writable.err(), Some(Error::Os(EPERM)));
+    assert_eq!(writable.err(), Some(Error::Os(REFUSED)));
 }
 
 #[test]
@@ -212,9 +220,11 @@ fn pool_memory_is_written_through_one_mapping_and_read_through_another() {
     assert_eq!(shm::region_size(fd.as_fd()), Ok(size));
     assert_eq!(shm::verify_received(fd.as_fd()), Ok(size));
     let sealed = shm::seals(fd.as_fd()).unwrap();
-    assert!(sealed.contains(Seals::GROW | Seals::SHRINK | Seals::FUTURE_WRITE | Seals::SEAL));
+    // The write protection is `F_SEAL_FUTURE_WRITE`, or on FreeBSD the fd's capsicum rights.
+    assert!(sealed.contains(Seals::GROW | Seals::SHRINK | Seals::SEAL));
+    assert!(shm::write_refused(fd.as_fd()));
     let writable = Mapping::map(fd.as_fd(), 0, size);
-    assert_eq!(writable.err(), Some(Error::Os(EPERM)));
+    assert_eq!(writable.err(), Some(Error::Os(REFUSED)));
 
     let loaded = map_pool(fd.as_fd(), 3, 64, size as usize).unwrap();
     assert_eq!(loaded.slots(), 3);
@@ -272,6 +282,7 @@ fn an_fd_that_is_not_the_pool_its_endpoint_states_is_not_mapped() {
 }
 
 /// The `VmFlags` line `/proc/self/smaps` gives the mapping that starts at `at`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn vm_flags(at: usize) -> String {
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let start = format!("{at:x}-");
@@ -280,6 +291,8 @@ fn vm_flags(at: usize) -> String {
     flags.expect("a VmFlags line").to_owned()
 }
 
+// `MADV_HUGEPAGE` and `/proc/self/smaps` are Linux's.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_pool_on_huge_pages_is_advised_so_and_holds_data_on_every_page() {
     // `hg`: `MADV_HUGEPAGE` took. Whether the kernel then found huge pages is its own affair.

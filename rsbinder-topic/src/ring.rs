@@ -392,7 +392,11 @@ impl<M: Stores> Writer<M> {
     }
 
     /// The wakes sent so far.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn wakes(&self) -> u64 {
         self.wakes
     }
@@ -1173,7 +1177,7 @@ mod tests;
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),

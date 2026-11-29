@@ -143,7 +143,11 @@ impl<'a, M: Trust> Sample<'a, M> {
     }
 
     /// Whether the value lies in a slot of the pool, for tests of where samples come from.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn is_loaned(&self) -> bool {
         matches!(self.source, Source::Slot { .. })
     }

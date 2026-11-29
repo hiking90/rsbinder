@@ -251,13 +251,21 @@ impl<T: Payload + 'static> Publisher<T> {
     }
 
     /// The futex wakes the topic has sent.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn wakes(&self) -> u64 {
         self.shared.writer.wakes()
     }
 
     /// The wake bytes the topic has sent.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn sends(&self) -> u64 {
         self.shared.writer.sends()
     }
@@ -270,28 +278,42 @@ impl<T: Payload + 'static> Publisher<T> {
 
     /// Run `f` with the topic's lock held, as a publish that waits for room holds it; the guard's
     /// plain drop lets it go, as `give_back` and an early return do.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
         let _state = self.shared.writer.lock();
         f()
     }
 
     /// Run `pause` under the lock in a thread's wait for the list, after a look found no change.
-    #[cfg(all(test, not(loom)))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn pause_after_list_look(&self, pause: Box<dyn FnMut() + Send>) {
         self.shared.writer.lock().after_list_look = Some(pause);
     }
 
     /// Sleeps a thread's wait for the list began; one counted holds the lock a change's count
     /// takes until it sleeps.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn list_sleeps(&self) -> usize {
         let sleeps = &self.shared.writer.list_sleeps;
         sleeps.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Take a wait in `state` as woken already in every subscription.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn take_as_woken(&self, state: u32) {
         self.shared.writer.lock().links.take_as_woken(state);
     }
@@ -508,7 +530,11 @@ impl LoanMut<'_> {
     }
 
     /// The number of the slot lent, for tests of which one the pool chose.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn slot(&self) -> u32 {
         self.slot.as_ref().expect("held until published").slot()
     }
@@ -642,7 +668,9 @@ impl Acceptor {
     /// `BadValue` for a token of this process that came through binder (its death would say
     /// nothing about the caller) or that is not an `ISubscription`, a pin count other than 0 or 1,
     /// a `wake` that is neither [`ITopic::WAKE_FUTEX`] nor [`ITopic::WAKE_FD`], a `wakeFd` that is
-    /// not a unix stream socket for `WAKE_FD` or not null for `WAKE_FUTEX`, or a control page
+    /// not a unix stream socket for `WAKE_FD` or not null for `WAKE_FUTEX`, `WAKE_FUTEX` on a
+    /// system where a subscriber cannot sleep on a word of its read-only mapping (FreeBSD; this
+    /// crate's subscribers there ask for `WAKE_FD`), or a control page
     /// that is not a sealed memfd of the size, magic, version and pin count the request states;
     /// [`ITopic::ERROR_FULL`] when the publisher holds as many subscriptions as its builder's
     /// [`max_subscribers`](crate::PublisherBuilder::max_subscribers) allows in all, or
@@ -891,7 +919,8 @@ impl<T: Payload + 'static> Accept for Shared<T> {
             .map_err(|_| StatusCode::BadValue)?;
         // The subscriber's socket: sent on with per-call flags only, which it cannot change.
         let socket = match (request.wake, &request.wakeFd) {
-            (WAKE_FUTEX, None) => None,
+            // A subscriber here could not sleep on the topic's read-only memory (`RO_WAIT`).
+            (WAKE_FUTEX, None) if rsbinder::fmq::shm::RO_WAIT => None,
             (WAKE_FD, Some(socket)) if wake::is_stream_socket(socket.as_fd()) => {
                 let socket = socket.as_fd().try_clone_to_owned();
                 let socket = socket.map_err(StatusCode::from)?;

@@ -3014,6 +3014,8 @@ fn a_connection_that_fails_to_join_is_asked_for_again_after_a_retry_interval() {
     assert_eq!(recv(&mut subscriber), Ok(bytes(1)));
 }
 
+// `Wake::Futex` is served as `Wake::Fd` where a read-only word has no wait (FreeBSD).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "Wake::Futex")]
 fn a_futex_name_subscriber_has_no_wait_to_prepare() {
@@ -3023,6 +3025,7 @@ fn a_futex_name_subscriber_has_no_wait_to_prepare() {
     subscriber.prepare_wait();
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "finish_wait: a subscription made with `Wake::Futex`")]
 fn a_futex_name_subscriber_has_no_wait_to_finish() {

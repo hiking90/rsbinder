@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 
 use rsbinder::ParcelFileDescriptor;
 
-use crate::aidl::ITopic::WAKE_FUTEX;
 use crate::aidl::SubscribeRequest::SubscribeRequest;
 use crate::connect::{Asking, Token};
 use crate::layout::{self, ControlPage, LoadedPool, VERSION};
@@ -477,14 +476,15 @@ fn a_sample_is_waited_for_until_a_value_a_bound_or_the_end() {
 fn pinning(publisher: &Publisher<Bytes>) -> (ControlPage, LoadedPool) {
     let (fd, page) = ControlPage::create(MAX_PINS).unwrap();
     let token = Token::detached();
+    let (wake, wake_fd) = crate::connect::wake_for_test();
     let request = SubscribeRequest {
         version: VERSION as i32,
         r#type: Bytes::type_name().to_owned(),
         token: Some(token.clone()),
         control: Some(ParcelFileDescriptor::from(fd)),
         pins: MAX_PINS as i32,
-        wake: WAKE_FUTEX,
-        wakeFd: None,
+        wake,
+        wakeFd: wake_fd,
         flags: 0,
     };
     let endpoint = {

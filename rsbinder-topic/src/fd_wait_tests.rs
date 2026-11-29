@@ -8,6 +8,7 @@
 //!
 //! "Bytes" here are the publisher's sends on the sockets, which it counts.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -120,6 +121,8 @@ fn a_receive_sleeps_until_a_commit_and_one_byte_ends_it() {
 }
 
 /// AC-15.2.45: one publish wakes both kinds: one futex wake for all, a byte for each fd waiter.
+// `Wake::Futex` is served as `Wake::Fd` where a read-only word has no wait (FreeBSD).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn futex_and_fd_waiters_of_one_topic_wake_with_one_futex_wake_and_a_byte_each() {
     let publisher = topic(64 << 10);
@@ -341,6 +344,7 @@ fn wait_any_returns_at_once_with_a_record_unread_and_false_after_its_timeout() {
     assert_eq!(publisher.sends(), 0);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "no file descriptor to poll")]
 fn wait_any_refuses_a_subscription_woken_by_the_futex() {
@@ -350,6 +354,7 @@ fn wait_any_refuses_a_subscription_woken_by_the_futex() {
     let _ = wait_any(&mut [&mut subscriber], Some(Duration::ZERO));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "finish_wait: a subscription made with `Wake::Futex`")]
 fn a_subscription_woken_by_the_futex_has_no_wait_to_finish() {
@@ -734,11 +739,14 @@ fn a_subscriber_that_closes_its_socket_is_taken_out_and_raises_no_sigpipe() {
 
 /// AC-15.2.18: a `recv` held in a page fault holds its socket's lock, and no publish waits for it.
 #[test]
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "x86",
-    target_arch = "arm"
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm"
+    )
 ))]
 fn a_receive_held_in_a_page_fault_holds_no_publish() {
     // `_IOWR(0xAA, nr, size)` of `linux/userfaultfd.h`, in the encoding of these architectures.
@@ -852,6 +860,7 @@ mod reactor {
             .unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn threads() -> usize {
         std::fs::read_dir("/proc/self/task").unwrap().count()
     }
@@ -879,6 +888,8 @@ mod reactor {
     }
 
     /// AC-15.2.17: eight async receives wait on the reactor, and the process has no more threads.
+    // It counts this process's threads in `/proc`, and compares with the futex wake.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn async_receives_on_fd_wakes_hold_no_thread() {
         if !crate::connect_tests::alone(
@@ -1049,8 +1060,10 @@ mod reactor {
     }
 
     /// The caller's fd, as the reactor takes it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     struct Theirs(std::os::fd::RawFd);
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl AsRawFd for Theirs {
         fn as_raw_fd(&self) -> std::os::fd::RawFd {
             self.0
@@ -1058,6 +1071,9 @@ mod reactor {
     }
 
     /// The caller registered the fd already; each refusal errs until the reactor takes the fd.
+    /// epoll refuses a second registration of an fd (`EEXIST`); a kqueue takes it as a change of
+    /// the first, so FreeBSD has no refusal to see.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_reactor_that_refuses_the_fd_is_a_runtime_error_and_not_a_cancel() {
         use tokio::io::{unix::AsyncFd, Interest};
