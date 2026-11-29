@@ -53,7 +53,22 @@
 use std::fmt;
 
 /// The version [`ToBroker::Hello`] and [`FromBroker::HelloOk`] carry.
-pub const VERSION: u32 = 1;
+///
+/// 2: a reply is answered with [`FromBroker::TransactionComplete`] only if it
+/// asks ([`REPLY_WANTS_COMPLETE`]).
+pub const VERSION: u32 = 2;
+
+/// In the `flags` of a [`ToBroker::Reply`]: the sender waits for
+/// [`FromBroker::TransactionComplete`], behind what it is told of the objects
+/// in the reply. The broker takes the bit off before it passes the flags on.
+///
+/// A reply that carries objects sets it. What the sender is told of an
+/// object it sent (`BR_INCREFS`, `BR_ACQUIRE`) has to reach it while it still
+/// holds the reply, and the completion is what tells it they have all come.
+/// A reply without objects is told nothing, and its sender makes the
+/// `BR_TRANSACTION_COMPLETE` itself. The bit is one the driver's `TF_*`
+/// flags do not use.
+pub const REPLY_WANTS_COMPLETE: u32 = 1 << 31;
 
 /// The size of a [`Header`].
 pub const HEADER_LEN: usize = 8;
@@ -437,7 +452,14 @@ pub enum FromBroker<'a> {
         /// UTF-8 lines. Their wording is for a person and is no interface.
         text: &'a [u8],
     },
-    /// `BR_TRANSACTION_COMPLETE`.
+    /// `BR_TRANSACTION_COMPLETE` for a [`ToBroker::Transaction`]: with its reply or what
+    /// fails it for a call that waits for one, at once for a oneway call.
+    ///
+    /// A [`ToBroker::Reply`] has one only if it asks
+    /// ([`REPLY_WANTS_COMPLETE`]). Nothing the broker decides about a reply
+    /// changes what its sender does next, so the sender of one that does not
+    /// ask makes the `BR_TRANSACTION_COMPLETE` itself, and neither side waits
+    /// on a frame for it.
     TransactionComplete,
     /// `BR_DEAD_REPLY`.
     DeadReply,

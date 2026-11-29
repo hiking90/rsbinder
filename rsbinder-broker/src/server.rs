@@ -739,7 +739,6 @@ mod tests {
             .send(ToBroker::Reply(reply), &[given.as_fd()])
             .expect("sent");
         drop(given);
-        serving.next(|frame, _| assert_eq!(frame, FromBroker::TransactionComplete));
         // Read alone, the completion brings no descriptor: they go with the reply's first byte.
         let mut complete = [0u8; crate::wire::HEADER_LEN];
         let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
@@ -905,9 +904,9 @@ mod tests {
             serving
                 .send(ToBroker::FreeBuffer(buffer), &[])
                 .expect("sent");
+            // Nothing comes back for a reply: the call was the one frame read.
             serving.send(ToBroker::Reply(reply), &[]).expect("sent");
-            serving.next(|frame, _| assert_eq!(frame, FromBroker::TransactionComplete));
-            taken += 2;
+            taken += 1;
             if code == QUIT {
                 return;
             }

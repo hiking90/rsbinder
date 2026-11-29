@@ -96,7 +96,7 @@ use self::death::{Death, DeathId};
 use self::ids::IdMap;
 use self::refs::{Buffer, Handles, NodeId, NodeState, Refused};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
-use crate::wire::{MAX_RECEIVE_LIMIT, VERSION};
+use crate::wire::{MAX_RECEIVE_LIMIT, REPLY_WANTS_COMPLETE, VERSION};
 
 const TF_ONE_WAY: u32 = 0x01;
 const TF_ACCEPT_FDS: u32 = 0x10;
@@ -759,6 +759,10 @@ impl<D> Broker<D> {
             }
         }
         frames.extend_from_slice(&last);
+        // What was owed had come to nothing, and nothing came with it: no write, no read ended.
+        if frames.is_empty() {
+            return true;
+        }
         let Some(state) = self.threads.get_mut(&thread) else {
             return false;
         };
@@ -1088,6 +1092,19 @@ impl<D> Broker<D> {
         }
     }
 
+    /// A reply was taken: its completion if it `wants` one, else its replier's own to make.
+    fn reply_taken(&mut self, out: &mut Vec<Action<D>>, replier: ThreadId, wants: bool) {
+        // Asked for, it goes behind what the replier is owed: the driver's order.
+        if wants {
+            self.write(out, replier, FromBroker::TransactionComplete);
+            return;
+        }
+        let state = self.threads.get(&replier);
+        if state.is_some_and(|state| !state.owed.is_empty()) {
+            self.write_frames(out, replier, Vec::new(), 0);
+        }
+    }
+
     /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
     fn reply(
         &mut self,
@@ -1096,6 +1113,7 @@ impl<D> Broker<D> {
         reply: Outgoing<'_>,
         descriptors: Vec<D>,
     ) -> Result<(), Violation> {
+        let wants = reply.flags & REPLY_WANTS_COMPLETE != 0;
         let state = self
             .threads
             .get_mut(&replier)
@@ -1118,9 +1136,8 @@ impl<D> Broker<D> {
             return Ok(());
         }
         let to = caller_state.map(|state| state.process);
-        // The replier is told of the objects it sent before it is told its reply was taken.
         let (Some(caller), Some(to)) = (caller, to) else {
-            self.write(out, replier, FromBroker::TransactionComplete);
+            self.reply_taken(out, replier, wants);
             self.fail(out, id, FromBroker::DeadReply);
             return Ok(());
         };
@@ -1134,7 +1151,7 @@ impl<D> Broker<D> {
         } else {
             None
         };
-        self.write(out, replier, FromBroker::TransactionComplete);
+        self.reply_taken(out, replier, wants);
         let Some((data, mut held)) = carried else {
             self.fail(out, id, FromBroker::FailedReply);
             return Ok(());
@@ -1154,7 +1171,7 @@ impl<D> Broker<D> {
             buffer,
             target: Node { ptr: 0, cookie: 0 },
             code: reply.code,
-            flags: reply.flags,
+            flags: reply.flags & !REPLY_WANTS_COMPLETE,
             sender_pid: 0,
             sender_euid: euid,
             data: &data,
@@ -1610,8 +1627,10 @@ mod tests {
             thread: ThreadId,
             parcel: &Parcel,
         ) -> Vec<(To, Vec<Got>)> {
-            let frame = ToBroker::Reply(parcel.outgoing(0, 0));
-            self.send_with(thread, frame, parcel.descriptors())
+            // As the library does for a reply with objects: it waits to be told it was taken.
+            let mut reply = parcel.outgoing(0, 0);
+            reply.flags |= REPLY_WANTS_COMPLETE;
+            self.send_with(thread, ToBroker::Reply(reply), parcel.descriptors())
         }
 
         /// As the library does: acknowledges each `BR_INCREFS`, `BR_ACQUIRE`; returns each reply.
@@ -1857,28 +1876,26 @@ mod tests {
         );
 
         let answered = net.reply(serving, b"answer");
-        let reply = match &answered[1].1[1] {
+        let reply = match &answered[0].1[1] {
             Got::Reply { buffer, .. } => *buffer,
             other => panic!("{other:?}"),
         };
+        // Nothing to the replier: the completion of a reply is its own to make.
         assert_eq!(
             answered,
-            [
-                (To::Thread(serving), vec![Got::Complete]),
-                (
-                    To::Thread(caller),
-                    vec![
-                        Got::Complete,
-                        Got::Reply {
-                            buffer: reply,
-                            pid: 0,
-                            euid: 0,
-                            data: b"answer".to_vec(),
-                            offsets: vec![],
-                        }
-                    ]
-                ),
-            ]
+            [(
+                To::Thread(caller),
+                vec![
+                    Got::Complete,
+                    Got::Reply {
+                        buffer: reply,
+                        pid: 0,
+                        euid: 0,
+                        data: b"answer".to_vec(),
+                        offsets: vec![],
+                    }
+                ]
+            )]
         );
         net.assert_at_rest();
 
@@ -1903,7 +1920,7 @@ mod tests {
         assert!(net.broker.processes[&client].buffers.is_empty());
     }
 
-    /// A measurement, not a check: what the seven frames of a sync call take with no socket.
+    /// A measurement, not a check: what the six frames of a sync call take with no socket.
     #[test]
     #[ignore = "prints a time: cargo test --release -p rsbinder-broker --features broker \
                 time_of_a_sync_call -- --ignored --nocapture"]
@@ -1943,13 +1960,10 @@ mod tests {
             step(broker, &mut out, serving, ToBroker::FreeBuffer(call));
             step(broker, &mut out, serving, ToBroker::Reply(parcel(&data)));
             let reply = broker.last_id;
-            // The library's two: one sent with the reply, one after its completion is read.
-            for _ in 0..2 {
-                let consumed = broker.threads[&serving].sent;
-                step(broker, &mut out, serving, ToBroker::Wait { consumed });
-            }
+            let consumed = broker.threads[&serving].sent;
+            step(broker, &mut out, serving, ToBroker::Wait { consumed });
             step(broker, &mut out, caller, ToBroker::FreeBuffer(reply));
-            assert_eq!(out.len(), 3, "a call, its completion, its reply");
+            assert_eq!(out.len(), 2, "a call, and its completion with its reply");
             out.clear();
         }
         let each = started.elapsed() / CALLS;
@@ -2135,10 +2149,7 @@ mod tests {
 
         net.call(caller, 0, 1, b"");
         assert_eq!(net.close_thread(caller), []);
-        assert_eq!(
-            net.reply(serving, b"late"),
-            [(To::Thread(serving), vec![Got::Complete])]
-        );
+        assert_eq!(net.reply(serving, b"late"), []);
         net.assert_at_rest();
 
         // The same when the whole calling process ends, the call still queued.
@@ -2160,10 +2171,7 @@ mod tests {
             ),
             "{offered:?}"
         );
-        assert_eq!(
-            net.reply(serving, b""),
-            [(To::Thread(serving), vec![Got::Complete])]
-        );
+        assert_eq!(net.reply(serving, b""), []);
         net.assert_at_rest();
     }
 
@@ -2178,10 +2186,7 @@ mod tests {
         let big = vec![0u8; (1 << 20) + 1];
         assert_eq!(
             net.reply(serving, &big),
-            [
-                (To::Thread(serving), vec![Got::Complete]),
-                (To::Thread(caller), vec![Got::Complete, Got::Failed]),
-            ]
+            [(To::Thread(caller), vec![Got::Complete, Got::Failed])]
         );
         net.assert_at_rest();
     }
@@ -2245,9 +2250,9 @@ mod tests {
         ));
 
         // The chain unwinds from the inside out.
-        assert_eq!(net.reply(q1, b"3")[1].0, To::Thread(r1));
-        assert_eq!(net.reply(r1, b"2")[1].0, To::Thread(q1));
-        assert_eq!(net.reply(q1, b"1")[1].0, To::Thread(p1));
+        assert_eq!(net.reply(q1, b"3")[0].0, To::Thread(r1));
+        assert_eq!(net.reply(r1, b"2")[0].0, To::Thread(q1));
+        assert_eq!(net.reply(q1, b"1")[0].0, To::Thread(p1));
         net.assert_at_rest();
 
         // A call from outside the chain goes to a free thread as before.
@@ -2280,10 +2285,7 @@ mod tests {
         // `r1` answers 2, whose caller is gone: the failure passes to 1's caller.
         assert_eq!(
             net.reply(r1, b""),
-            [
-                (To::Thread(r1), vec![Got::Complete]),
-                (To::Thread(p1), vec![Got::Complete, Got::Dead])
-            ]
+            [(To::Thread(p1), vec![Got::Complete, Got::Dead])]
         );
         net.assert_at_rest();
     }
@@ -2642,11 +2644,8 @@ mod tests {
         net.send(first, ToBroker::EnterLooper);
         net.wait(first);
         assert_eq!(frames(net.call(callers[0], 0, 1, b"")), [spawn(), call()]);
-        assert_eq!(
-            net.reply(first, b"")[0],
-            (To::Thread(first), vec![Got::Complete]),
-            "one request is out"
-        );
+        let answered = net.reply(first, b"");
+        assert_eq!(frames_to(&answered, first), [], "one request is out");
         // The thread asked for registers; with it waiting too, nobody is asked.
         let second = net.thread(manager);
         net.send(second, ToBroker::RegisterLooper);

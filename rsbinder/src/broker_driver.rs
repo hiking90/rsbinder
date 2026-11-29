@@ -16,6 +16,17 @@
 //!   `BR_*` commands it stands for into the read buffer, `BR_NOOP` first as
 //!   the driver does. One read ends with the first transaction, reply or
 //!   death notification, as the driver's does.
+//! * The `BR_TRANSACTION_COMPLETE` of a `BC_REPLY` without objects is made
+//!   here when the reply is sent; the broker sends no frame for it. The
+//!   driver's says the reply was queued, and what is done with it here is
+//!   the same whether it was or not (a reply's failure is logged, not
+//!   returned), so the thread does not wait for the broker to say it. A
+//!   reply the broker refuses, as it does from a thread that is handling no
+//!   call, is the one case that differs: its `BR_FAILED_REPLY` comes at a
+//!   later read. A reply with objects asks the broker for its completion
+//!   (`REPLY_WANTS_COMPLETE`) and waits for it: the `BR_INCREFS` and
+//!   `BR_ACQUIRE` for a binder it carries come before, as the driver sends
+//!   them, while the reply's parcel still holds that binder.
 //! * A transaction's data travels in its frame. Its address in the sender
 //!   is read here, as the driver reads it; in the receiver the data is put
 //!   in memory of this module's and that address goes into the
@@ -52,7 +63,8 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use rsbinder_broker::socket::{send, Inbox, StreamError};
-use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker, VERSION};
+use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
+use rsbinder_broker::wire::{REPLY_WANTS_COMPLETE, VERSION};
 use rustix::io::Errno;
 
 use crate::sys::binder;
@@ -475,13 +487,18 @@ impl BrokerProcess {
                     let mut frame = Vec::new();
                     // SAFETY: the caller's contract.
                     match unsafe { transaction(argument, reply, &mut frame) } {
-                        Ok(descriptors) => {
+                        Ok((descriptors, completes)) => {
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
                                 self.write_batch(link.as_deref(), batch)?;
                                 batch.descriptors = descriptors;
                             }
                             batch.frames.extend_from_slice(&frame);
+                            // A reply without objects: the broker sends nothing for it.
+                            if let (true, Some(link)) = (completes, &mut *link) {
+                                let complete = binder::BR_TRANSACTION_COMPLETE.to_ne_bytes();
+                                link.pending.extend_from_slice(&complete);
+                            }
                             continue;
                         }
                         Err(Errno::MSGSIZE) => {
@@ -724,7 +741,7 @@ unsafe fn transaction<'a>(
     argument: &[u8],
     reply: bool,
     out: &mut Vec<u8>,
-) -> Result<Vec<BorrowedFd<'a>>, Errno> {
+) -> Result<(Vec<BorrowedFd<'a>>, bool), Errno> {
     let size = std::mem::size_of::<binder::binder_transaction_data>();
     if argument.len() < size {
         return Err(Errno::INVAL);
@@ -755,10 +772,13 @@ unsafe fn transaction<'a>(
         // SAFETY: the caller's contract: open for as long as `'a`.
         .map(|number| unsafe { BorrowedFd::borrow_raw(number as i32) })
         .collect();
+    // A reply with objects is told of them, then that it was taken: it waits for the broker's word.
+    let asks = reply && !offsets.is_empty();
+    let asked = if asks { REPLY_WANTS_COMPLETE } else { 0 };
     let parcel = Outgoing {
         handle: if reply { 0 } else { handle },
         code: described.code,
-        flags: described.flags,
+        flags: described.flags | asked,
         data,
         offsets,
         fd_count: u16::try_from(descriptors.len()).map_err(|_| Errno::MSGSIZE)?,
@@ -773,5 +793,5 @@ unsafe fn transaction<'a>(
         out.truncate(before);
         return Err(Errno::MSGSIZE);
     }
-    Ok(descriptors)
+    Ok((descriptors, reply && !asks))
 }

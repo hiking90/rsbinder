@@ -439,7 +439,7 @@ fn byte_order_primitives_stay_pinned() {
                 // `TransactionData`'s L3 codec and `target` accessors (15) + layout tests (8).
                 ("transaction_data.rs", 23),
                 // The broker in the driver's place (plan 21) reads and writes L2 streams as the driver.
-                ("broker_driver.rs", 15),
+                ("broker_driver.rs", 16),
             ],
         },
         Pin {

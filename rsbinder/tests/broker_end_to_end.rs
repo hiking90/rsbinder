@@ -48,6 +48,8 @@ const TX_ADD: TransactionCode = FIRST_CALL_TRANSACTION + 2;
 const TX_COUNT: TransactionCode = FIRST_CALL_TRANSACTION + 3;
 /// A descriptor in, written to here; the reading end of a pipe this side wrote to out.
 const TX_PIPES: TransactionCode = FIRST_CALL_TRANSACTION + 4;
+/// A binder made for this reply out, held by nothing here but the reply's parcel.
+const TX_MAKE: TransactionCode = FIRST_CALL_TRANSACTION + 5;
 
 /// The object both sides have: the manager's answers the client, the client's the call back.
 struct Echo {
@@ -87,6 +89,7 @@ impl Remotable for Echo {
                 Ok(())
             }
             TX_COUNT => reply.write(&self.count.load(Ordering::SeqCst)),
+            TX_MAKE => reply.write(&object("made")),
             TX_PIPES => {
                 let mut theirs: ParcelFileDescriptor = reader.read()?;
                 theirs
@@ -217,6 +220,19 @@ fn client(path: &Path) {
             "the oneway calls did not arrive"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A binder that only the reply holds: its owner is told to keep it before the reply's
+    // parcel lets go, so each one is still there to call.
+    for _ in 0..20 {
+        let data = proxy.prepare_transact(true).expect("a parcel");
+        let mut reply = proxy
+            .submit_transact(TX_MAKE, &data, 0)
+            .expect("a call that makes a binder")
+            .expect("its reply");
+        let made: SIBinder = reply.read().expect("the binder");
+        let (text, ..) = echo(&made, "new").expect("a call on the binder a reply brought");
+        assert_eq!(text, "made:new");
     }
 
     // A descriptor each way, more than once: the call's goes with its frame behind the frames

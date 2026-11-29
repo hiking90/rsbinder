@@ -1388,7 +1388,8 @@ mod tests {
                 Got::IncRefs(name(0x200)),
                 Got::Acquire(name(0x200)),
                 Got::Complete
-            ]
+            ],
+            "told of the object while it still holds the reply, and then that the reply was taken"
         );
         let reply = frames_to(&answered, w.caller).pop().expect("a reply");
         assert_eq!(
@@ -1479,10 +1480,7 @@ mod tests {
         assert_eq!(w.net.close_thread(w.serving), []);
         let node = w.node(0x100).expect("the node");
         assert_eq!((node.has_strong, node.queued), (false, None));
-        assert_eq!(
-            w.net.reply(w.hub, b""),
-            [(To::Thread(w.hub), vec![Got::Complete])]
-        );
+        assert_eq!(w.net.reply(w.hub, b""), []);
 
         let again = w.net.thread(w.server);
         w.net.wait(again);
