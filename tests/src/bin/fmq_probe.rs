@@ -14,7 +14,7 @@
 //! exits non-zero when one does not hold;
 //! `example-hello/cpp/run_fmq_interop.sh` drives it.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn main() {
     use tests::fmq_peer::{self, DEFAULT_CAPACITY, DEFAULT_COUNT};
 
@@ -67,8 +67,8 @@ fn main() {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 fn main() {
-    eprintln!("fmq_probe: the kernel binder and rsbinder::fmq exist on Linux and Android only");
+    eprintln!("fmq_probe: rsbinder::fmq runs on Linux, Android and FreeBSD only");
     std::process::exit(2);
 }

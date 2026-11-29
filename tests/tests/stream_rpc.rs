@@ -975,7 +975,7 @@ fn without_a_ping_a_producer_waits_on_a_consumer_gone_silent() {
 // ---- Plan 10-7c Phase B: a ring over a Unix session ----
 
 /// Where the ring exists; elsewhere an opted-in consumer runs on calls and the same tests check that.
-const RING: bool = cfg!(any(target_os = "linux", target_os = "android"));
+const RING: bool = rsbinder::fmq::shm::SUPPORTED;
 
 /// A session that can carry a ring: a Unix socket on this host, `Unix` fds, one incoming connection.
 fn ring_fixture(tag: &str, upload_ring_use: RingUse) -> Fixture {
@@ -1093,7 +1093,7 @@ fn an_opted_in_upload_runs_on_a_ring_whose_memfd_keeps_its_seals() {
     let token = Token::new();
     let endpoint = f.demo.r#upload(&token.binder(), 64 * 1024).expect("upload");
     assert_eq!(endpoint.ring.is_some(), RING);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         use std::os::fd::AsFd;
         let ring = endpoint.ring.as_ref().expect("a ring");
@@ -1268,7 +1268,7 @@ fn a_closed_session_ends_an_rpc_ring_stream_on_both_sides() {
 
 // ---- AC-C13: a ring stream and the server's idle timeout (ring only: calls batch items) ----
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod idle {
     use super::*;
 
@@ -1440,6 +1440,7 @@ mod idle {
 
 // ---- AC-C5: a ring over RPC between two processes ----
 
+// Its sessions are on abstract unix sockets, which Linux alone has.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod two_process {
     use super::*;

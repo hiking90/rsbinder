@@ -18,8 +18,7 @@
 #
 # On a system without a binder driver (FreeBSD) there is nothing to hide: the
 # hub runs as the invoking user with tests/policy/permissive.toml, and
-# /var/run/rsbinder has to be writable by that user. rsbinder-topic is left
-# out there: it has no shared memory on such a system.
+# /var/run/rsbinder has to be writable by that user.
 #
 # What is left out, and why, is in EXCLUDED below. A test that is added there
 # is a test the broker does not pass: the list is the whole difference from
@@ -49,9 +48,9 @@ if [ "${1:-}" != --inside ]; then
     cargo test -p tests --features broker,rpc --no-run || exit 1
     cargo build -p tests --features broker,rpc --bins || exit 1
     cargo test -p rsbinder --features broker --lib --no-run || exit 1
+    cargo test -p rsbinder-topic --features rsbinder/broker --no-run || exit 1
     mkdir -p "$LOG_DIR"
     if $LINUX; then
-        cargo test -p rsbinder-topic --features rsbinder/broker --no-run || exit 1
         exec unshare -Urm "$0" --inside
     fi
 fi
@@ -125,9 +124,7 @@ start_service test_service || exit 1
 T=(-p tests --features broker,rpc)
 step "tests (sync service)" "${T[@]}" -- "${SKIP[@]}"
 DRIVER_TESTS=(death_reorder_kernel lazy_descriptor_kernel local_async_kernel reconnect_kernel
-              mesh_kernel gateway_kernel)
-# Linux alone: it needs shared memory.
-$LINUX && DRIVER_TESTS+=(fmq_binder)
+              mesh_kernel gateway_kernel fmq_binder)
 for t in "${DRIVER_TESTS[@]}"; do
     step "tests: $t" "${T[@]}" --test "$t" -- --ignored --test-threads=1
 done
@@ -148,12 +145,10 @@ fi
 step "tests: async_wait + entry_kernel_options" "${T[@]}" --test async_wait \
     --test entry_kernel_options -- --ignored --test-threads=1
 step "rsbinder lib" -p rsbinder --features broker --lib -- "${EXCLUDED[@]}"
-if $LINUX; then
-    step "rsbinder-topic two_process" -p rsbinder-topic --features rsbinder/broker \
-        --test two_process -- --ignored --test-threads=1
-    step "rsbinder-topic registry" -p rsbinder-topic --features rsbinder/broker \
-        --test registry -- --ignored --test-threads=1
-fi
+step "rsbinder-topic two_process" -p rsbinder-topic --features rsbinder/broker \
+    --test two_process -- --ignored --test-threads=1
+step "rsbinder-topic registry" -p rsbinder-topic --features rsbinder/broker \
+    --test registry -- --ignored --test-threads=1
 start_service test_service_async || exit 1
 step "tests (async service)" "${T[@]}" -- "${SKIP[@]}"
 

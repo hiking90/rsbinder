@@ -3339,7 +3339,7 @@ fn test_native_publish_drop_release_cycle() {
 /// `BINDER_TYPE_FD`; both processes map the same pages.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd")),
     ignore = "requires a binder driver or broker, and a shared memory heap"
 )]
 fn test_shared_memory_window_over_kernel_binder() {

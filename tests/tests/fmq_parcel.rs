@@ -77,7 +77,7 @@ fn builtin_descriptor_round_trips_inside_a_user_parcelable() {
 }
 
 /// A real queue's descriptor crosses the parcel with its fd, then attaches and reads.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[test]
 fn a_queue_descriptor_survives_the_parcel_and_attaches() {
     use rsbinder::fmq::{AttachPolicy, Descriptor, MessageQueue};

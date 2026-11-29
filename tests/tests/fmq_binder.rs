@@ -10,10 +10,11 @@
 //!
 //! `#[ignore]`d: it needs `/dev/binder` and a permissive `rsb_hub`
 //! (`target/debug/rsb_hub --config tests/policy/permissive.toml`), which
-//! `integration-test.yml` has up. The C++ half of the same fixture,
+//! `integration-test.yml` has up, or the hub's broker on its socket (FreeBSD,
+//! `scripts/run_broker_suite.sh`). The C++ half of the same fixture,
 //! against AOSP's libfmq, is `example-hello/cpp/run_fmq_interop.sh`.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "freebsd"))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
