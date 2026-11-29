@@ -554,6 +554,9 @@ impl<D> Broker<D> {
             ToBroker::Acquire(handle) => self.count(process, handle, true, true),
             ToBroker::Release(handle) => self.count(process, handle, false, true),
             ToBroker::DecRefs(handle) => self.count(process, handle, false, false),
+            // From any thread, as on the driver: one with no connection uses its process's.
+            ToBroker::IncRefsDone(node) => self.count_done(process, node, false),
+            ToBroker::AcquireDone(node) => self.count_done(process, node, true),
             _ => return false,
         }
         true
@@ -632,18 +635,12 @@ impl<D> Broker<D> {
             | ToBroker::Acquire(_)
             | ToBroker::Release(_)
             | ToBroker::DecRefs(_)
+            | ToBroker::IncRefsDone(_)
+            | ToBroker::AcquireDone(_)
             | ToBroker::RequestDeathNotification { .. }
             | ToBroker::ClearDeathNotification { .. }
             | ToBroker::DeadBinderDone { .. } => {
                 self.on_either(out, process, Some(thread), frame);
-                Ok(())
-            }
-            ToBroker::IncRefsDone(node) => {
-                self.count_done(process, node, false);
-                Ok(())
-            }
-            ToBroker::AcquireDone(node) => {
-                self.count_done(process, node, true);
                 Ok(())
             }
             ToBroker::Hello { .. }
@@ -1861,6 +1858,11 @@ mod tests {
             })
         );
         assert!(out.is_empty());
+        // What any thread may answer for its process comes on the process's connection too.
+        let done = ToBroker::IncRefsDone(Node { ptr: 1, cookie: 2 });
+        assert_eq!(net.broker.process_frame(process, done, &mut out), Ok(None));
+        let done = ToBroker::AcquireDone(Node { ptr: 1, cookie: 2 });
+        assert_eq!(net.broker.process_frame(process, done, &mut out), Ok(None));
     }
 
     #[test]

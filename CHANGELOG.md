@@ -271,6 +271,12 @@ peers; peers of either release still subscribe to each other.
     without it such a `recvmsg` can spin in the kernel. The hub logs at
     `warn` why the broker closed a connection when the process or thread
     did not end it, and a frame whose descriptors it lost.
+  - A thread whose own connection could not be made, or is gone, no longer
+    sends a looper's commands on its process's connection, which the broker
+    took as a protocol violation and ended the whole process for; that
+    happened when a pool thread left the pool with no descriptor numbers
+    free. `BC_INCREFS_DONE` and `BC_ACQUIRE_DONE` are taken on either
+    connection, as the driver takes them from any thread.
   - `ProcessState::broker_state` is what the broker holds, as text: its
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this

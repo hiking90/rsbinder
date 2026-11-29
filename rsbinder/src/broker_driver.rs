@@ -591,6 +591,12 @@ impl BrokerProcess {
                 binder::BC_DECREFS => ToBroker::DecRefs(word().ok_or(Errno::INVAL)?),
                 binder::BC_INCREFS_DONE => ToBroker::IncRefsDone(node().ok_or(Errno::INVAL)?),
                 binder::BC_ACQUIRE_DONE => ToBroker::AcquireDone(node().ok_or(Errno::INVAL)?),
+                // No thread connection, no looper: the process's would take these as a violation.
+                binder::BC_ENTER_LOOPER | binder::BC_REGISTER_LOOPER | binder::BC_EXIT_LOOPER
+                    if link.is_none() =>
+                {
+                    continue
+                }
                 binder::BC_ENTER_LOOPER => ToBroker::EnterLooper,
                 binder::BC_REGISTER_LOOPER => ToBroker::RegisterLooper,
                 binder::BC_EXIT_LOOPER => ToBroker::ExitLooper,
@@ -948,5 +954,31 @@ mod tests {
         assert_eq!(ended, Ok(Err(Errno::PIPE)), "the wait for ThreadOk ends");
         drop(linking.join().unwrap());
         drop(broker);
+    }
+
+    /// With no thread connection, a looper's commands stay off the process's connection.
+    #[test]
+    fn commands_without_a_thread_connection_leave_out_the_loopers() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        let process = process(ours);
+        let mut write = Vec::new();
+        write.extend_from_slice(&binder::BC_EXIT_LOOPER.to_ne_bytes());
+        write.extend_from_slice(&binder::BC_INCREFS_DONE.to_ne_bytes());
+        write.extend_from_slice(&7u64.to_ne_bytes());
+        write.extend_from_slice(&8u64.to_ne_bytes());
+        write.extend_from_slice(&binder::BC_REGISTER_LOOPER.to_ne_bytes());
+        let mut consumed = write.len();
+        // SAFETY: no transaction among the commands: nothing is read through an address.
+        unsafe { process.send_commands(None, &write, false, &mut consumed) }.unwrap();
+        assert_eq!(consumed, write.len());
+        let mut inbox = Inbox::new();
+        assert!(inbox.fill(&broker, false).unwrap());
+        let Some(Frame::Whole(header, body, _)) = inbox.frame().unwrap() else {
+            panic!("a frame");
+        };
+        let done = ToBroker::decode(header, body).unwrap();
+        assert_eq!(done, ToBroker::IncRefsDone(Node { ptr: 7, cookie: 8 }));
+        assert!(inbox.frame().unwrap().is_none(), "nothing else");
+        assert!(!inbox.fill(&broker, false).unwrap(), "nothing else");
     }
 }
