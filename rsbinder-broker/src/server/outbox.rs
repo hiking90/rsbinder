@@ -13,6 +13,13 @@
 //! * One thread writes a queue at a time, and its write runs outside the
 //!   queue's lock: adding to a queue, which is done under the broker's lock,
 //!   never waits for a write.
+//! * The woken thread reads the bytes that woke it and only then lets wakes
+//!   ring again ([`Post::hear`]), and looks at what was left for it after
+//!   both. While the flag is set a byte is unread or about to be written, or
+//!   the thread is between its read and the look that follows. The other
+//!   order loses a wake: one that rings between the two has its byte read
+//!   with the rest, the flag stays set with no byte behind it, and every
+//!   wake after that is taken for one already under way.
 //! * [`Waker::heard`] is a swap, as [`Waker::wake`] is, so the two are in
 //!   one order on the flag. A wake before a `heard` left what it is for in
 //!   place before its swap, which the `heard` has then read past; a wake
@@ -212,8 +219,9 @@ impl<T> Post<T> {
         self.waker.wake(ring);
     }
 
-    /// The woken thread's first step: see [`Waker::heard`].
-    pub(super) fn heard(&self) {
+    /// The woken thread's first steps: `drain` reads the bytes that woke it, then wakes ring again.
+    pub(super) fn hear(&self, drain: impl FnOnce()) {
+        drain();
         self.waker.heard();
     }
 
@@ -342,14 +350,16 @@ mod loom_tests {
             self.rung.notify_one();
         }
 
-        /// `poll` until there is a byte, and the read of all there are.
-        fn wait_and_drain(&self, heard: impl FnOnce()) {
+        /// `poll`, until there is a byte.
+        fn wait(&self) {
             let mut bytes = self.bytes.lock().expect("the bell");
             while *bytes == 0 {
                 bytes = self.rung.wait(bytes).expect("the bell");
             }
-            drop(bytes);
-            heard();
+        }
+
+        /// The read of all the bytes there are.
+        fn drain(&self) {
             *self.bytes.lock().expect("the bell") = 0;
         }
     }
@@ -404,7 +414,8 @@ mod loom_tests {
     /// The reading thread: woken unless it saw the queue blocked, then a write while it is blocked.
     fn reader(wire: &Wire) {
         if !wire.queue.is_blocked() {
-            wire.bell.wait_and_drain(|| wire.post.heard());
+            wire.bell.wait();
+            wire.post.hear(|| wire.bell.drain());
         }
         wire.socket.make_room();
         while wire.queue.is_blocked() {
@@ -481,12 +492,18 @@ mod loom_tests {
     /// One thread gives the reader a connection, one closes another: a lost wake waits for ever.
     #[test]
     fn loom_a_connection_given_and_one_closed_both_reach_their_reader() {
-        loom::model(|| {
+        let mut bounded = loom::model::Builder::new();
+        // Three unless `LOOM_MAX_PREEMPTIONS` sets one: three wakes and a loop are too many for all.
+        bounded.preemption_bound.get_or_insert(3);
+        bounded.check(|| {
             let wire = Wire::with_room(0);
-            // As `Shared::attach`.
+            // As `Shared::attach`, twice: a wake after the reader heard one has to ring again.
             let giver = {
                 let wire = Arc::clone(&wire);
-                thread::spawn(move || wire.post.leave(7, || wire.bell.ring()))
+                thread::spawn(move || {
+                    wire.post.leave(7, || wire.bell.ring());
+                    wire.post.leave(8, || wire.bell.ring());
+                })
             };
             // As `State::drop_link`, under the broker's lock: here, whether it is on the table.
             let (closed, on_table) = (Arc::new(Closed::new()), Arc::new(Mutex::new(true)));
@@ -507,14 +524,15 @@ mod loom_tests {
             let mut given = Vec::new();
             loop {
                 given.extend(wire.post.take());
-                if given == [7] && closed.get() {
+                if given == [7, 8] && closed.get() {
                     break;
                 }
                 // As `Server::read`: frames go to the broker only for a connection on its table.
                 let on_table = on_table.lock().expect("the broker");
                 assert!(closed.get() || *on_table);
                 drop(on_table);
-                wire.bell.wait_and_drain(|| wire.post.heard());
+                wire.bell.wait();
+                wire.post.hear(|| wire.bell.drain());
             }
             giver.join().expect("no panic");
             closer.join().expect("no panic");

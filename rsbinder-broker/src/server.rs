@@ -387,10 +387,11 @@ impl Server {
         drop(waits);
 
         if !ready[keys.len()].is_empty() {
-            // Before the bytes are read, and before the next turn looks at what was left here.
-            self.mailbox.post.heard();
-            let mut bytes = [0u8; 64];
-            while matches!((&self.wakes).read(&mut bytes), Ok(read) if read == bytes.len()) {}
+            // The next turn looks at what was left here: both come before it.
+            self.mailbox.post.hear(|| {
+                let mut bytes = [0u8; 64];
+                while matches!((&self.wakes).read(&mut bytes), Ok(read) if read == bytes.len()) {}
+            });
         }
         if ready.len() > keys.len() + 1 && !ready[keys.len() + 1].is_empty() {
             self.accept();
@@ -933,6 +934,53 @@ mod tests {
             .send(ToBroker::FreeBuffer(buffer), &[])
             .expect("sent");
         data
+    }
+
+    /// Processes come and go on every I/O thread at once, and each is greeted: no wake is lost.
+    #[test]
+    fn connections_made_and_closed_at_once_are_all_taken() {
+        const CLIENTS: usize = 6;
+        const ROUNDS: usize = 150;
+        let path = std::env::temp_dir().join(format!("rsbinder-churn-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut first, mut manager, _) = with_manager(peer_credentials);
+        first
+            .listen(UnixListener::bind(&path).expect("bound"))
+            .expect("listening");
+        let others = [(); 3].map(|()| first.another().expect("one more"));
+        let mut running = vec![Running::start(first)];
+        running.extend(others.map(Running::start));
+        manager.hello(true);
+
+        let clients: Vec<JoinHandle<()>> = (0..CLIENTS)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        let stream = UnixStream::connect(&path).expect("connected");
+                        // A connection its I/O thread never takes is never answered.
+                        let limit = Some(Duration::from_secs(10));
+                        stream.set_read_timeout(limit).expect("a limit");
+                        let mut client = End::new(stream);
+                        client.hello(false);
+                        let (mine, theirs) = UnixStream::pair().expect("a pair");
+                        mine.set_read_timeout(limit).expect("a limit");
+                        client
+                            .send(ToBroker::AddThread, &[theirs.as_fd()])
+                            .expect("sent");
+                        let mut thread = End::new(mine);
+                        thread.next(|frame, _| assert_eq!(frame, FromBroker::ThreadOk));
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().expect("every connection was answered");
+        }
+        for running in running {
+            running.stop();
+        }
+        std::fs::remove_file(&path).expect("removed");
     }
 
     /// Across I/O threads, each caller gets its own replies in the order it called.
