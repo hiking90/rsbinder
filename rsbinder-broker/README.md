@@ -23,8 +23,9 @@ What is here:
   bytes a process receives at a time; death notifications; the request for
   more threads; and file descriptors, which it passes on with the parcel
   that lists them.
-- `server` (feature `broker`): that state on its sockets, one thread and
-  `poll(2)`.
+- `server` (feature `broker`): that state on its sockets, on one I/O thread
+  or more, each waiting with `epoll`, `kqueue` or `poll(2)` as the system
+  has.
 
 `rsb_hub --socket` (rsbinder-tools feature `broker`) runs it beside the
 service manager, and rsbinder's feature `broker` is the process's side.

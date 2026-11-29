@@ -7,13 +7,15 @@
 //! A `Server` is one I/O thread's part of it, driven by that thread with one
 //! [`turn`](Server::turn) after another. [`Server::new`] makes the first and
 //! [`another`](Server::another) one more for another thread; all of them
-//! share one broker. A turn waits in `poll` for one of its own connections
+//! share one broker. A turn waits (`epoll`, `kqueue` or `poll`, as the
+//! system has: what a wait costs is what is ready, not how many connections
+//! there are, where the first two are) for one of its own connections
 //! to become readable or writable, reads what there is, gives the broker
 //! each frame, and writes what the broker answers. Nothing in a turn waits
 //! for one peer:
 //!
 //! * Every read and write is without waiting. What a socket has no room
-//!   for stays in the connection's queue until `poll` says it has.
+//!   for stays in the connection's queue until the system says it has.
 //! * A connection is read once a turn and has at most [`FRAMES_A_TURN`] of
 //!   its frames handled; the rest wait for the next turn, which then does
 //!   not sleep. A process that sends without pause delays the others by
@@ -56,18 +58,18 @@
 //!   socket the other waits on with its connections.
 
 mod outbox;
+mod wait;
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-
 use self::outbox::{Closed, Post, SendQueue};
+use self::wait::{Ready, Wait, Waiter};
 use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
 use crate::socket::{send, Inbox};
@@ -92,23 +94,28 @@ enum Key {
     Thread(ThreadId),
 }
 
+/// What another thread leaves an I/O thread to do about one of the connections it reads.
+enum Left {
+    /// A new connection, to read from here on.
+    Given(Key, Arc<Link>),
+    /// It is off the table: to be let go of.
+    Closed(Key),
+    /// Its socket had no room for what was queued: to wait for room.
+    Stalled(Key),
+}
+
 /// What other threads leave for one I/O thread, and how they wake it.
 struct Mailbox {
     /// The end written to; the thread waits on the other.
     wake: UnixStream,
-    /// Connections given to the thread that it has not taken yet.
-    post: Post<(Key, Arc<Link>)>,
+    post: Post<Left>,
 }
 
 impl Mailbox {
-    /// No room is bytes unread already: the thread wakes for those.
-    fn ring(&self) {
-        let _ = (&self.wake).write(&[0]);
-    }
-
-    /// Ends the thread's wait. What it is woken for is in place before this is called.
-    fn wake(&self) {
-        self.post.wake(|| self.ring());
+    /// Leaves `left` and ends the thread's wait.
+    fn leave(&self, left: Left) {
+        // No room is bytes unread already: the thread wakes for those.
+        self.post.leave(left, || drop((&self.wake).write(&[0])));
     }
 }
 
@@ -124,12 +131,12 @@ struct Link {
 
 impl Link {
     /// Writes what the socket takes, for the thread whose mailbox is `from`; `false` is to close.
-    fn flush(&self, from: &Arc<Mailbox>) -> bool {
+    fn flush(&self, key: Key, from: &Arc<Mailbox>) -> bool {
         let write = |bytes: &[u8], with: &[BorrowedFd<'_>]| send(&self.stream, bytes, with, false);
         let flushed = self.out.flush(QUEUE_LIMIT, write);
-        // Its reader is the one that waits for room, and does not know yet that it should.
+        // Its reader is the one that waits for room; a thread that is the reader looks itself.
         if flushed.stalled && !Arc::ptr_eq(&self.owner, from) {
-            self.owner.wake();
+            self.owner.leave(Left::Stalled(key));
         }
         flushed.alive
     }
@@ -148,7 +155,7 @@ impl State {
         link.closed.set();
         // The peer learns now; the descriptor itself goes when its reader lets go of it.
         let _ = link.stream.shutdown(Shutdown::Both);
-        link.owner.wake();
+        link.owner.leave(Left::Closed(key));
         Some(link)
     }
 }
@@ -181,7 +188,7 @@ impl Shared {
             owner: Arc::clone(&owner),
         });
         state.links.insert(key, Arc::clone(&link));
-        owner.post.leave((key, link), || owner.ring());
+        owner.leave(Left::Given(key, link));
     }
 
     /// Queues what the broker answered, in its order, and notes in `work` what is to be written.
@@ -243,7 +250,16 @@ struct Reader {
     inbox: Inbox,
     /// Frames were left in `inbox` by the turn's limit.
     backlog: bool,
+    /// What the waiter reports it as.
+    token: usize,
+    /// The waiter was asked for room to write to it.
+    wants_room: bool,
 }
+
+/// What the waiter reports the socket this thread is woken through as.
+const WAKE: usize = 0;
+/// And the listening socket; connections have the numbers from here up.
+const LISTEN: usize = 1;
 
 /// One I/O thread's part of a broker on its sockets. See the [module](self).
 pub struct Server {
@@ -254,6 +270,16 @@ pub struct Server {
     listener: Option<UnixListener>,
     /// The connections this thread reads.
     mine: IdMap<Key, Reader>,
+    /// What this thread sleeps on: `wakes`, `listener` and the sockets of `mine`.
+    waiter: Waiter,
+    /// Which connection the waiter means by a number.
+    tokens: IdMap<usize, Key>,
+    /// The number the last connection got.
+    last_token: usize,
+    /// The connections whose `backlog` is set: nothing else is looked at for them.
+    backlog: Vec<Key>,
+    /// Kept between turns for its room.
+    ready: Vec<Ready>,
 }
 
 impl Server {
@@ -305,12 +331,19 @@ impl Server {
             .expect("broker threads lock poisoned");
         mailboxes.push(Arc::clone(&mailbox));
         drop(mailboxes);
+        let mut waiter = Waiter::new()?;
+        waiter.add(wakes.as_fd(), WAKE)?;
         Ok(Server {
             shared,
             mailbox,
             wakes,
             listener: None,
             mine: IdMap::default(),
+            waiter,
+            tokens: IdMap::default(),
+            last_token: LISTEN,
+            backlog: Vec::new(),
+            ready: Vec::new(),
         })
     }
 
@@ -318,9 +351,10 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// The socket's, on being made not to wait.
+    /// The socket's, on being made not to wait, and the system's on taking it to wait on.
     pub fn listen(&mut self, listener: UnixListener) -> io::Result<()> {
         listener.set_nonblocking(true)?;
+        self.waiter.add(listener.as_fd(), LISTEN)?;
         self.listener = Some(listener);
         Ok(())
     }
@@ -345,88 +379,111 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// `poll`'s own failure. A connection's failure closes that connection.
+    /// The wait's own failure. A connection's failure closes that connection.
     pub fn turn(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.take_arrived();
-        let backlog = self.mine.values().any(|reader| reader.backlog);
-        let timeout = if backlog {
-            Some(Duration::ZERO)
-        } else {
-            timeout
-        };
-        let timeout = timeout.map(|limit| Timespec {
-            tv_sec: i64::try_from(limit.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: limit.subsec_nanos().into(),
-        });
-        let keys: Vec<Key> = self.mine.keys().copied().collect();
-        let mut waits: Vec<PollFd<'_>> = Vec::with_capacity(keys.len() + 2);
-        for key in &keys {
-            let reader = &self.mine[key];
-            // What is read is handled before more is read: the socket holds the rest back.
-            let mut events = PollFlags::empty();
-            if !reader.backlog {
-                events |= PollFlags::IN;
-            }
-            if reader.link.out.is_blocked() {
-                events |= PollFlags::OUT;
-            }
-            waits.push(PollFd::new(&reader.link.stream, events));
-        }
-        waits.push(PollFd::new(&self.wakes, PollFlags::IN));
-        if let Some(listener) = &self.listener {
-            waits.push(PollFd::new(listener, PollFlags::IN));
-        }
-        loop {
-            match poll(&mut waits, timeout.as_ref()) {
-                Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-                Ok(_) => break,
-            }
-        }
-        let ready: Vec<PollFlags> = waits.iter().map(PollFd::revents).collect();
-        drop(waits);
-
-        if !ready[keys.len()].is_empty() {
-            // The next turn looks at what was left here: both come before it.
-            self.mailbox.post.hear(|| {
-                let mut bytes = [0u8; 64];
-                while matches!((&self.wakes).read(&mut bytes), Ok(read) if read == bytes.len()) {}
-            });
-        }
-        if ready.len() > keys.len() + 1 && !ready[keys.len() + 1].is_empty() {
-            self.accept();
-        }
         let mut work = Work::default();
-        for (key, ready) in keys.into_iter().zip(ready) {
-            let Some(reader) = self.mine.get(&key) else {
-                continue;
-            };
-            if ready.contains(PollFlags::OUT) {
-                work.touch(key, &reader.link);
+        self.take_left(&mut work);
+        // Frames left over are handled without a wait, and before more is read of their connection.
+        let timeout = if self.backlog.is_empty() {
+            timeout
+        } else {
+            Some(Duration::ZERO)
+        };
+        let mut ready = std::mem::take(&mut self.ready);
+        ready.clear();
+        let waited = self.waiter.wait(timeout, &mut ready);
+        // The connections to hand frames on for, and whether to read each first.
+        let mut due: Vec<(Key, bool)> = std::mem::take(&mut self.backlog)
+            .into_iter()
+            .map(|key| (key, false))
+            .collect();
+        for event in &ready {
+            match event.token {
+                // The next turn looks at what was left here: both come before it.
+                WAKE => self.mailbox.post.hear(|| {
+                    let mut bytes = [0u8; 64];
+                    while matches!((&self.wakes).read(&mut bytes), Ok(n) if n == bytes.len()) {}
+                }),
+                LISTEN => self.accept(),
+                token => {
+                    let Some(key) = self.tokens.get(&token).copied() else {
+                        continue;
+                    };
+                    if let (true, Some(reader)) = (event.writable, self.mine.get(&key)) {
+                        work.touch(key, &reader.link);
+                    }
+                    if event.readable {
+                        match due.iter_mut().find(|(other, _)| *other == key) {
+                            Some(entry) => entry.1 = true,
+                            None => due.push((key, true)),
+                        }
+                    }
+                }
             }
-            let readable = ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
-            if (readable || reader.backlog) && !self.read(key, readable, &mut work) {
+        }
+        self.ready = ready;
+        for (key, readable) in due {
+            if !self.read(key, readable, &mut work) {
                 work.ended.push(key);
+            } else if self.mine.get(&key).is_some_and(|reader| reader.backlog) {
+                self.backlog.push(key);
             }
         }
         self.settle(work);
-        Ok(())
+        waited
     }
 
-    /// Takes the connections given to this thread and lets go of those that were closed.
-    fn take_arrived(&mut self) {
-        for (key, link) in self.mailbox.post.take() {
-            let (inbox, backlog) = (Inbox::new(), false);
-            self.mine.insert(
-                key,
-                Reader {
-                    link,
-                    inbox,
-                    backlog,
-                },
-            );
+    /// Does what other threads left: connections to read, to let go of, to wait for room on.
+    fn take_left(&mut self, work: &mut Work) {
+        for left in self.mailbox.post.take() {
+            match left {
+                Left::Given(key, link) => {
+                    self.last_token += 1;
+                    let token = self.last_token;
+                    // One the system will not wait on is never read: it is closed instead.
+                    if self.waiter.add(link.stream.as_fd(), token).is_err() {
+                        work.ended.push(key);
+                        continue;
+                    }
+                    self.tokens.insert(token, key);
+                    let (inbox, backlog, wants_room) = (Inbox::new(), false, false);
+                    self.mine.insert(
+                        key,
+                        Reader {
+                            link,
+                            inbox,
+                            backlog,
+                            token,
+                            wants_room,
+                        },
+                    );
+                }
+                Left::Closed(key) => {
+                    if let Some(reader) = self.mine.remove(&key) {
+                        self.tokens.remove(&reader.token);
+                        self.backlog.retain(|other| *other != key);
+                        let fd = reader.link.stream.as_fd();
+                        // Its descriptor may outlive this: another thread may still hold the link.
+                        let _ = self.waiter.remove(fd, reader.token, reader.wants_room);
+                    }
+                }
+                Left::Stalled(key) => self.mind_room(key),
+            }
         }
-        self.mine.retain(|_, reader| !reader.link.closed.get());
+    }
+
+    /// Waits for room on `key`'s socket if its queue is blocked, and no longer if it is not.
+    fn mind_room(&mut self, key: Key) {
+        let Some(reader) = self.mine.get_mut(&key) else {
+            return;
+        };
+        let wants = reader.link.out.is_blocked();
+        if wants != reader.wants_room {
+            let fd = reader.link.stream.as_fd();
+            if self.waiter.writable(fd, reader.token, wants).is_ok() {
+                reader.wants_room = wants;
+            }
+        }
     }
 
     fn accept(&mut self) {
@@ -511,9 +568,11 @@ impl Server {
     fn settle(&mut self, mut work: Work) {
         loop {
             for (key, link) in std::mem::take(&mut work.touched) {
-                if !link.closed.get() && !link.flush(&self.mailbox) {
+                if !link.closed.get() && !link.flush(key, &self.mailbox) {
                     work.ended.push(key);
                 }
+                // For one this thread reads: room is waited for while its queue is blocked.
+                self.mind_room(key);
             }
             let Some(key) = work.ended.pop() else {
                 return;

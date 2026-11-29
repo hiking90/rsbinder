@@ -214,11 +214,6 @@ impl<T> Post<T> {
         self.waker.wake(ring);
     }
 
-    /// Wakes the thread for something left elsewhere, already in place.
-    pub(super) fn wake(&self, ring: impl FnOnce()) {
-        self.waker.wake(ring);
-    }
-
     /// The woken thread's first steps: `drain` reads the bytes that woke it, then wakes ring again.
     pub(super) fn hear(&self, drain: impl FnOnce()) {
         drain();
@@ -407,7 +402,8 @@ mod loom_tests {
         wire.queue.lock().queue(vec![frame, frame], Vec::new());
         drop(broker);
         if wire.flush().stalled {
-            wire.post.wake(|| wire.bell.ring());
+            // As `Link::flush` leaves `Left::Stalled`.
+            wire.post.leave(0, || wire.bell.ring());
         }
     }
 
@@ -517,14 +513,18 @@ mod loom_tests {
                     let mut on_table = on_table.lock().expect("the broker");
                     *on_table = false;
                     closed.set();
-                    wire.post.wake(|| wire.bell.ring());
+                    wire.post.leave(9, || wire.bell.ring());
                 })
             };
             // As `Server::turn`: what arrived and what closed are looked at before each wait.
             let mut given = Vec::new();
             loop {
                 given.extend(wire.post.take());
-                if given == [7, 8] && closed.get() {
+                // Both connections, in the order they were given, and the one closed.
+                let connections: Vec<u8> =
+                    given.iter().copied().filter(|left| *left != 9).collect();
+                if connections == [7, 8] && given.contains(&9) {
+                    assert!(closed.get(), "told of it only once it is so");
                     break;
                 }
                 // As `Server::read`: frames go to the broker only for a connection on its table.
