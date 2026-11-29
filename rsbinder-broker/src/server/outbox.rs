@@ -160,7 +160,7 @@ impl SendQueue {
 }
 
 /// Makes one byte do for every wake until the thread has read it.
-pub(super) struct Waker {
+struct Waker {
     /// A byte is on its way and not yet read: more need not be written.
     woken: AtomicBool,
 }
@@ -182,6 +182,61 @@ impl Waker {
     /// The woken thread's first step, before it reads the byte: a wake from here on rings again.
     pub(super) fn heard(&self) {
         self.woken.swap(false, Ordering::SeqCst);
+    }
+}
+
+/// What other threads leave for one I/O thread: items, and the wake that says to look.
+pub(super) struct Post<T> {
+    waker: Waker,
+    left: Mutex<Vec<T>>,
+}
+
+impl<T> Post<T> {
+    pub(super) fn new() -> Self {
+        Post {
+            waker: Waker::new(),
+            left: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Leaves `item` and wakes the thread with `ring`.
+    pub(super) fn leave(&self, item: T, ring: impl FnOnce()) {
+        let mut left = self.left.lock().expect("broker mailbox lock poisoned");
+        left.push(item);
+        drop(left);
+        self.waker.wake(ring);
+    }
+
+    /// Wakes the thread for something left elsewhere, already in place.
+    pub(super) fn wake(&self, ring: impl FnOnce()) {
+        self.waker.wake(ring);
+    }
+
+    /// The woken thread's first step: see [`Waker::heard`].
+    pub(super) fn heard(&self) {
+        self.waker.heard();
+    }
+
+    /// What was left since the last time, at the start of the thread's turn.
+    pub(super) fn take(&self) -> Vec<T> {
+        std::mem::take(&mut *self.left.lock().expect("broker mailbox lock poisoned"))
+    }
+}
+
+/// A connection is closed: set by whoever closes it, before its reader is woken.
+pub(super) struct Closed(AtomicBool);
+
+impl Closed {
+    pub(super) fn new() -> Self {
+        Closed(AtomicBool::new(false))
+    }
+
+    pub(super) fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -304,7 +359,8 @@ mod loom_tests {
         broker: Mutex<u8>,
         queue: SendQueue,
         socket: Arc<Socket>,
-        waker: Waker,
+        /// The mailbox of the thread that reads the connection.
+        post: Post<u8>,
         bell: Bell,
     }
 
@@ -314,7 +370,7 @@ mod loom_tests {
                 broker: Mutex::new(0),
                 queue: SendQueue::new(),
                 socket: Socket::with_room(room),
-                waker: Waker::new(),
+                post: Post::new(),
                 bell: Bell::default(),
             })
         }
@@ -341,14 +397,14 @@ mod loom_tests {
         wire.queue.lock().queue(vec![frame, frame], Vec::new());
         drop(broker);
         if wire.flush().stalled {
-            wire.waker.wake(|| wire.bell.ring());
+            wire.post.wake(|| wire.bell.ring());
         }
     }
 
     /// The reading thread: woken unless it saw the queue blocked, then a write while it is blocked.
     fn reader(wire: &Wire) {
         if !wire.queue.is_blocked() {
-            wire.bell.wait_and_drain(|| wire.waker.heard());
+            wire.bell.wait_and_drain(|| wire.post.heard());
         }
         wire.socket.make_room();
         while wire.queue.is_blocked() {
@@ -422,28 +478,46 @@ mod loom_tests {
         });
     }
 
-    /// Two threads each leave something and wake: a wake lost is a wait without end.
+    /// One thread gives the reader a connection, one closes another: a lost wake waits for ever.
     #[test]
-    fn loom_a_wake_after_the_byte_is_read_rings_again() {
+    fn loom_a_connection_given_and_one_closed_both_reach_their_reader() {
         loom::model(|| {
             let wire = Wire::with_room(0);
-            let left: Arc<[AtomicBool; 2]> = Arc::new([false, false].map(AtomicBool::new));
-            let others: Vec<_> = (0..2)
-                .map(|at| {
-                    let (wire, left) = (Arc::clone(&wire), Arc::clone(&left));
-                    thread::spawn(move || {
-                        left[at].store(true, Ordering::SeqCst);
-                        wire.waker.wake(|| wire.bell.ring());
-                    })
+            // As `Shared::attach`.
+            let giver = {
+                let wire = Arc::clone(&wire);
+                thread::spawn(move || wire.post.leave(7, || wire.bell.ring()))
+            };
+            // As `State::drop_link`, under the broker's lock: here, whether it is on the table.
+            let (closed, on_table) = (Arc::new(Closed::new()), Arc::new(Mutex::new(true)));
+            let closer = {
+                let (wire, closed, on_table) = (
+                    Arc::clone(&wire),
+                    Arc::clone(&closed),
+                    Arc::clone(&on_table),
+                );
+                thread::spawn(move || {
+                    let mut on_table = on_table.lock().expect("the broker");
+                    *on_table = false;
+                    closed.set();
+                    wire.post.wake(|| wire.bell.ring());
                 })
-                .collect();
-            let found = || left.iter().all(|left| left.load(Ordering::SeqCst));
-            while !found() {
-                wire.bell.wait_and_drain(|| wire.waker.heard());
+            };
+            // As `Server::turn`: what arrived and what closed are looked at before each wait.
+            let mut given = Vec::new();
+            loop {
+                given.extend(wire.post.take());
+                if given == [7] && closed.get() {
+                    break;
+                }
+                // As `Server::read`: frames go to the broker only for a connection on its table.
+                let on_table = on_table.lock().expect("the broker");
+                assert!(closed.get() || *on_table);
+                drop(on_table);
+                wire.bell.wait_and_drain(|| wire.post.heard());
             }
-            for other in others {
-                other.join().expect("no panic");
-            }
+            giver.join().expect("no panic");
+            closer.join().expect("no panic");
         });
     }
 }

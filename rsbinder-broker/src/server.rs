@@ -61,13 +61,13 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
-use self::outbox::{SendQueue, Waker};
+use self::outbox::{Closed, Post, SendQueue};
 use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
 use crate::socket::{send, Inbox};
@@ -96,16 +96,19 @@ enum Key {
 struct Mailbox {
     /// The end written to; the thread waits on the other.
     wake: UnixStream,
-    waker: Waker,
     /// Connections given to the thread that it has not taken yet.
-    arrived: Mutex<Vec<(Key, Arc<Link>)>>,
+    post: Post<(Key, Arc<Link>)>,
 }
 
 impl Mailbox {
+    /// No room is bytes unread already: the thread wakes for those.
+    fn ring(&self) {
+        let _ = (&self.wake).write(&[0]);
+    }
+
     /// Ends the thread's wait. What it is woken for is in place before this is called.
     fn wake(&self) {
-        // No room is bytes unread already: the thread wakes for those.
-        self.waker.wake(|| drop((&self.wake).write(&[0])));
+        self.post.wake(|| self.ring());
     }
 }
 
@@ -114,7 +117,7 @@ struct Link {
     stream: UnixStream,
     out: SendQueue,
     /// Off the table of connections; its reader drops it at its next turn.
-    closed: AtomicBool,
+    closed: Closed,
     /// The I/O thread that reads it.
     owner: Arc<Mailbox>,
 }
@@ -142,7 +145,7 @@ impl State {
     /// Takes `key` off the table and closes its socket; `None` if it was off already.
     fn drop_link(&mut self, key: Key) -> Option<Arc<Link>> {
         let link = self.links.remove(&key)?;
-        link.closed.store(true, Ordering::SeqCst);
+        link.closed.set();
         // The peer learns now; the descriptor itself goes when its reader lets go of it.
         let _ = link.stream.shutdown(Shutdown::Both);
         link.owner.wake();
@@ -174,14 +177,11 @@ impl Shared {
         let link = Arc::new(Link {
             stream,
             out: SendQueue::new(),
-            closed: AtomicBool::new(false),
+            closed: Closed::new(),
             owner: Arc::clone(&owner),
         });
         state.links.insert(key, Arc::clone(&link));
-        let mut arrived = owner.arrived.lock().expect("broker mailbox lock poisoned");
-        arrived.push((key, link));
-        drop(arrived);
-        owner.wake();
+        owner.post.leave((key, link), || owner.ring());
     }
 
     /// Queues what the broker answered, in its order, and notes in `work` what is to be written.
@@ -297,8 +297,7 @@ impl Server {
         wakes.set_nonblocking(true)?;
         let mailbox = Arc::new(Mailbox {
             wake,
-            waker: Waker::new(),
-            arrived: Mutex::new(Vec::new()),
+            post: Post::new(),
         });
         let mut mailboxes = shared
             .mailboxes
@@ -389,7 +388,7 @@ impl Server {
 
         if !ready[keys.len()].is_empty() {
             // Before the bytes are read, and before the next turn looks at what was left here.
-            self.mailbox.waker.heard();
+            self.mailbox.post.heard();
             let mut bytes = [0u8; 64];
             while matches!((&self.wakes).read(&mut bytes), Ok(read) if read == bytes.len()) {}
         }
@@ -415,11 +414,7 @@ impl Server {
 
     /// Takes the connections given to this thread and lets go of those that were closed.
     fn take_arrived(&mut self) {
-        let arrived = {
-            let arrived = self.mailbox.arrived.lock();
-            std::mem::take(&mut *arrived.expect("broker mailbox lock poisoned"))
-        };
-        for (key, link) in arrived {
+        for (key, link) in self.mailbox.post.take() {
             let (inbox, backlog) = (Inbox::new(), false);
             self.mine.insert(
                 key,
@@ -430,8 +425,7 @@ impl Server {
                 },
             );
         }
-        self.mine
-            .retain(|_, reader| !reader.link.closed.load(Ordering::SeqCst));
+        self.mine.retain(|_, reader| !reader.link.closed.get());
     }
 
     fn accept(&mut self) {
@@ -462,7 +456,7 @@ impl Server {
         let mut alive = true;
         let mut state = self.shared.state();
         // Closed by another thread since the wait: the broker has been told.
-        if reader.link.closed.load(Ordering::SeqCst) {
+        if reader.link.closed.get() {
             return true;
         }
         reader.backlog = true;
@@ -516,7 +510,7 @@ impl Server {
     fn settle(&mut self, mut work: Work) {
         loop {
             for (key, link) in std::mem::take(&mut work.touched) {
-                if !link.closed.load(Ordering::SeqCst) && !link.flush(&self.mailbox) {
+                if !link.closed.get() && !link.flush(&self.mailbox) {
                     work.ended.push(key);
                 }
             }
@@ -543,6 +537,7 @@ mod tests {
     use crate::socket::StreamError;
     use crate::wire::{FromBroker, Offsets, Outgoing, VERSION};
     use std::os::fd::AsFd;
+    use std::sync::atomic::AtomicBool;
     use std::thread::JoinHandle;
 
     const TF_ACCEPT_FDS: u32 = 0x10;

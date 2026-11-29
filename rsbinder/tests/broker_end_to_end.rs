@@ -21,6 +21,7 @@
 
 #![cfg(all(feature = "broker", unix))]
 
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -29,8 +30,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rsbinder::{
-    Binder, CallingContext, Interface, Parcel, ProcessState, Remotable, Result, SIBinder,
-    StatusCode, TransactionCode, FIRST_CALL_TRANSACTION, FLAG_ONEWAY,
+    Binder, CallingContext, Interface, Parcel, ParcelFileDescriptor, ProcessState, Remotable,
+    Result, SIBinder, StatusCode, TransactionCode, FIRST_CALL_TRANSACTION, FLAG_ONEWAY,
 };
 use rsbinder_broker::server::{peer_credentials, this_process, Server};
 
@@ -45,6 +46,8 @@ const TX_CALL_BACK: TransactionCode = FIRST_CALL_TRANSACTION + 1;
 /// Oneway: adds the number in to a count `TX_COUNT` reads.
 const TX_ADD: TransactionCode = FIRST_CALL_TRANSACTION + 2;
 const TX_COUNT: TransactionCode = FIRST_CALL_TRANSACTION + 3;
+/// A descriptor in, written to here; the reading end of a pipe this side wrote to out.
+const TX_PIPES: TransactionCode = FIRST_CALL_TRANSACTION + 4;
 
 /// The object both sides have: the manager's answers the client, the client's the call back.
 struct Echo {
@@ -84,6 +87,17 @@ impl Remotable for Echo {
                 Ok(())
             }
             TX_COUNT => reply.write(&self.count.load(Ordering::SeqCst)),
+            TX_PIPES => {
+                let mut theirs: ParcelFileDescriptor = reader.read()?;
+                theirs
+                    .write_all(b"into yours")
+                    .map_err(|_| StatusCode::BadFd)?;
+                let (read, mut write) = ParcelFileDescriptor::pipe()?;
+                write
+                    .write_all(b"from mine")
+                    .map_err(|_| StatusCode::BadFd)?;
+                reply.write(&read)
+            }
             _ => Err(StatusCode::UnknownTransaction),
         }
     }
@@ -203,6 +217,25 @@ fn client(path: &Path) {
             "the oneway calls did not arrive"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A descriptor each way, more than once: the call's goes with its frame behind the frames
+    // written before it, and the reply's behind the return of the call's parcel.
+    for _ in 0..20 {
+        let (mut read, write) = ParcelFileDescriptor::pipe().expect("a pipe");
+        let mut data = proxy.prepare_transact(true).expect("a parcel");
+        data.write(&write).expect("a descriptor in the parcel");
+        drop(write);
+        let mut reply = proxy
+            .submit_transact(TX_PIPES, &data, 0)
+            .expect("a call with a descriptor")
+            .expect("its reply");
+        let mut theirs: ParcelFileDescriptor = reply.read().expect("the descriptor back");
+        drop(data);
+        let (mut into, mut from) = (String::new(), String::new());
+        read.read_to_string(&mut into).expect("what it wrote");
+        theirs.read_to_string(&mut from).expect("what it sent");
+        assert_eq!((into.as_str(), from.as_str()), ("into yours", "from mine"));
     }
 
     // Many calls, larger than one read of the socket.
