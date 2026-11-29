@@ -374,6 +374,10 @@ impl Drop for ThreadExitGuard {
 
 /// `BINDER_THREAD_EXIT`, a failure logged with `when`: the driver forgets this thread.
 fn exit_thread(driver: &File, when: &str) {
+    #[cfg(feature = "broker")]
+    if let Some(broker) = crate::broker_driver::active() {
+        return broker.thread_exit();
+    }
     if let Err(e) = binder::thread_exit(driver, 0) {
         log::warn!("BINDER_THREAD_EXIT{when} failed: {e}");
     }
@@ -390,6 +394,11 @@ unsafe fn write_read_retrying(
     read: &mut [u8],
     bwr: &mut binder::binder_write_read,
 ) -> rustix::io::Result<()> {
+    #[cfg(feature = "broker")]
+    if let Some(broker) = crate::broker_driver::active() {
+        // SAFETY: the caller's contract, which the broker's side reads as the driver does.
+        return unsafe { broker.write_read(write, read, bwr) };
+    }
     loop {
         // SAFETY: the caller's contract, as above.
         match unsafe { binder::write_read(driver, write, read, bwr) } {
@@ -691,7 +700,7 @@ pub fn calling_caps() -> Option<crate::TransportCaps> {
             return Some(caps);
         }
     }
-    kernel_transaction(|_| crate::TransportCaps::KERNEL)
+    kernel_transaction(|_| crate::TransportCaps::of_driver())
 }
 
 // `return_to_str` special-cases BR_TRANSACTION_SEC_CTX (nr=2), so nr=20 is PENDING_FROZEN.

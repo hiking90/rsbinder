@@ -859,6 +859,7 @@ dependencies = [
  "pretty-hex",
  "rsbinder",
  "rsbinder-aidl",
+ "rsbinder-broker",
  "rsbinder-fmq",
  "rsbinder-macros",
  "rsproperties",
@@ -885,6 +886,15 @@ dependencies = [
  "tempfile",
  "tera",
  "thiserror",
+]
+
+[[package]]
+name = "rsbinder-broker"
+version = "0.14.0"
+dependencies = [
+ "libc",
+ "loom",
+ "rustix",
 ]
 
 [[package]]
@@ -919,6 +929,7 @@ dependencies = [
  "libc",
  "log",
  "rsbinder",
+ "rsbinder-broker",
  "rsbinder-topic",
  "rustix",
  "serde",

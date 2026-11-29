@@ -24,7 +24,7 @@
 //! cargo test -p tests --test local_async_kernel -- --ignored --test-threads=1
 //! ```
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::process::{Command, Stdio};

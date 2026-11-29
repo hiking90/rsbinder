@@ -221,6 +221,46 @@ peers; peers of either release still subscribe to each other.
 
 ### Added
 
+- **Experimental:** feature `broker` (off by default, plan 21). On a system
+  without the binder driver, `ProcessState::init` on the path of a Unix
+  socket connects to a user-space broker (`rsbinder-broker`, unpublished)
+  that does the driver's work between processes; a device node is the
+  driver as before. Everything above the driver is the same code: proxies,
+  native objects, `Parcel`, death notifications, file descriptors, the
+  thread pool. `ProcessState::init_on_broker` is for the process the broker
+  runs in, the only one that can become the context manager. This is
+  rsbinder's own path: Android's libbinder cannot connect to a broker.
+  Not there: freezing, extended errors, the oneway spam report, SELinux
+  contexts and priority inheritance, which `TransportCaps` reports by
+  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1, where
+  the shared-memory heap, FMQ and topics are not available as before.
+  - `rsb_hub --socket[=PATH]` (rsbinder-tools feature `broker`) runs the
+    broker on a thread of the service manager and serves on the socket in
+    place of a binder device; `--socket-mode`, `--socket-owner` and
+    `--socket-group` decide who may connect, as `rsb_device`'s `--mode`,
+    `--owner` and `--group` do for a device node (default `0600`).
+    `--socket-threads N` spreads the reading and writing of the broker's
+    sockets over N threads (default 1); what the broker decides stays behind
+    one lock. `rsb_service --socket[=PATH]` reaches it.
+  - `DEFAULT_BROKER_PATH` (`/var/run/rsbinder/broker`) is where both look
+    without a path, and where `ProcessState::init_default` goes on a
+    machine with no binder device. A device that exists is always the
+    choice, also one this process may not open.
+  - A stream's ring and a topic are set up on a broker as on the kernel
+    driver: both need file descriptors passed on one host and death
+    notifications, which a broker has.
+  - `ProcessState::broker_state` is what the broker holds, as text: its
+    processes with their threads, handles, objects, the bytes each is
+    receiving and what waits for it; the `stats` file of binderfs on this
+    path. Only the context manager may read it, and
+    `rsb_service --socket dump manager` prints it after the hub's own
+    dump.
+  - The book has a chapter, *Without a Binder Driver (broker)*.
+  - `scripts/run_broker_suite.sh` runs the driver-backed test suites
+    against `rsb_hub --socket`: on Linux in a namespace with no binder
+    device, on FreeBSD as it is. The tests marked as needing a binder
+    device run on any system when the `tests` crate's `broker` feature is
+    on.
 - `Parcel::write_fd` and `Parcel::read_fd`: a file descriptor as a bare fd
   object, the wire of an AIDL `FileDescriptor` argument (AOSP
   `Parcel::writeDupFileDescriptor` / `readUniqueFileDescriptor`, Java
@@ -425,6 +465,17 @@ peers; peers of either release still subscribe to each other.
 - `rsb_hub`'s dump has more lines (`uptime:`, `last reload:`,
   `refused lookups:`, `age=`, the `declared` section); a script that reads
   it by line number has to read it by key.
+- `rsbinder`, `rsbinder-topic` and `rsbinder-tools` build for FreeBSD, where
+  there is no kernel binder: what runs is the RPC stack. Their unit tests and
+  the RPC tests over Unix sockets pass on FreeBSD 15.1 (x86_64), run by hand;
+  CI checks the build only (`cargo check --target x86_64-unknown-freebsd`,
+  with `rpc`). On FreeBSD a Unix-socket peer's pid comes from
+  `LOCAL_PEERCRED`, `rsb_hub` follows a symlink on a configuration path
+  (`O_NOFOLLOW` refuses one with `EMLINK` there, not `ELOOP`), and a local
+  shutdown drops a frame already received, as on macOS. `rpc-tls` builds;
+  `rpc-vsock` does not, as FreeBSD has no `AF_VSOCK`. `rsproperties` is a
+  dependency on Android only, the one target that reads the SDK version
+  through it, so no other build compiles it.
 
 ### Fixed
 

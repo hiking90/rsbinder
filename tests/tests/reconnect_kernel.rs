@@ -14,7 +14,7 @@
 //! device, push it next to the test binary and point `RSB_RECONNECT_SERVICE`
 //! at it.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};

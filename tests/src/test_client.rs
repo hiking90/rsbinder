@@ -73,7 +73,7 @@ fn get_test_service() -> rsbinder::Strong<dyn ITestService::ITestService> {
 /// failing it. The RPC form of the same calls is `tests/entry_rpc.rs`.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_entry_kernel_client_parity() {
@@ -101,7 +101,7 @@ fn test_entry_kernel_client_parity() {
 /// serviceable even when the slow path is taken.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_wait_for_interface_resolves_running_service() {
@@ -117,7 +117,7 @@ fn test_wait_for_interface_resolves_running_service() {
 /// registered, so it resolves immediately to a functional binder.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_check_interface_resolves_running_service() {
@@ -135,7 +135,7 @@ fn test_check_interface_resolves_running_service() {
 /// `tests/local_async_no_kernel.rs` covers a process without it.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn sync_only_service_casts_to_async_interface_through_the_local_binder() {
@@ -227,7 +227,7 @@ fn test_constants() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_oneway() {
@@ -239,7 +239,7 @@ macro_rules! test_primitive {
     ($test:ident, $func:ident, $value:expr) => {
         #[test]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "android")),
+            not(any(target_os = "linux", target_os = "android", feature = "broker")),
             ignore = "requires /dev/binder"
         )]
         fn $test() {
@@ -346,7 +346,7 @@ fn test_enum_shift() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_repeat_string() {
@@ -372,7 +372,7 @@ macro_rules! test_reverse_array {
     ($test:ident, $func:ident, $array:expr) => {
         #[test]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "android")),
+            not(any(target_os = "linux", target_os = "android", feature = "broker")),
             ignore = "requires /dev/binder"
         )]
         fn $test() {
@@ -451,7 +451,7 @@ test_reverse_array! {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_exchange() {
@@ -466,7 +466,7 @@ fn test_binder_exchange() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_array_exchange() {
@@ -489,7 +489,7 @@ fn test_binder_array_exchange() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_nullable_array_exchange() {
@@ -515,7 +515,7 @@ fn test_binder_nullable_array_exchange() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_interface_list_exchange() {
@@ -552,7 +552,7 @@ fn build_pipe() -> (
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_parcel_file_descriptor() {
@@ -577,7 +577,7 @@ fn test_parcel_file_descriptor() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_parcel_file_descriptor_array() {
@@ -624,7 +624,7 @@ fn test_parcel_file_descriptor_array() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_service_specific_exception() {
@@ -660,7 +660,7 @@ rsbinder::impl_service_specific_error!(ThrownError);
 /// parcel built in this process.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_service_specific_exception_reads_as_a_typed_error() {
@@ -686,7 +686,7 @@ macro_rules! test_nullable {
     ($test:ident, $func:ident, $value:expr) => {
         #[test]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "android")),
+            not(any(target_os = "linux", target_os = "android", feature = "broker")),
             ignore = "requires /dev/binder"
         )]
         fn $test() {
@@ -733,7 +733,7 @@ test_nullable! {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_repeat_parcelable() {
@@ -750,7 +750,7 @@ fn test_repeat_parcelable() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_reverse_simple_parcelables() {
@@ -773,7 +773,7 @@ fn test_reverse_simple_parcelables() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_nullable_parcelable() {
@@ -808,7 +808,7 @@ test_nullable! {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder() {
@@ -853,7 +853,7 @@ macro_rules! test_reverse_nullable_array {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_utf8_string() {
@@ -909,7 +909,7 @@ fn test_utf8_string() {
 #[allow(clippy::approx_constant)]
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_parcelable() {
@@ -989,7 +989,7 @@ fn test_parcelable() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_repeat_extendable_parcelable() {
@@ -1070,7 +1070,7 @@ fn test_vintf_holder_in_local_holder_roundtrip_in_process() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_repeat_extendable_parcelable_vintf() {
@@ -1271,7 +1271,7 @@ fn check_extension_content(ep: &ExtendableParcelable, ext: &MyExt, ext2: &MyExt2
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_reverse_recursive_list() {
@@ -1300,7 +1300,7 @@ fn test_reverse_recursive_list() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_get_union_tags() {
@@ -1333,7 +1333,7 @@ impl ITestServiceDefault for TestDefaultImpl {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_default_impl() {
@@ -1347,7 +1347,7 @@ fn test_default_impl() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_versioned_interface_version() {
@@ -1363,7 +1363,7 @@ fn test_versioned_interface_version() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_versioned_interface_hash() {
@@ -1382,7 +1382,7 @@ fn test_versioned_interface_hash() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_versioned_known_union_field_is_ok() {
@@ -1404,7 +1404,7 @@ const FOO_V1_SERVICE_NAME: &str = "android.aidl.versioned.tests.IFooInterface-v1
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_calling_v2_api_triggers_error() {
@@ -1450,7 +1450,7 @@ fn get_trunk_service() -> rsbinder::Strong<dyn ITrunkStableTestV2> {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_parcelable() {
@@ -1477,7 +1477,7 @@ fn test_trunk_stable_parcelable() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_enum() {
@@ -1491,7 +1491,7 @@ fn test_trunk_stable_enum() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_union() {
@@ -1510,7 +1510,7 @@ fn test_trunk_stable_union() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_unimplemented() {
@@ -1529,7 +1529,7 @@ fn test_trunk_stable_unimplemented() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_hash() {
@@ -1589,7 +1589,7 @@ impl IMyCallback::IMyCallback for MyCallback {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_trunk_stable_callback() {
@@ -1643,7 +1643,7 @@ fn test_trunk_stable_callback() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_array_of_parcelable_with_new_field() {
@@ -1660,7 +1660,7 @@ fn test_array_of_parcelable_with_new_field() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_read_data_correctly_after_parcelable_with_new_field() {
@@ -1699,7 +1699,7 @@ where
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_renamed_interface_old_as_old() {
@@ -1716,7 +1716,7 @@ fn test_renamed_interface_old_as_old() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_renamed_interface_new_as_new() {
@@ -1733,7 +1733,7 @@ fn test_renamed_interface_new_as_new() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_renamed_interface_old_as_new() {
@@ -1750,7 +1750,7 @@ fn test_renamed_interface_old_as_new() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_renamed_interface_new_as_old() {
@@ -1781,7 +1781,7 @@ impl INestedService::ICallback::ICallback for Callback {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_nested_type() {
@@ -1815,7 +1815,7 @@ fn test_nested_type() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_nonnull_binder() {
@@ -1826,7 +1826,7 @@ fn test_nonnull_binder() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_list_without_null() {
@@ -1837,7 +1837,7 @@ fn test_binder_list_without_null() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_null_binder_to_annotated_method() {
@@ -1848,7 +1848,7 @@ fn test_null_binder_to_annotated_method() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_list_with_null_to_annotated_method() {
@@ -1859,7 +1859,7 @@ fn test_binder_list_with_null_to_annotated_method() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_array() {
@@ -1886,7 +1886,7 @@ fn test_binder_array() {
 /// A received proxy goes back in the service's reply, which pins it (`Parcel` "Kernel proxies").
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_array_returns_a_received_proxy() {
@@ -1912,7 +1912,7 @@ fn test_binder_array_returns_a_received_proxy() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_nullable_binder_array() {
@@ -2002,7 +2002,7 @@ macro_rules! test_repeat_fixed_size_array_2d_binder {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_fixed_size_array_over_binder() {
@@ -2054,7 +2054,7 @@ fn test_fixed_size_array_over_binder() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_ping() {
@@ -2064,7 +2064,7 @@ fn test_ping() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_dump() {
@@ -2157,7 +2157,7 @@ fn test_death_recipient() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_hub() {
@@ -2207,7 +2207,7 @@ fn test_hub() {
 /// path and runs inside the integration-test.yml 100-iteration loop.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_concurrent_service_resolution_slow_path_no_deadlock() {
@@ -2255,7 +2255,7 @@ fn test_concurrent_service_resolution_slow_path_no_deadlock() {
 /// test drops each proxy before the next lookup for the same effect.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_issue_47_cached_interface_string() {
@@ -2389,7 +2389,7 @@ fn test_binder_extension_local_default_none() {
 // Test 3: Remote get_extension with extension set (EXTENSION_TRANSACTION round-trip)
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_extension_get_from_remote() {
@@ -2414,7 +2414,7 @@ fn test_binder_extension_get_from_remote() {
 // Test 4: Remote get_extension without extension (null binder round-trip)
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_extension_none_from_remote() {
@@ -2436,7 +2436,7 @@ fn test_binder_extension_none_from_remote() {
 // Test 5: Proxy cache hit (extension exists)
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_extension_proxy_cache_with_ext() {
@@ -2458,7 +2458,7 @@ fn test_binder_extension_proxy_cache_with_ext() {
 // Test 6: Proxy cache hit (no extension)
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_extension_proxy_cache_without_ext() {
@@ -2481,7 +2481,7 @@ fn test_binder_extension_proxy_cache_without_ext() {
 // Test 8: Extension binder can be used as a typed interface
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_binder_extension_use_as_interface() {
@@ -2521,7 +2521,7 @@ fn test_binder_extension_use_as_interface() {
 /// the test-side analog of a `barrier_then_sample`.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_kernel_strong_ref_count_one_per_proxy_handle() {
@@ -2608,7 +2608,7 @@ const CACHE_PIN_SERVICE_NAME: &str = "rsbinder.test.cache_pin";
 /// Per round, one thread's last proxy or `WIBinder` drop races 15 threads' lookups (cases (a)/(b)).
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_cache_pin_race_reproducer_no_descriptor_mismatch() {
@@ -2703,7 +2703,7 @@ fn cache_pin_race_round(i: usize, expected: &str) -> std::result::Result<SIBinde
 /// Sequential case (b): a `WIBinder` kept from round 0 holds the pin, so each round revives it.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_cache_pin_case_b_resurrection_round_trip() {
@@ -2840,7 +2840,7 @@ fn test_weak_upgrade_after_sole_strong_drop_is_dead_then_reresolve_works() {
 /// identity (stable across resurrection).
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_weak_partial_eq_handle_identity_across_resurrection() {
@@ -3151,7 +3151,7 @@ fn test_unlink_to_death_single_remove_via_obituary() {
 /// `killService`.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_link_to_death_rejects_already_dead_weak_remote_proxy() {
@@ -3188,7 +3188,7 @@ fn test_link_to_death_rejects_already_dead_weak_remote_proxy() {
 /// `test_service` set on its native side.
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_set_extension_on_remote_proxy_rejects() {
@@ -3310,7 +3310,7 @@ fn test_dump_fast_fails_on_dead_proxy_closes_fd() {
 /// dereferences).
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_native_publish_drop_release_cycle() {
@@ -3340,7 +3340,7 @@ fn test_native_publish_drop_release_cycle() {
 #[test]
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "android")),
-    ignore = "requires /dev/binder"
+    ignore = "requires a binder driver or broker, and a shared memory heap"
 )]
 fn test_shared_memory_window_over_kernel_binder() {
     use rsbinder::shared_memory::{BpMemory, IMemory, IMemoryHeap};

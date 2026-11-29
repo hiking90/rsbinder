@@ -28,6 +28,7 @@
 - [Storing Values (Data Serialization)](./data-serialization.md)
 - [RPC Transport (binder-over-socket)](./rpc-transport.md)
 - [Cross-Transport Services](./cross-transport-services.md)
+- [Without a Binder Driver (broker)](./userspace-broker.md)
 - [Replacing D-Bus](./replacing-dbus.md)
 - [Security & Authorization](./security.md)
 - [Stability Tiers](./stability-tiers.md)

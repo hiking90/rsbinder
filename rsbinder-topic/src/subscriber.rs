@@ -308,7 +308,7 @@ impl<T: Payload> Subscriber<T> {
         // The publisher's call on the token tells of an eviction, and needs a connection to go on.
         use rsbinder::TransportCaps as Caps;
         Caps::__require_of_binder(topic, Caps::CALLBACKS, "a topic subscription")?;
-        let death_ends_ring = Caps::__of_binder(topic).contains(Caps::KERNEL_KNOBS);
+        let death_ends_ring = Caps::__on_driver(topic);
         let service: Strong<dyn ITopic> = topic.clone().into_interface()?;
         let (fd, page) = ControlPage::create(MAX_PINS).map_err(status_of)?;
         // From here on every way out tells the publisher, which may have taken the subscription.

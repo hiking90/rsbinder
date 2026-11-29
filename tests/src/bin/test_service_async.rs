@@ -936,6 +936,8 @@ fn main() {
         // serves, so `test_shared_memory_window_over_kernel_binder` also
         // passes against the async service (the window is transport-side
         // only — nothing async about it).
+        // A target with no heap to serve it from (FreeBSD on a broker) goes without the service.
+        if rsbinder::shared_memory::is_supported() {
         let page = rustix::param::page_size();
         let shm_heap = Arc::new(
             rsbinder::shared_memory::MemoryHeapBase::new(page * 2, 0).expect("shared memory heap"),
@@ -954,6 +956,7 @@ fn main() {
         );
         hub::add_service(SHM_SERVICE_NAME, shm_memory.export())
             .expect("Could not register shm service");
+        }
 
         // Readiness signal for the integration harness (see test_service.rs):
         // all services registered; stderr is unbuffered so it reaches a

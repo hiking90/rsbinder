@@ -6,6 +6,7 @@ members = [
     "rsbinder-aidl",
     "rsbinder-macros",
     "rsbinder-fmq",
+    "rsbinder-broker",
     "rsbinder-topic",
     "rsbinder-tools",
     "tests",
@@ -43,6 +44,7 @@ async-trait = "0.1"
 rsbinder-aidl = { version = "=0.14.0", path = "rsbinder-aidl" }
 rsbinder-macros = { version = "0.14.0", path = "rsbinder-macros" }
 rsbinder-fmq = { version = "0.14.0", path = "rsbinder-fmq" }
+rsbinder-broker = { version = "0.14.0", path = "rsbinder-broker" }
 pest = "2.8"
 pest_derive = "2.8"
 convert_case = "0.12"

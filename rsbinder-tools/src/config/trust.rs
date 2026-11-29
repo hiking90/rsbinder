@@ -132,6 +132,12 @@ const INTERMEDIATE: OFlags = OFlags::PATH;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const INTERMEDIATE: OFlags = OFlags::RDONLY;
 
+/// What `O_NOFOLLOW` refuses a symlink with: `ELOOP`, and `EMLINK` on FreeBSD (`open(2)`).
+#[cfg(not(target_os = "freebsd"))]
+const REFUSED_SYMLINK: Errno = Errno::LOOP;
+#[cfg(target_os = "freebsd")]
+const REFUSED_SYMLINK: Errno = Errno::MLINK;
+
 /// What the fd a walk ends on is for, which decides how its last component is opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Use {
@@ -229,7 +235,7 @@ pub(crate) fn check_from(
         let child = match openat(&walk.cur, &name, flags, Mode::empty()) {
             Ok(fd) => fd,
             // `O_RDONLY | O_NOFOLLOW` on a symlink; `O_PATH` instead yields an fd to the link.
-            Err(e) if e == Errno::LOOP => {
+            Err(e) if e == REFUSED_SYMLINK => {
                 walk.follow(&name)?;
                 readable = false;
                 continue;

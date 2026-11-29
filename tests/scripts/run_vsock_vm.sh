@@ -50,16 +50,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The path cargo prints for the one test target of a build.
+# The absolute path of the one test target of a build. Cargo prints it relative to the
+# repository, or absolute where `build.build-dir` puts the build elsewhere.
 test_binary() {
-    local out
+    local out path
     out=$(cargo test -p rsbinder "$@" --no-run 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
-    printf '%s\n' "$out" | sed -n 's/.*Executable .*(\(.*\))$/\1/p' | tail -n 1
+    path=$(printf '%s\n' "$out" | sed -n 's/.*Executable .*(\(.*\))$/\1/p' | tail -n 1)
+    case $path in
+        /*) printf '%s\n' "$path" ;;
+        *) printf '%s\n' "$REPO/$path" ;;
+    esac
 }
 note "build"
-VSOCK_TEST=$REPO/$(test_binary --features rpc-vsock --test rpc_vsock) || exit 1
-TLS_TEST=$REPO/$(test_binary --features rpc-tls,rpc-vsock --test rpc_tls) || exit 1
-VM_TEST=$REPO/$(test_binary --features rpc-tls,rpc-vsock --test rpc_vsock_vm) || exit 1
+VSOCK_TEST=$(test_binary --features rpc-vsock --test rpc_vsock) || exit 1
+TLS_TEST=$(test_binary --features rpc-tls,rpc-vsock --test rpc_tls) || exit 1
+VM_TEST=$(test_binary --features rpc-tls,rpc-vsock --test rpc_vsock_vm) || exit 1
 
 mkdir -p "$WORK"
 cat >"$WORK/mkinitcpio.conf" <<EOF

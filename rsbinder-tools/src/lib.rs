@@ -16,6 +16,9 @@
 // Every allow outside tests says why (plan 13-1).
 #![cfg_attr(not(test), deny(clippy::allow_attributes_without_reason))]
 
+pub mod access;
+#[cfg(feature = "broker")]
+pub mod broker;
 pub mod config;
 pub mod logging;
 pub mod notify;

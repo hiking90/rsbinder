@@ -517,12 +517,17 @@ fn child() {
     let registry = || resolver(&std::env::var(REGISTRY).unwrap());
     match role.to_str().unwrap() {
         "host" => {
-            // One binder thread, this one, as `rsb_hub` runs; the device `init_default` opens.
-            let device = if std::path::Path::new(rsbinder::DEFAULT_BINDER_PATH).exists() {
-                rsbinder::DEFAULT_BINDER_PATH
-            } else {
-                rsbinder::LEGACY_BINDER_PATH
-            };
+            // `rsbinder::DEFAULT_BROKER_PATH`, which only rsbinder's `broker` feature has.
+            const BROKER: &str = "/var/run/rsbinder/broker";
+            // One binder thread, this one, as `rsb_hub` runs; what `init_default` opens.
+            let device = [
+                rsbinder::DEFAULT_BINDER_PATH,
+                rsbinder::LEGACY_BINDER_PATH,
+                BROKER,
+            ]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .unwrap_or(rsbinder::LEGACY_BINDER_PATH);
             ProcessState::init(device, 0).unwrap();
             let host = Registry::new(AllowAll);
             hub::add_service(&name, host.as_binder()).unwrap();

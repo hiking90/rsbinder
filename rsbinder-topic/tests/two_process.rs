@@ -75,8 +75,9 @@ fn a_killed_or_dropped_subscriber_is_taken_out_and_its_page_unmapped() {
     let mut peer = Peer::spawn("subscribe", &name);
     assert_eq!(peer.says(), "subscribed");
     assert_eq!(publisher.subscriber_count(), 1);
-    // The control page is mapped and its fd closed.
-    assert_eq!(memfds(), (before.0, before.1 + 1));
+    // The control page is mapped, and its fd closed once the thread that replied drops the call.
+    let mapped = (before.0, before.1 + 1);
+    eventually("the page's fd to close", || memfds() == mapped);
     peer.kill();
     // The death notification alone, with no publish or count to look at the page.
     eventually("the death to unmap the page", || memfds() == before);

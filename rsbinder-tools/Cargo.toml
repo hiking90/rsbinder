@@ -26,6 +26,8 @@ serde.workspace = true
 toml.workspace = true
 # The topic registry `rsb_hub` serves with the `topic` feature; it needs no tokio.
 rsbinder-topic = { version = "0.1.0", path = "../rsbinder-topic", default-features = false, optional = true }
+# The broker `rsb_hub --socket` runs on a thread of its own.
+rsbinder-broker = { workspace = true, features = ["broker"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # `rsb_device` mounts binderfs with mount(2); rustix has `mount` only for Linux.
@@ -40,3 +42,6 @@ rpc = ["rsbinder/rpc"]
 # default while `rsbinder-topic` is experimental: without it a configuration
 # that holds either is refused.
 topic = ["dep:rsbinder-topic"]
+# Experimental (plan 21): `rsb_hub --socket` runs a user-space broker in place
+# of a binder device, and `rsb_service --socket` reaches one. Off by default.
+broker = ["rsbinder/broker", "dep:rsbinder-broker"]

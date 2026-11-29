@@ -44,25 +44,14 @@ function ndk_sync() {
         adb push "$file" "$remote_directory/"
     done
 
-    # Sync test binaries from deps directory
-    local deps_directory="$source_directory/deps"
-    if [ -d "$deps_directory" ]; then
-        echo "Syncing test binaries from deps directory..."
-
-        if [[ "$OSTYPE" == "darwin"* ]]; then
-            # macOS - find test executables (exclude .d files and libraries)
-            find "$deps_directory" -type f -perm +111 ! -name "*.d" ! -name "*.so" ! -name "*.dylib" | while read file; do
-                echo "  Pushing $(basename "$file")..."
-                adb push "$file" "$remote_directory/"
-            done
-        else
-            # Linux
-            find "$deps_directory" -type f -executable ! -name "*.d" ! -name "*.so" | while read file; do
-                echo "  Pushing $(basename "$file")..."
-                adb push "$file" "$remote_directory/"
-            done
-        fi
-    fi
+    # Test binaries: cargo reports each path; the directory varies with its version and `build.build-dir`.
+    echo "Syncing test binaries..."
+    cargo ndk -t $cargo_ndk_target --platform 29 -- test --no-run --message-format=json |
+        jq -rR 'fromjson? | select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' |
+        while read -r file; do
+            echo "  Pushing $(basename "$file")..."
+            adb push "$file" "$remote_directory/"
+        done
 
     echo "Sync complete!"
 }
@@ -212,6 +201,8 @@ function run_coverage() {
     export CARGO_INCREMENTAL=0
     export RUSTDOCFLAGS="-Cpanic=abort"
     export CARGO_TARGET_DIR="target/coverage"
+    # Otherwise a configured `build.build-dir` is shared with ordinary builds and `cargo clean` empties it.
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
     cargo clean && cargo build && cargo test --no-run
     (
         run_test 1

@@ -99,7 +99,7 @@ if [ "$MODE" = host ]; then
         [ -x "$b" ] || { echo "missing $b — see the header for the build commands"; exit 1; }
     done
 
-    RUST_LOG=info nohup $HUB --insecure-allow-all > "$LOG" 2>&1 &
+    RUST_LOG=info nohup $HUB ${RSB_HUB_ARGS:-} --insecure-allow-all > "$LOG" 2>&1 &
     HUB_PID=$!; disown 2>/dev/null; sleep 2
     kill -0 "$HUB_PID" 2>/dev/null || { echo "hub did not start"; cat "$LOG"; exit 1; }
 

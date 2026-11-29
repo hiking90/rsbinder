@@ -799,10 +799,10 @@ fn over_ring(peer: &SIBinder, policy: &ReceiverPolicy) -> bool {
         }
         return false;
     }
-    let caps = crate::TransportCaps::__of_binder(peer);
-    if caps.contains(crate::TransportCaps::KERNEL_KNOBS) {
+    if crate::TransportCaps::__on_driver(peer) {
         return true;
     }
+    let caps = crate::TransportCaps::__of_binder(peer);
     if !opted_in {
         return false;
     }

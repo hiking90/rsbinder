@@ -536,7 +536,7 @@ impl Client {
     /// ```
     pub fn caps(&self) -> crate::TransportCaps {
         match &self.inner {
-            Inner::Kernel => crate::TransportCaps::KERNEL,
+            Inner::Kernel => crate::TransportCaps::of_driver(),
             #[cfg(feature = "rpc")]
             Inner::Rpc(s) => s.caps(),
         }

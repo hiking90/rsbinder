@@ -34,7 +34,7 @@ fn setup() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_add_service() -> rsbinder::Result<()> {
@@ -82,7 +82,7 @@ fn test_add_service() -> rsbinder::Result<()> {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_get_check_list_service() -> rsbinder::Result<()> {
@@ -114,7 +114,7 @@ fn test_get_check_list_service() -> rsbinder::Result<()> {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_notifications() -> rsbinder::Result<()> {
@@ -165,7 +165,7 @@ fn test_notifications() -> rsbinder::Result<()> {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(target_os = "linux", target_os = "android", feature = "broker")),
     ignore = "requires /dev/binder"
 )]
 fn test_others() -> rsbinder::Result<()> {

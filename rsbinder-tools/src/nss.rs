@@ -211,19 +211,19 @@ pub fn gid_for_group(spec: &str) -> Result<u32, NssError> {
     }
 }
 
-/// `getgrouplist`'s element type: `gid_t` on Linux, `int` on the BSD-derived platforms.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// `getgrouplist`'s element type: `gid_t`, except on Apple, whose prototype takes `int`.
+#[cfg(not(target_vendor = "apple"))]
 type GroupListId = libc::gid_t;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_vendor = "apple")]
 type GroupListId = libc::c_int;
 
 /// Whether a short `getgrouplist` buffer leaves the needed size in `*ngroups` (glibc, bionic).
 const GETGROUPLIST_REPORTS_NEED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-/// The cast is redundant on Linux (`u32`) but not on BSDs (`int`); a fn scopes the `allow` to it.
+/// The cast is redundant where the id is `gid_t` but not on Apple (`int`); a fn scopes the `allow`.
 #[allow(
     clippy::unnecessary_cast,
-    reason = "the group id is already `u32` on Linux"
+    reason = "the group id is already `u32` off Apple"
 )]
 fn gid_of(id: GroupListId) -> u32 {
     id as u32
@@ -581,10 +581,10 @@ mod tests {
         ));
     }
 
-    /// gid 0 is `root` in glibc `/etc/group` and bionic (`AID_ROOT`), `wheel` on macOS (no `root`).
+    /// gid 0 is `root` in glibc `/etc/group` and bionic (`AID_ROOT`), `wheel` on macOS and FreeBSD.
     #[test]
     fn group_name_resolves() {
-        let gid0 = if cfg!(target_vendor = "apple") {
+        let gid0 = if cfg!(any(target_vendor = "apple", target_os = "freebsd")) {
             "wheel"
         } else {
             "root"

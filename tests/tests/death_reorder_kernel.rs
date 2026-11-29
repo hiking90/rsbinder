@@ -20,7 +20,7 @@
 //! queued until the callback returns. The main thread re-resolves and links
 //! before letting it return.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};

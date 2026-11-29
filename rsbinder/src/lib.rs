@@ -270,6 +270,7 @@ pub mod bridge;
 mod command_stream;
 // Error types; private, `Result` and `StatusCode` are re-exported at the crate root.
 mod error;
+mod host_errno;
 // Death recipients of every proxy, and the per-handle kernel registration behind them.
 mod death;
 // Dump writer thread; the crate-root re-export is the public path.
@@ -307,6 +308,9 @@ pub mod proxy_count;
 /// stubs so a heap fd can travel over the kernel binder or
 /// Unix-socket RPC. See the module docs.
 pub mod shared_memory;
+// The user-space broker in the driver's place (Experimental, plan 21).
+#[cfg(feature = "broker")]
+mod broker_driver;
 // Condvar waits with a deadline and a thread-and-future signal; `__sync` is the topic's path.
 mod signal;
 // Status and exception handling, re-exported at the crate root.
@@ -480,6 +484,12 @@ pub const DEFAULT_BINDER_PATH: &str = "/dev/binderfs/binder";
 pub const DEFAULT_BINDERFS_PATH: &str = "/dev/binderfs";
 /// Legacy binder device path used on Android 10 and earlier.
 pub const LEGACY_BINDER_PATH: &str = "/dev/binder";
+/// Default path of the socket of a user-space broker (Experimental, plan 21),
+/// where `rsb_hub --socket` listens and `ProcessState::init_default` looks on
+/// a machine without a binder device. Under `/var/run`, which Linux and
+/// FreeBSD both have.
+#[cfg(feature = "broker")]
+pub const DEFAULT_BROKER_PATH: &str = "/var/run/rsbinder/broker";
 
 /// Returns `true` when the runtime Android SDK version is at least `version`.
 /// On non-Android platforms this always returns `true`.

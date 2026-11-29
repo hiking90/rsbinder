@@ -149,6 +149,15 @@ jobs:
       - name: Run clippy (rsbinder-topic, no default features)
         # The sync-only build and its tests: `tokio` is the crate's one default feature.
         run: cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
+      - name: Check the FreeBSD build
+        # There is no FreeBSD runner, and `cargo check` needs none: it links nothing, so the
+        # target's `rust-std` is enough. `rpc-vsock` is left out (FreeBSD has no `AF_VSOCK`)
+        # and so is `rpc-tls` (`ring` compiles C, which needs a FreeBSD sysroot).
+        run: |
+          rustup target add x86_64-unknown-freebsd
+          cargo check --target x86_64-unknown-freebsd \
+            --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
       - name: Check rustdoc
         # docs.rs builds `rsbinder` with `all-features`, so a link that only
         # resolves with `rpc` on still ships — but anyone running `cargo doc`
@@ -261,6 +270,15 @@ jobs:
         # the C header's peer with the runner's own `cc` and `c++` (plan
         # 10-7b P4).
         run: cargo test -p rsbinder-fmq
+      - name: Broker tests (hermetic — plan 21)
+        # The frame codec and the broker's state machine; nothing in either opens a socket or
+        # a binder device. `--all-features`: the state machine is behind `broker`.
+        run: cargo test -p rsbinder-broker --all-features
+
+      - name: Broker end to end (hermetic — plan 21)
+        # Three processes of the test itself: a broker with its context manager, and two
+        # clients that connect by the socket's path. Unix sockets only, no binder device.
+        run: cargo test -p rsbinder --features broker --test broker_end_to_end
       - name: Topic tests (hermetic — plan 15)
         # Needs memfd only: the ring's writer and reader over heap memory and
         # over two mappings of one memfd, forged memory images, the layout of

@@ -365,6 +365,28 @@ fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCo
 
 /// Separate from `main` so a test can run clap's `debug_assert` on it.
 fn cli() -> clap::Command {
+    let cli = commands();
+    #[cfg(feature = "broker")]
+    let cli = cli.arg(
+        clap::Arg::new("socket")
+            .long("socket")
+            .value_name("PATH")
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value(rsbinder::DEFAULT_BROKER_PATH)
+            .conflicts_with("device")
+            .global(true)
+            .help(
+                "Experimental. Reach the service manager through the user-space broker \
+                 on this socket (rsb_hub --socket) instead of a binder device. \
+                 Without PATH: /var/run/rsbinder/broker",
+            ),
+    );
+    cli
+}
+
+/// The command line every build has.
+fn commands() -> clap::Command {
     let name_arg = |help: &'static str| {
         clap::Arg::new("name")
             .value_name("NAME")
@@ -651,16 +673,22 @@ fn main() -> ExitCode {
     let device = matches
         .get_one::<String>("device")
         .expect("device has a default value");
+    let path = format!("{DEFAULT_BINDERFS_PATH}/{device}");
+    #[cfg(feature = "broker")]
+    let (path, what) = match matches.get_one::<String>("socket") {
+        Some(socket) => (socket.clone(), "connect to the broker on"),
+        None => (path, "open the binder device"),
+    };
+    #[cfg(not(feature = "broker"))]
+    let what = "open the binder device";
     // 0 threads: none the kernel asks for; a topic subscription starts the pool thread it needs.
-    if let Err(e) = ProcessState::init(&format!("{DEFAULT_BINDERFS_PATH}/{device}"), 0) {
-        eprintln!(
-            "rsb_service: cannot open the binder device {DEFAULT_BINDERFS_PATH}/{device}: {e:?}"
-        );
+    if let Err(e) = ProcessState::init(&path, 0) {
+        eprintln!("rsb_service: cannot {what} {path}: {e:?}");
         return ExitCode::from(exit::ERR);
     }
     // `check_service` maps a missing hub to None, which would read as exit 1, not 2.
     if let Err(e) = hub::default() {
-        eprintln!("rsb_service: no service manager on {DEFAULT_BINDERFS_PATH}/{device}: {e}");
+        eprintln!("rsb_service: no service manager on {path}: {e}");
         return ExitCode::from(exit::ERR);
     }
 

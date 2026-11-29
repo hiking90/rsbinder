@@ -23,7 +23,12 @@ zvariant = { version = "5", features = ["serde_bytes"] }
 serde_bytes = "0.11"
 serde = { version = "1", features = ["derive"] }
 hdrhistogram = "7.5"
-rustix = { version = "1", features = ["fs", "mm", "process", "thread", "time", "system"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "thread", "time", "system"] }
+
+[features]
+# Plan 21: rsbinder's rows on a user-space broker (broker.sh). With it and no binder device
+# in sight, `ProcessState::init_default` takes the broker's socket.
+broker = ["rsbinder/broker"]
 
 [build-dependencies]
 rsbinder-aidl = { path = "../../rsbinder-aidl" }

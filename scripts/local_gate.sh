@@ -157,7 +157,9 @@ s390_is_big_endian() {
 
 big_endian() {
     # A target dir of its own: the container's registry path dirties host units in target/debug.
-    local s390=(cross test -p rsbinder --target s390x-unknown-linux-gnu --target-dir target/cross)
+    # `build.build-dir` pinned to the mount: a host-side setting names a path the container lacks.
+    local s390=(cross test -p rsbinder --target s390x-unknown-linux-gnu --target-dir target/cross
+        --config 'build.build-dir="/target"')
     tpass cargo test -p rsbinder --no-default-features --lib parcel -- --skip shared_memory --skip fmq:: &&
         tpass cargo test -p rsbinder --no-default-features --lib blob:: &&
         s390_is_big_endian "${s390[@]}" &&
@@ -221,6 +223,13 @@ tier_hermetic() {
     run "clippy (workspace, all features)" cargo clippy --all-targets --all-features -- -D warnings
     run "clippy (rsbinder, no default features)" cargo clippy -p rsbinder --lib --no-default-features
     run "clippy (rsbinder-topic, no default features)" cargo clippy -p rsbinder-topic --all-targets --no-default-features -- -D warnings
+    if rustup target list --installed 2>/dev/null | grep -qx x86_64-unknown-freebsd; then
+        run "FreeBSD check" cargo check --target x86_64-unknown-freebsd \
+            --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
+    else
+        skip "FreeBSD check" "rustup target add x86_64-unknown-freebsd"
+    fi
     run "rustdoc (all features)" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
     run "rustdoc (default features)" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     if toolchain 1.86; then
@@ -236,6 +245,16 @@ tier_hermetic() {
     run "tests: boxed_cycles" tpass cargo test -p tests --test boxed_cycles
     linux_run "tests: c_stream_header" tpass cargo test -p tests --test c_stream_header
     run "rsbinder-fmq" tpass cargo test -p rsbinder-fmq
+    run "rsbinder-broker" tpass cargo test -p rsbinder-broker --all-features
+    linux_run "broker end to end" tpass cargo test -p rsbinder --features broker --test broker_end_to_end
+    # Plan 21: the driver-backed suites with no binder device in sight, in a namespace of its own.
+    if unshare -Urm true 2>/dev/null; then
+        run "broker suite (rsb_hub --socket)" ./scripts/run_broker_suite.sh
+    else
+        skip "broker suite (rsb_hub --socket)" "needs unprivileged user namespaces (unshare -Urm)"
+    fi
+    run "rsbinder-broker loom (a connection's queue across I/O threads, wake)" tpass env CARGO_TARGET_DIR=target/loom \
+        RUSTFLAGS="--cfg loom" cargo test -p rsbinder-broker --features broker --lib --release loom
     # CI does not run loom; a target dir of its own, since the cfg rebuilds every dependency.
     run "rsbinder-fmq loom (EventFlag, Bytes order, unsync reader)" tpass env CARGO_TARGET_DIR=target/loom \
         RUSTFLAGS="--cfg loom" cargo test -p rsbinder-fmq --lib --release loom
@@ -265,6 +284,7 @@ tier_hermetic() {
     run "rsbinder-tools" tpass cargo test -p rsbinder-tools
     run "rsbinder-tools (topic)" tpass cargo test -p rsbinder-tools --features topic
     run "rsbinder-tools (topic, rpc)" tpass cargo test -p rsbinder-tools --features topic,rpc
+    run "rsbinder-tools (broker)" tpass cargo test -p rsbinder-tools --features broker
 
     run "rpc build matrix" rpc_build_matrix
     run "rsbinder lib (no binder device)" bash scripts/ci_rsbinder_lib_tests.sh

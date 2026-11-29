@@ -601,6 +601,10 @@ fn positive_pid(pid: i32) -> Result<u32> {
 
 /// `BINDER_SET_MAX_THREADS`, its failure logged.
 fn set_max_threads_ioctl(driver: &File, max_threads: u32) -> Result<()> {
+    #[cfg(feature = "broker")]
+    if let Some(broker) = crate::broker_driver::active() {
+        return broker.set_max_threads(max_threads).map_err(errno_status);
+    }
     binder::set_max_threads(driver, max_threads).map_err(|e| {
         log::error!("Binder ioctl to set max threads failed: {e}");
         errno_status(e)
@@ -705,6 +709,13 @@ const DEFAULT_ENABLE_ONEWAY_SPAM_DETECTION: u32 = 1;
 /// anything larger rather than let a process believe it asked for 8 MB
 /// and got 4.
 pub const MAX_BINDER_MMAP_SIZE: usize = 4 * 1024 * 1024;
+
+/// The receive mapping's flags; `MAP_NORESERVE` only where the binder driver exists.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags =
+    rustix::mm::MapFlags::PRIVATE.union(rustix::mm::MapFlags::NORESERVE);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags = rustix::mm::MapFlags::PRIVATE;
 
 struct MemoryMap {
     ptr: *mut c_void,
@@ -839,6 +850,28 @@ impl ProcessState {
 
         let driver_name = PathBuf::from(driver_name);
 
+        // A socket is a broker's (plan 21): no device to open, and no receive mapping.
+        #[cfg(feature = "broker")]
+        if crate::broker_driver::is_socket(&driver_name) {
+            let driver = crate::broker_driver::connect(&driver_name, max_threads, vm_size)
+                .map_err(|e| {
+                    log::error!("Connecting to the broker at {driver_name:?} failed: {e}");
+                    StatusCode::from(e)
+                })?;
+            // No mapping: `size` is what the broker holds for this process, the limit it stands for.
+            let mmap = MemoryMap {
+                ptr: std::ptr::null_mut(),
+                size: vm_size,
+            };
+            return Ok(Self::with_driver(
+                driver_name,
+                driver,
+                mmap,
+                None,
+                max_threads,
+            ));
+        }
+
         let driver = open_driver(&driver_name, max_threads)?;
         let features_dir = features_dir(&driver_name);
 
@@ -848,7 +881,7 @@ impl ProcessState {
                 std::ptr::null_mut(),
                 vm_size,
                 rustix::mm::ProtFlags::READ,
-                rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::NORESERVE,
+                RECEIVE_MAP_FLAGS,
                 &driver,
                 0,
             )
@@ -858,15 +891,41 @@ impl ProcessState {
             errno_status(e)
         })?;
 
-        Ok(ProcessState {
+        let mmap = MemoryMap {
+            ptr: vm_start,
+            size: vm_size,
+        };
+        Ok(Self::with_driver(
+            driver_name,
+            driver,
+            mmap,
+            features_dir,
+            max_threads,
+        ))
+    }
+
+    /// Whether the driver is a user-space broker (feature `broker`), not the kernel's.
+    pub(crate) fn on_broker(&self) -> bool {
+        #[cfg(feature = "broker")]
+        return crate::broker_driver::active().is_some();
+        #[cfg(not(feature = "broker"))]
+        false
+    }
+
+    /// The state of a process that has just opened its driver.
+    fn with_driver(
+        driver_name: PathBuf,
+        driver: File,
+        mmap: MemoryMap,
+        features_dir: Option<PathBuf>,
+        max_threads: u32,
+    ) -> ProcessState {
+        ProcessState {
             max_threads: AtomicU32::new(max_threads),
             max_threads_set: Mutex::new(()),
             driver_name,
             driver: driver.into(),
-            mmap: MemoryMap {
-                ptr: vm_start,
-                size: vm_size,
-            },
+            mmap,
             context_manager: RwLock::new(None),
             handle_to_proxy: RwLock::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
@@ -884,7 +943,7 @@ impl ProcessState {
             kernel_started_threads: AtomicUsize::new(0),
             main_thread_spawned: AtomicUsize::new(0),
             current_threads: AtomicUsize::new(0),
-        })
+        }
     }
 
     /// Initialize `ProcessState` on `driver_name`, asking the kernel for a
@@ -995,6 +1054,15 @@ impl ProcessState {
         Ok(ps)
     }
 
+    /// Held from the check for an existing state to setting one, so one caller connects.
+    #[cfg(feature = "broker")]
+    fn connecting() -> std::sync::MutexGuard<'static, ()> {
+        static CONNECTING: Mutex<()> = Mutex::new(());
+        CONNECTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The existing state whatever it was built with, or a new one; callers compare the settings.
     pub(crate) fn init_or_existing(
         driver_name: &str,
@@ -1005,8 +1073,64 @@ impl ProcessState {
         if let Some(existing) = cell.get() {
             return Ok(existing);
         }
+        // A device opened twice by racing callers is closed by the loser; a broker connects once.
+        #[cfg(feature = "broker")]
+        let _connecting = Self::connecting();
+        #[cfg(feature = "broker")]
+        if let Some(existing) = cell.get() {
+            return Ok(existing);
+        }
         // Built outside the cell so a failed init isn't cached (`get_or_try_init` is unstable).
         let instance = Self::inner_init(driver_name, max_threads, mmap_size)?;
+        Ok(cell.get_or_init(|| instance))
+    }
+
+    /// **Experimental** (feature `broker`, plan 21): initialize
+    /// `ProcessState` on `stream`, a connection to a user-space broker
+    /// (`rsbinder-broker`) that the caller has made, in place of a binder
+    /// driver.
+    ///
+    /// A process on a system without the driver normally reaches its broker
+    /// by path: [`init`](Self::init) on the path of the broker's socket.
+    /// This is for the process the broker itself runs in, which connects
+    /// over a socket pair, the other end given to the broker as a local
+    /// connection: the only kind the broker lets become the context manager
+    /// ([`become_context_manager`](Self::become_context_manager)).
+    ///
+    /// The broker path is rsbinder's own. Android's libbinder speaks to the
+    /// kernel driver only and cannot connect to a broker; what crosses one
+    /// is the same `Parcel` and the same transaction codes.
+    ///
+    /// The process receives [`default_mmap_size`](Self::default_mmap_size)
+    /// bytes of transactions at a time, as with the driver's mapping.
+    ///
+    /// # Errors
+    ///
+    /// [`StatusCode::AlreadyExists`] if `ProcessState` is already
+    /// initialized, on a driver or a broker; the status of the socket's
+    /// failure if the broker does not answer the handshake.
+    #[cfg(feature = "broker")]
+    pub fn init_on_broker(
+        stream: std::os::unix::net::UnixStream,
+        max_threads: u32,
+    ) -> Result<&'static ProcessState> {
+        let cell = Self::instance();
+        let _connecting = Self::connecting();
+        if cell.get().is_some() {
+            return Err(StatusCode::AlreadyExists);
+        }
+        Self::log_max_threads(max_threads);
+        let size = Self::normalized_mmap_size(Self::default_mmap_size())?;
+        let driver = crate::broker_driver::adopt(stream, max_threads, size).map_err(|e| {
+            log::error!("The handshake with the broker failed: {e}");
+            StatusCode::from(e)
+        })?;
+        let mmap = MemoryMap {
+            ptr: std::ptr::null_mut(),
+            size,
+        };
+        let name = PathBuf::from("broker");
+        let instance = Self::with_driver(name, driver, mmap, None, max_threads);
         Ok(cell.get_or_init(|| instance))
     }
 
@@ -1025,6 +1149,14 @@ impl ProcessState {
     /// The path is `DEFAULT_BINDER_PATH` (`/dev/binderfs/binder`), falling
     /// back to `LEGACY_BINDER_PATH` when that does not exist. Errors and
     /// the repeated-call rule are [`init`](Self::init)'s.
+    ///
+    /// With the `broker` feature (Experimental, plan 21) a machine with
+    /// neither device uses the broker's socket, `DEFAULT_BROKER_PATH`. A
+    /// device that exists is always the choice, also when this process may
+    /// not open it: that is an error, not a reason to look elsewhere. On a
+    /// system that has a binder driver the socket is used only when it
+    /// exists, so a machine with nothing to open still names the device in
+    /// its error.
     pub fn init_default() -> Result<&'static ProcessState> {
         Self::init(Self::default_driver_path(), DEFAULT_MAX_BINDER_THREADS)
     }
@@ -1032,10 +1164,17 @@ impl ProcessState {
     /// The driver path [`init_default`](Self::init_default) would use.
     pub(crate) fn default_driver_path() -> &'static str {
         if Path::new(crate::DEFAULT_BINDER_PATH).exists() {
-            crate::DEFAULT_BINDER_PATH
-        } else {
-            crate::LEGACY_BINDER_PATH
+            return crate::DEFAULT_BINDER_PATH;
         }
+        #[cfg(feature = "broker")]
+        {
+            let has_driver = cfg!(any(target_os = "linux", target_os = "android"));
+            let device = has_driver && Path::new(crate::LEGACY_BINDER_PATH).exists();
+            if !device && (!has_driver || Path::new(crate::DEFAULT_BROKER_PATH).exists()) {
+                return crate::DEFAULT_BROKER_PATH;
+            }
+        }
+        crate::LEGACY_BINDER_PATH
     }
 
     /// Register `binder` as this process's binder context manager
@@ -1076,6 +1215,14 @@ impl ProcessState {
         // TXN_SECURITY_CTX only where the kernel can honour it — see `selinux_available`.
         if selinux_available() {
             flags |= binder::FLAT_BINDER_FLAG_TXN_SECURITY_CTX;
+        }
+        #[cfg(feature = "broker")]
+        if let Some(broker) = crate::broker_driver::active() {
+            broker
+                .set_context_manager(flags)
+                .map_err(|e| Box::new(std::io::Error::from(e)))?;
+            *context_manager = Some(binder);
+            return Ok(());
         }
         let obj = crate::binder_object::FlatBinderObject::new_binder_with_flags(flags).to_uapi();
 
@@ -1369,7 +1516,9 @@ impl ProcessState {
     /// Whether the driver reports freeze notifications; module doc "Freeze notifications".
     pub(crate) fn freeze_notification_supported(&self) -> bool {
         *self.freeze_notification.get_or_init(|| {
-            driver_feature_enabled(self.features_dir.as_deref(), "freeze_notification")
+            // A broker has no freezing, whatever a binderfs on the same system advertises.
+            !self.on_broker()
+                && driver_feature_enabled(self.features_dir.as_deref(), "freeze_notification")
         })
     }
 
@@ -1920,7 +2069,34 @@ impl ProcessState {
         Ok(())
     }
 
+    /// **Experimental** (feature `broker`, plan 21): what the user-space
+    /// broker this process is on holds, as text for a person to read. One
+    /// line for the whole, then one for each connected process: its threads,
+    /// handles and objects, the bytes it is receiving, and what waits for
+    /// it. It is what the `stats` file of binderfs is to a kernel binder
+    /// device. The wording is no interface and changes with any release.
+    ///
+    /// Only the context manager may ask, so this is for a service manager's
+    /// own dump: `rsb_service --socket dump manager` prints it.
+    ///
+    /// # Errors
+    ///
+    /// [`StatusCode::InvalidOperation`] when this process is on a kernel
+    /// binder device, [`StatusCode::PermissionDenied`] when it is not the
+    /// context manager, and [`StatusCode::DeadObject`] when the broker is
+    /// gone.
+    #[cfg(feature = "broker")]
+    pub fn broker_state(&self) -> Result<String> {
+        let broker = crate::broker_driver::active().ok_or(StatusCode::InvalidOperation)?;
+        broker.state().map_err(errno_status)
+    }
+
     pub fn strong_ref_count_for_node(&self, node: &ProxyHandle) -> Result<usize> {
+        #[cfg(feature = "broker")]
+        if let Some(broker) = crate::broker_driver::active() {
+            let counts = broker.node_info(node.handle()).map_err(errno_status)?;
+            return Ok(counts.0 as usize);
+        }
         let mut info = binder::binder_node_info_for_ref {
             handle: node.handle(),
             strong_count: 0,
@@ -1993,6 +2169,10 @@ pub(crate) fn selinux_available() -> bool {
 
 impl Drop for ProcessState {
     fn drop(self: &mut ProcessState) {
+        // On a broker there is no mapping.
+        if self.mmap.ptr.is_null() {
+            return;
+        }
         // SAFETY: `inner_init`'s own live mapping, unmapped once here; nothing outlives `self`.
         if let Err(e) = unsafe { rustix::mm::munmap(self.mmap.ptr, self.mmap.size) } {
             log::error!("ProcessState::drop: munmap failed: {e}");

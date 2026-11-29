@@ -12,8 +12,17 @@ use std::fmt;
 /// Result type alias for binder operations.
 pub type Result<T> = std::result::Result<T, StatusCode>;
 
+/// The host's number for an errno it may not name; one it lacks cannot disagree with the wire.
+const fn number_or(errno: Option<rustix::io::Errno>, generic: i32) -> i32 {
+    match errno {
+        Some(errno) => errno.raw_os_error(),
+        None => generic,
+    }
+}
+
 /// `(host, asm-generic)` for each errno named on Linux, Android and Apple (bionic `errno*.h`).
 const ERRNO_NUMBERING: [(i32, i32); 87] = {
+    use crate::host_errno as H;
     use rustix::io::Errno as E;
     [
         (E::PERM.raw_os_error(), 1),
@@ -58,10 +67,10 @@ const ERRNO_NUMBERING: [(i32, i32); 87] = {
         (E::LOOP.raw_os_error(), 40),
         (E::NOMSG.raw_os_error(), 42),
         (E::IDRM.raw_os_error(), 43),
-        (E::NOSTR.raw_os_error(), 60),
-        (E::NODATA.raw_os_error(), 61),
-        (E::TIME.raw_os_error(), 62),
-        (E::NOSR.raw_os_error(), 63),
+        (number_or(H::NOSTR, 60), 60),
+        (number_or(H::NODATA, 61), 61),
+        (number_or(H::TIME, 62), 62),
+        (number_or(H::NOSR, 63), 63),
         (E::REMOTE.raw_os_error(), 66),
         (E::NOLINK.raw_os_error(), 67),
         (E::PROTO.raw_os_error(), 71),
@@ -101,8 +110,8 @@ const ERRNO_NUMBERING: [(i32, i32); 87] = {
         (E::STALE.raw_os_error(), 116),
         (E::DQUOT.raw_os_error(), 122),
         (E::CANCELED.raw_os_error(), 125),
-        (E::OWNERDEAD.raw_os_error(), 130),
-        (E::NOTRECOVERABLE.raw_os_error(), 131),
+        (number_or(H::OWNERDEAD, 130), 130),
+        (number_or(H::NOTRECOVERABLE, 131), 131),
     ]
 };
 
@@ -419,7 +428,7 @@ pub(crate) fn errno_status(errno: rustix::io::Errno) -> StatusCode {
         rustix::io::Errno::PIPE => StatusCode::DeadObject,
         rustix::io::Errno::BADMSG => StatusCode::UnknownTransaction,
         rustix::io::Errno::OVERFLOW => StatusCode::BadIndex,
-        rustix::io::Errno::NODATA => StatusCode::NotEnoughData,
+        errno if Some(errno) == crate::host_errno::NODATA => StatusCode::NotEnoughData,
         rustix::io::Errno::WOULDBLOCK => StatusCode::WouldBlock,
         rustix::io::Errno::TIMEDOUT => StatusCode::TimedOut,
         rustix::io::Errno::BADF => StatusCode::BadFd,
@@ -676,8 +685,9 @@ mod tests {
         let code = errno_status(rustix::io::Errno::OVERFLOW);
         assert_eq!(code, StatusCode::BadIndex);
 
-        let code = errno_status(rustix::io::Errno::NODATA);
-        assert_eq!(code, StatusCode::NotEnoughData);
+        if let Some(no_data) = crate::host_errno::NODATA {
+            assert_eq!(errno_status(no_data), StatusCode::NotEnoughData);
+        }
 
         let code = errno_status(rustix::io::Errno::WOULDBLOCK);
         assert_eq!(code, StatusCode::WouldBlock);

@@ -27,7 +27,10 @@
 //! cargo test -p tests --features rpc --test gateway_kernel -- --ignored --nocapture
 //! ```
 
-#![cfg(all(feature = "rpc", any(target_os = "linux", target_os = "android")))]
+#![cfg(all(
+    feature = "rpc",
+    any(target_os = "linux", target_os = "android", feature = "broker")
+))]
 
 use rsbinder::{Interface, Strong};
 

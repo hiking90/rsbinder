@@ -29,7 +29,7 @@
 //! cargo test -p tests --test entry_kernel_options -- --ignored --nocapture --test-threads=1
 //! ```
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
 use rsbinder::entry::KernelEndpoint;
 use rsbinder::{StatusCode, Uri};
