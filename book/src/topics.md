@@ -671,9 +671,14 @@ waits for a slot instead.
   `NamedSubscriber` needs it for the service manager's or the registry's
   notice of the name. The publisher's process needs it to answer subscription
   calls. Over a socket a session's own threads do this, and neither is needed.
-- **Linux or Android.** The kernel must have `F_SEAL_FUTURE_WRITE` (mainline
-  5.1; the Android common kernels from 4.14), and the target must be able to
-  load a 64-bit word from a read-only mapping
+- **Linux, Android or FreeBSD.** On Linux and Android the kernel must have
+  `F_SEAL_FUTURE_WRITE` (mainline 5.1; the Android common kernels from 4.14);
+  on FreeBSD, which has no binder driver, both ends reach each other through
+  the [user-space broker](./userspace-broker.md), the kernel must have
+  capsicum (the default build has it), and every subscription is woken
+  through a socket: `Wake::Futex` is served as `Wake::Fd`, since FreeBSD has
+  no futex wait on a read-only mapping. The target must be able to load a
+  64-bit word from a read-only mapping
   (`rsbinder::fmq::shm::RoWord64::PRESENT`). Elsewhere the crate compiles and
   every constructor returns `Unsupported`.
 - **No binders or file descriptors in a value.** Neither means anything in the

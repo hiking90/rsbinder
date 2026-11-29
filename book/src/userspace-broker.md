@@ -100,10 +100,24 @@ as it does when a device is missing.
 - **A process that does not read is cut off** once about 4 MB of frames wait
   for it, where the driver would fail the calls and leave the process be.
 
-A [stream](./streaming.md)'s shared-memory ring and [topics](./topics.md) work
-on a broker where the system has the shared memory they need, which today is
-Linux and Android. On FreeBSD shared memory heaps, FMQ and topics are not
-available, with or without a broker.
+A [stream](./streaming.md)'s shared-memory ring, FMQ (`rsbinder::fmq`),
+[shared memory](./shared-memory.md) and [topics](./topics.md) work on a broker
+as on the driver: the
+broker passes the memory's file descriptor, and what goes through the memory
+afterwards does not pass the broker. That holds on Linux, Android and FreeBSD.
+FreeBSD differs from Linux in how a peer is kept from writing memory it may
+only read, and in how a topic's subscriber is woken:
+
+| | Linux and Android | FreeBSD |
+|---|---|---|
+| Memory a peer may only read | `F_SEAL_FUTURE_WRITE`, a seal on the file | the fd's capsicum rights: reading, mapping for reading, `fstat`, `fcntl`; no right can be given back |
+| A topic subscriber's wait | a futex on the topic's memory ([`Wake::Futex`](./topics.md)), or a socket | always a socket: FreeBSD has no futex wait on a read-only mapping, so `Wake::Futex` is served as `Wake::Fd` |
+| A wake that names some waiters (`EventFlag` bits) | only those wake | every waiter on the word wakes, looks again and sleeps again |
+| What a received memfd is checked for | seals, a tmpfs file, every page present | seals and size: FreeBSD answers neither `fstatfs` nor `SEEK_HOLE` for a memfd |
+
+A FreeBSD kernel built without `options CAPABILITIES` cannot make memory
+read-only for a peer, and a topic or a read-only heap is refused there
+(`Unsupported`).
 
 ## Looking inside
 
