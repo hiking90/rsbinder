@@ -253,6 +253,8 @@ tier_hermetic() {
     else
         skip "broker suite (rsb_hub --socket)" "needs unprivileged user namespaces (unshare -Urm)"
     fi
+    run "rsbinder-broker loom (a connection's queue across I/O threads, wake)" tpass env CARGO_TARGET_DIR=target/loom \
+        RUSTFLAGS="--cfg loom" cargo test -p rsbinder-broker --features broker --lib --release loom
     # CI does not run loom; a target dir of its own, since the cfg rebuilds every dependency.
     run "rsbinder-fmq loom (EventFlag, Bytes order, unsync reader)" tpass env CARGO_TARGET_DIR=target/loom \
         RUSTFLAGS="--cfg loom" cargo test -p rsbinder-fmq --lib --release loom

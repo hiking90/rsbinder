@@ -893,6 +893,7 @@ name = "rsbinder-broker"
 version = "0.14.0"
 dependencies = [
  "libc",
+ "loom",
  "rustix",
 ]
 

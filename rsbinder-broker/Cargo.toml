@@ -15,6 +15,9 @@ publish = false
 [package.metadata.docs.rs]
 all-features = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [features]
 # The broker itself. Off by default: a process that only connects to one
 # needs the frames (`wire`), not the state that routes them.
@@ -24,3 +27,11 @@ broker = ["dep:libc"]
 rustix = { workspace = true, features = ["net", "event", "process"] }
 # The peer of an accepted connection: `getpeereid` and the socket options rustix has no safe form of.
 libc = { workspace = true, optional = true }
+
+# loom is only used by the unit tests gated on `--cfg loom` (`src/server/outbox.rs`).
+# Run with (a target dir of its own: the cfg rebuilds every dependency):
+#   CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" \
+#       cargo test -p rsbinder-broker --features broker --lib --release loom
+# Without the cfg the module is not compiled.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"

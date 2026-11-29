@@ -55,10 +55,11 @@
 //!   the socket had no room for, a connection closed) wakes it through a
 //!   socket the other waits on with its connections.
 
-use std::collections::VecDeque;
+mod outbox;
+
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,6 +67,7 @@ use std::time::Duration;
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
+use self::outbox::{SendQueue, Waker};
 use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
 use crate::socket::{send, Inbox};
@@ -90,49 +92,11 @@ enum Key {
     Thread(ThreadId),
 }
 
-/// Bytes to write, and the descriptors that go with the first of them.
-struct Chunk {
-    bytes: Vec<u8>,
-    written: usize,
-    descriptors: Vec<OwnedFd>,
-}
-
-/// What is to be written to a connection, in the order the broker decided it.
-#[derive(Default)]
-struct Outbox {
-    chunks: VecDeque<Chunk>,
-    /// The bytes not yet written, those of a chunk a thread has taken out to write among them.
-    queued: usize,
-    /// A thread is writing: it goes on until `chunks` is empty or the socket has no room.
-    writing: bool,
-}
-
-impl Outbox {
-    fn queue(&mut self, bytes: Vec<u8>, descriptors: Vec<OwnedFd>) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.queued += bytes.len();
-        // Bytes with no descriptors of their own follow the last chunk's: one `sendmsg` for both.
-        if let Some(last) = self.chunks.back_mut().filter(|_| descriptors.is_empty()) {
-            last.bytes.extend_from_slice(&bytes);
-            return;
-        }
-        let written = 0;
-        self.chunks.push_back(Chunk {
-            bytes,
-            written,
-            descriptors,
-        });
-    }
-}
-
 /// What other threads leave for one I/O thread, and how they wake it.
 struct Mailbox {
     /// The end written to; the thread waits on the other.
     wake: UnixStream,
-    /// A byte is on its way and not yet read: more need not be written.
-    woken: AtomicBool,
+    waker: Waker,
     /// Connections given to the thread that it has not taken yet.
     arrived: Mutex<Vec<(Key, Arc<Link>)>>,
 }
@@ -140,19 +104,15 @@ struct Mailbox {
 impl Mailbox {
     /// Ends the thread's wait. What it is woken for is in place before this is called.
     fn wake(&self) {
-        if !self.woken.swap(true, Ordering::SeqCst) {
-            // No room is bytes unread already: the thread wakes for those.
-            let _ = (&self.wake).write(&[0]);
-        }
+        // No room is bytes unread already: the thread wakes for those.
+        self.waker.wake(|| drop((&self.wake).write(&[0])));
     }
 }
 
 /// A connection as every I/O thread sees it: where to write, and who reads.
 struct Link {
     stream: UnixStream,
-    out: Mutex<Outbox>,
-    /// The socket had no room for all of `out`: its reader waits for room.
-    blocked: AtomicBool,
+    out: SendQueue,
     /// Off the table of connections; its reader drops it at its next turn.
     closed: AtomicBool,
     /// The I/O thread that reads it.
@@ -160,56 +120,15 @@ struct Link {
 }
 
 impl Link {
-    fn out(&self) -> MutexGuard<'_, Outbox> {
-        self.out.lock().expect("broker outbox lock poisoned")
-    }
-
     /// Writes what the socket takes, for the thread whose mailbox is `from`; `false` is to close.
     fn flush(&self, from: &Arc<Mailbox>) -> bool {
-        let mut out = self.out();
-        // The thread that writes takes what was queued since, in order, before it stops.
-        if out.writing {
-            return true;
-        }
-        out.writing = true;
-        let mut alive = true;
-        let blocked = loop {
-            let Some(mut chunk) = out.chunks.pop_front() else {
-                break false;
-            };
-            // Not under the lock: queueing, which holds the broker's lock, never waits for a write.
-            drop(out);
-            let with: Vec<BorrowedFd<'_>> = chunk.descriptors.iter().map(AsFd::as_fd).collect();
-            let sent = send(&self.stream, &chunk.bytes[chunk.written..], &with, false);
-            drop(with);
-            out = self.out();
-            let Ok(sent) = sent else {
-                alive = false;
-                break false;
-            };
-            if sent > 0 {
-                // They went with the first byte, and are the peer's now.
-                chunk.descriptors.clear();
-                chunk.written += sent;
-                out.queued -= sent;
-            }
-            if chunk.written < chunk.bytes.len() {
-                // Back at the front: what was queued meanwhile is behind it.
-                out.chunks.push_front(chunk);
-                if sent == 0 {
-                    break true;
-                }
-            }
-        };
-        out.writing = false;
-        alive = alive && out.queued <= QUEUE_LIMIT;
-        let was = self.blocked.swap(blocked, Ordering::SeqCst);
-        drop(out);
+        let write = |bytes: &[u8], with: &[BorrowedFd<'_>]| send(&self.stream, bytes, with, false);
+        let flushed = self.out.flush(QUEUE_LIMIT, write);
         // Its reader is the one that waits for room, and does not know yet that it should.
-        if alive && blocked && !was && !Arc::ptr_eq(&self.owner, from) {
+        if flushed.stalled && !Arc::ptr_eq(&self.owner, from) {
             self.owner.wake();
         }
-        alive
+        flushed.alive
     }
 }
 
@@ -254,8 +173,7 @@ impl Shared {
         };
         let link = Arc::new(Link {
             stream,
-            out: Mutex::new(Outbox::default()),
-            blocked: AtomicBool::new(false),
+            out: SendQueue::new(),
             closed: AtomicBool::new(false),
             owner: Arc::clone(&owner),
         });
@@ -287,7 +205,7 @@ impl Shared {
             let Some(link) = state.links.get(&key) else {
                 continue;
             };
-            let mut outbox = link.out();
+            let mut outbox = link.out.lock();
             // Descriptors go with the first byte of their frame: a write that starts there.
             let mut frames = frames;
             if !descriptors.is_empty() {
@@ -379,7 +297,7 @@ impl Server {
         wakes.set_nonblocking(true)?;
         let mailbox = Arc::new(Mailbox {
             wake,
-            woken: AtomicBool::new(false),
+            waker: Waker::new(),
             arrived: Mutex::new(Vec::new()),
         });
         let mut mailboxes = shared
@@ -450,7 +368,7 @@ impl Server {
             if !reader.backlog {
                 events |= PollFlags::IN;
             }
-            if reader.link.blocked.load(Ordering::SeqCst) {
+            if reader.link.out.is_blocked() {
                 events |= PollFlags::OUT;
             }
             waits.push(PollFd::new(&reader.link.stream, events));
@@ -470,8 +388,8 @@ impl Server {
         drop(waits);
 
         if !ready[keys.len()].is_empty() {
-            // Cleared before the bytes are read: whoever wakes from here on writes one again.
-            self.mailbox.woken.store(false, Ordering::SeqCst);
+            // Before the bytes are read, and before the next turn looks at what was left here.
+            self.mailbox.waker.heard();
             let mut bytes = [0u8; 64];
             while matches!((&self.wakes).read(&mut bytes), Ok(read) if read == bytes.len()) {}
         }
@@ -624,6 +542,7 @@ mod tests {
     use super::*;
     use crate::socket::StreamError;
     use crate::wire::{FromBroker, Offsets, Outgoing, VERSION};
+    use std::os::fd::AsFd;
     use std::thread::JoinHandle;
 
     const TF_ACCEPT_FDS: u32 = 0x10;
@@ -966,24 +885,6 @@ mod tests {
         }
         assert!(closed, "the server kept queueing");
         assert_eq!(running.stop().connections(), 0);
-    }
-
-    #[test]
-    fn queued_bytes_share_a_write_up_to_a_frame_with_descriptors() {
-        let (_, theirs) = UnixStream::pair().expect("a pair");
-        let mut outbox = Outbox::default();
-        outbox.queue(vec![1, 2], Vec::new());
-        outbox.queue(vec![3], Vec::new());
-        assert_eq!(outbox.chunks.len(), 1);
-        outbox.queue(vec![4, 5], vec![OwnedFd::from(theirs)]);
-        outbox.queue(vec![6], Vec::new());
-        let chunks: Vec<(&[u8], usize)> = outbox
-            .chunks
-            .iter()
-            .map(|chunk| (&chunk.bytes[..], chunk.descriptors.len()))
-            .collect();
-        assert_eq!(chunks, [(&[1, 2, 3][..], 0), (&[4, 5, 6][..], 1)]);
-        assert_eq!(outbox.queued, 6);
     }
 
     /// A thread that serves calls as the library does, until one with `QUIT` as its code.
