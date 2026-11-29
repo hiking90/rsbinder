@@ -82,11 +82,14 @@ as it does when a device is missing.
   an init system does. A handle does not outlive the hub, where on a device it
   outlives a restarted service manager.
 - **A call crosses two sockets** instead of one `ioctl`. On one machine a
-  64-byte call and its reply took 19 µs against 10 µs on the driver. With one
-  I/O thread, the default, every call passes through that thread, and callers
-  at once shared about 110,000 calls a second between them, however many
-  they were. `--socket-threads 4` raised that to about 200,000 with eight
-  callers, at more CPU time a call; the driver did 480,000 there.
+  64-byte call and its reply took 17 µs against 10 µs on the driver, with no
+  other connection or with two thousand idle ones beside it. With one I/O
+  thread, the default, every call passes through that thread, and callers at
+  once shared about 150,000 calls a second between them, however many they
+  were. With eight callers `--socket-threads 2` raised that to about 240,000
+  and `4` to about 260,000, at more CPU time a call; the driver did 480,000
+  there. One caller gains nothing from more threads, and eight threads did
+  less than four on that machine of sixteen CPUs.
 - **These are not there**, and `TransportCaps` says so by leaving
   `KERNEL_KNOBS` out: freezing and freeze notifications, extended errors, the
   oneway spam report, SELinux contexts, and scheduler priority inheritance.
