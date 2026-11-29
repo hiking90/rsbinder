@@ -72,7 +72,7 @@ use self::outbox::{Closed, Post, SendQueue};
 use self::wait::{Ready, Wait, Waiter};
 use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
-use crate::socket::{send, Inbox};
+use crate::socket::{send, Inbox, StreamError};
 use crate::wire::{ToBroker, MAX_RECEIVE_LIMIT};
 
 /// The frames of one connection handled in one turn.
@@ -138,8 +138,24 @@ impl Link {
         if flushed.stalled && !Arc::ptr_eq(&self.owner, from) {
             self.owner.leave(Left::Stalled(key));
         }
+        match &flushed.failed {
+            Some(error) if peer_gone(error) => log::debug!("broker: {key:?} is gone: {error}"),
+            Some(error) => log::warn!("broker: closing {key:?}: a write failed: {error}"),
+            None if !flushed.alive => {
+                log::warn!("broker: closing {key:?}: more than {QUEUE_LIMIT} bytes wait for it");
+            }
+            None => {}
+        }
         flushed.alive
     }
+}
+
+/// An error that is the peer's end: its process or thread ended, the ordinary way it goes.
+fn peer_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// What the one lock guards: the broker, and the connections it may write to.
@@ -441,7 +457,8 @@ impl Server {
                     self.last_token += 1;
                     let token = self.last_token;
                     // One the system will not wait on is never read: it is closed instead.
-                    if self.waiter.add(link.stream.as_fd(), token).is_err() {
+                    if let Err(error) = self.waiter.add(link.stream.as_fd(), token) {
+                        log::warn!("broker: closing {key:?}: cannot wait on it: {error}");
                         work.ended.push(key);
                         continue;
                     }
@@ -491,12 +508,23 @@ impl Server {
             return;
         };
         // An error is nothing to accept now, or a system short of descriptors: the next turn tries.
-        while let Ok((stream, _)) = listener.accept() {
-            if let Ok(peer) = (self.shared.credentials)(&stream) {
-                let mut state = self.shared.state();
-                let process = state.broker.connect(peer, false);
-                self.shared
-                    .attach(&mut state, Key::Process(process), stream);
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) => {
+                    log::warn!("broker: cannot accept a connection: {error}");
+                    return;
+                }
+            };
+            match (self.shared.credentials)(&stream) {
+                Ok(peer) => {
+                    let mut state = self.shared.state();
+                    let process = state.broker.connect(peer, false);
+                    self.shared
+                        .attach(&mut state, Key::Process(process), stream);
+                }
+                Err(error) => log::warn!("broker: refusing a connection: no credentials: {error}"),
             }
         }
     }
@@ -507,8 +535,23 @@ impl Server {
             return false;
         };
         let read = readable && !reader.backlog;
-        if read && reader.inbox.fill(&reader.link.stream, false).is_err() {
-            return false;
+        if read {
+            match reader.inbox.fill(&reader.link.stream, false) {
+                Ok(_) => {}
+                // A process or thread that ended: the ordinary way a connection goes.
+                Err(StreamError::Closed) => {
+                    log::debug!("broker: {key:?} closed its connection");
+                    return false;
+                }
+                Err(StreamError::Io(error)) if peer_gone(&error) => {
+                    log::debug!("broker: {key:?} is gone: {error}");
+                    return false;
+                }
+                Err(error) => {
+                    log::warn!("broker: closing {key:?}: read failed: {error}");
+                    return false;
+                }
+            }
         }
         let mut out = Vec::new();
         let mut alive = true;
@@ -525,16 +568,21 @@ impl Server {
                     reader.backlog = false;
                     break;
                 }
-                Err(_) => {
+                Err(error) => {
+                    log::warn!("broker: closing {key:?}: {error}");
                     alive = false;
                     break;
                 }
             };
-            let Ok(frame) = ToBroker::decode(header, body) else {
-                alive = false;
-                break;
+            let frame = match ToBroker::decode(header, body) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    log::warn!("broker: closing {key:?}: a frame it cannot decode: {error}");
+                    alive = false;
+                    break;
+                }
             };
-            alive = match key {
+            let done = match key {
                 Key::Process(process) => match state.broker.process_frame(process, frame, &mut out)
                 {
                     // A thread is its connection: one that came with no descriptor is none.
@@ -543,17 +591,24 @@ impl Server {
                             // On the table before its `ThreadOk` is queued below.
                             let stream = UnixStream::from(descriptor);
                             self.shared.attach(&mut state, Key::Thread(thread), stream);
-                            true
+                            Ok(())
                         }
-                        None => false,
+                        None => Err("a thread's connection with no socket".to_owned()),
                     },
-                    Ok(None) => true,
-                    Err(_) => false,
+                    Ok(None) => Ok(()),
+                    Err(violation) => Err(violation.to_string()),
                 },
                 Key::Thread(thread) => state
                     .broker
                     .thread_frame(thread, frame, descriptors, &mut out)
-                    .is_ok(),
+                    .map_err(|violation| violation.to_string()),
+            };
+            alive = match done {
+                Ok(()) => true,
+                Err(why) => {
+                    log::warn!("broker: closing {key:?}: {why}");
+                    false
+                }
             };
             if !alive {
                 break;

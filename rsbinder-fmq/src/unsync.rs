@@ -270,7 +270,7 @@ impl<T: Element> std::fmt::Debug for UnsyncWriteTxn<'_, T> {
 /// flavor has no blocking operations in libfmq either.
 ///
 /// ```
-/// # #[cfg(any(target_os = "linux", target_os = "android"))]
+/// # #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 /// # fn main() -> Result<(), rsbinder_fmq::Error> {
 /// use rsbinder_fmq::{
 ///     AttachPolicy, UnsyncCreate, UnsyncRead, UnsyncReader, UnsyncStart, UnsyncWriter,
@@ -297,7 +297,7 @@ impl<T: Element> std::fmt::Debug for UnsyncWriteTxn<'_, T> {
 /// assert_eq!(reader.read(&mut pair)?, UnsyncRead::Done);
 /// assert_eq!(pair, [7, 8]);
 /// # Ok(()) }
-/// # #[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// # #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 /// # fn main() {}
 /// ```
 ///
@@ -374,10 +374,12 @@ impl<T: Element> UnsyncWriter<T> {
     /// Every page is allocated up front (`fallocate`), as for
     /// [`MessageQueue::create`](crate::MessageQueue::create). The writer
     /// maps the memory and only then seals the fd: `F_SEAL_GROW |
-    /// F_SEAL_SHRINK | F_SEAL_SEAL`, and `F_SEAL_FUTURE_WRITE` as well with
-    /// [`read_only_readers`](field@UnsyncCreate::read_only_readers) — that
-    /// seal refuses every writable mapping made after it, the writer's own
-    /// included, and leaves the one already made.
+    /// F_SEAL_SHRINK | F_SEAL_SEAL`. With
+    /// [`read_only_readers`](field@UnsyncCreate::read_only_readers) the fd
+    /// then goes through [`shm::share_read_only`]: `F_SEAL_FUTURE_WRITE` on
+    /// Linux and Android, capsicum rights on FreeBSD. Either refuses every
+    /// writable mapping made through the descriptor's fd after it, the
+    /// writer's own included, and leaves the one already made.
     ///
     /// `capacity` must be at least 2, since one write is at most
     /// `capacity - 1` elements, and `capacity * size_of::<T>()` at most
@@ -386,12 +388,13 @@ impl<T: Element> UnsyncWriter<T> {
     /// # Errors
     ///
     /// [`Error::Unsupported`] comes first, whatever the arguments are, on a
-    /// target that cannot run a queue: one that is not Linux or Android, or
-    /// has no 64-bit atomics. On the other targets: [`Error::BadValue`] for
-    /// a zero-sized `T` or a `capacity` outside the bounds above;
-    /// [`Error::Unsupported`] when `read_only_readers` is set and the kernel
-    /// has no `F_SEAL_FUTURE_WRITE` (it answers `EINVAL`; mainline Linux has
-    /// the seal from 5.1, the Android common kernels from 4.14);
+    /// target that cannot run a queue: one that is not Linux, Android or
+    /// FreeBSD, or has no 64-bit atomics. On the other targets:
+    /// [`Error::BadValue`] for a zero-sized `T` or a `capacity` outside the
+    /// bounds above; [`Error::Unsupported`] when `read_only_readers` is set
+    /// and the kernel cannot give it (no `F_SEAL_FUTURE_WRITE`: mainline
+    /// Linux has the seal from 5.1, the Android common kernels from 4.14; a
+    /// FreeBSD kernel without `options CAPABILITIES`);
     /// [`Error::Os`] when creating, allocating, mapping or sealing the memfd
     /// fails otherwise.
     pub fn create(capacity: usize, options: &UnsyncCreate) -> Result<Self> {
@@ -401,7 +404,7 @@ impl<T: Element> UnsyncWriter<T> {
             return Err(Error::BadValue("capacity below two"));
         }
         let (grantors, total) = default_layout(data_bytes, false);
-        let desc = Descriptor {
+        let mut desc = Descriptor {
             fds: vec![allocate_shared(total)?],
             ints: Vec::new(),
             grantors,
@@ -411,14 +414,13 @@ impl<T: Element> UnsyncWriter<T> {
         let end = map_counter(&desc, desc.grantors[Descriptor::WRITE_REGION_END])?;
         let write = map_counter(&desc, desc.grantors[Descriptor::WRITE_COUNTER])?;
         let ring = map_ring(&desc, desc.grantors[Descriptor::DATA])?;
-        // After the mappings: `FUTURE_WRITE` refuses every writable mapping made from here on.
-        let mut seals = Seals::GROW | Seals::SHRINK | Seals::SEAL;
+        // After the mappings: the read-only fd refuses every writable mapping made from here on.
+        let seals = Seals::GROW | Seals::SHRINK | Seals::SEAL;
         if options.read_only_readers {
-            seals |= Seals::FUTURE_WRITE;
-        }
-        match shm::add_seals(desc.fds[0].as_fd(), seals) {
-            Err(e) if shm::seal_unsupported(seals, &e) => return Err(Error::Unsupported),
-            other => other?,
+            let fd = desc.fds.swap_remove(0);
+            desc.fds.push(shm::share_read_only(fd, seals)?);
+        } else {
+            shm::add_seals(desc.fds[0].as_fd(), seals)?;
         }
         let shape = Shape {
             bytes: data_bytes,
@@ -659,7 +661,7 @@ fn map_counter_ro(desc: &Descriptor, g: Grantor) -> Result<Word<RoWord64>> {
 ///
 /// The reader maps both counters and the ring `PROT_READ`, whether or not
 /// the fd would allow more, and reaches them through
-/// `shm::RoWord64` and [`RoBytes`](shm::RoBytes), which have no method that
+/// `shm::RoWord64` and [`RoBytes`], which have no method that
 /// stores. A reader cannot disturb the queue.
 /// [`attach`](Self::attach) stores nothing either, where libfmq's
 /// constructor resets the shared counters by default.
@@ -752,7 +754,7 @@ impl<T: Element> UnsyncReader<T> {
     /// # Errors
     ///
     /// [`Error::Unsupported`] comes first, whatever `desc` and `policy`
-    /// hold: on a target that is not Linux or Android, has no 64-bit
+    /// hold: on a target that is not Linux, Android or FreeBSD, has no 64-bit
     /// atomics, or has `shm::RoWord64::PRESENT` false. On the other targets:
     /// [`Error::InvalidDescriptor`] for a descriptor the checks or `policy`
     /// refuse,

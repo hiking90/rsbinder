@@ -29,7 +29,8 @@ use crate::aidl::Pool::Pool;
 use crate::aidl::SubscribeRequest::SubscribeRequest;
 use crate::aidl::TopicEndpoint::TopicEndpoint;
 use crate::connect::Token;
-use crate::layout::{self, ControlView, CLOSED, HEADER_OFFSET, MIN_RING, NO_FUTURE_WRITE, VERSION};
+use crate::layout::NO_FUTURE_WRITE;
+use crate::layout::{self, ControlView, CLOSED, HEADER_OFFSET, MIN_RING, VERSION};
 use crate::pool::GenerationLoads;
 use crate::publish::PoolSpec;
 use crate::{
@@ -55,17 +56,8 @@ pub(crate) fn alone(name: &str) -> bool {
 }
 
 /// This process's memfds: the fds open on one, and the mappings of one.
-pub(crate) fn memfds() -> (usize, usize) {
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|target| target.to_string_lossy().starts_with("/memfd:"))
-        .count();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    (
-        fds,
-        maps.lines().filter(|line| line.contains("/memfd:")).count(),
-    )
+fn memfds() -> (usize, usize) {
+    crate::test_process::memfds(std::process::id()).unwrap()
 }
 
 fn events<T: Payload + 'static>() -> PublisherBuilder<T, EventTopic> {
@@ -88,6 +80,10 @@ fn sealed(size: u64, words: &[(u64, &[u8; 4])], seals: Seals) -> OwnedFd {
         file.write_at(*word, *at).unwrap();
     }
     let fd = OwnedFd::from(file);
+    // A write seal, as the library hands memory on: `F_SEAL_FUTURE_WRITE` or capsicum rights.
+    if seals.contains(Seals::FUTURE_WRITE) {
+        return shm::share_read_only(fd, seals.difference(Seals::FUTURE_WRITE)).unwrap();
+    }
     shm::add_seals(fd.as_fd(), seals).unwrap();
     fd
 }
@@ -108,14 +104,15 @@ fn control(magic: &[u8; 4], version: u32, pins: u32, size: u64) -> OwnedFd {
 
 /// A request as `SubscriberBuilder::subscribe` makes it, with `control` and `token` given.
 fn request(control: OwnedFd, token: SIBinder) -> SubscribeRequest {
+    let (wake, wake_fd) = crate::connect::wake_for_test();
     SubscribeRequest {
         version: VERSION as i32,
         r#type: Bytes::type_name().to_owned(),
         token: Some(token),
         control: Some(ParcelFileDescriptor::from(control)),
         pins: 0,
-        wake: WAKE_FUTEX,
-        wakeFd: None,
+        wake,
+        wakeFd: wake_fd,
         flags: 0,
     }
 }
@@ -787,7 +784,10 @@ fn a_request_with_a_wake_fd_the_publisher_cannot_use_is_refused() {
         .unwrap();
         Some(theirs)
     };
-    let cases: [(i32, Wakes, bool, &str); 5] = [
+    // A subscriber here could sleep on the topic's read-only memory only where `RO_WAIT` holds.
+    let futex = shm::RO_WAIT;
+    let cases: [(i32, Wakes, bool, &str); 6] = [
+        (WAKE_FUTEX, none, futex, "a futex wake"),
         (WAKE_FUTEX, socket, false, "a socket for a futex wake"),
         (WAKE_FD, none, false, "no socket for an fd wake"),
         (WAKE_FD, pipe, false, "a pipe"),
@@ -809,7 +809,7 @@ fn a_request_with_a_wake_fd_the_publisher_cannot_use_is_refused() {
             false => assert_eq!(code(answered), StatusCode::BadValue, "{why}"),
         }
     }
-    assert_eq!(publisher.subscriber_count(), 1);
+    assert_eq!(publisher.subscriber_count(), 1 + usize::from(futex));
 
     // The publisher bounds the send buffer of a socket the subscriber made large.
     let (theirs, _polled) = crate::wake::pair().unwrap();
@@ -1216,10 +1216,25 @@ fn an_rpc_binder_of_a_session_with_no_incoming_connection_is_refused() {
 
     let publisher = events::<Bytes>().build().unwrap();
     let name = format!("rsbinder-topic-rpc-{}", std::process::id());
-    let server = RpcServer::setup_unix_server_abstract(name.as_bytes()).unwrap();
+    // An abstract socket where Linux has them; elsewhere a path, removed once the client is in
+    // (the server runs on a thread that never ends, so it never removes it itself).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (server, session) = (
+        RpcServer::setup_unix_server_abstract(name.as_bytes()).unwrap(),
+        || RpcSession::setup_unix_client_abstract(name.as_bytes()),
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (server, session) = {
+        let path = std::env::temp_dir().join(&name);
+        (RpcServer::setup_unix_server(&path).unwrap(), move || {
+            let session = RpcSession::setup_unix_client(&path);
+            let _ = std::fs::remove_file(&path);
+            session
+        })
+    };
     server.set_root(publisher.as_binder()).unwrap();
     std::thread::spawn(move || server.run());
-    let session = RpcSession::setup_unix_client_abstract(name.as_bytes()).unwrap();
+    let session = session().unwrap();
     let topic = session.get_root().unwrap();
     assert!(topic.is_remote() && topic.as_proxy().is_none());
     let refused = subscribe::<Bytes>(&topic, Start::Next);

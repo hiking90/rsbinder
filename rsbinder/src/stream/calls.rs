@@ -3150,7 +3150,10 @@ mod tests {
     }
 
     /// A live session with nowhere to take callbacks is refused by `Sink::open`'s own gate.
-    #[cfg(all(feature = "rpc", any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        feature = "rpc",
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     #[test]
     fn a_live_session_with_no_callbacks_refuses_a_sink() {
         use crate::rpc::transport::UnixTransport;

@@ -36,7 +36,7 @@
 //!   or `TryFrom<Descriptor>`).
 //!
 //! ```no_run
-//! # #[cfg(any(target_os = "linux", target_os = "android"))]
+//! # #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use rsbinder::fmq::{AttachPolicy, Descriptor, MQDescriptor, MessageQueue, SynchronizedReadWrite};
 //!
@@ -49,7 +49,7 @@
 //! let policy = AttachPolicy::new(4096).require_event_flag(true);
 //! let reader = MessageQueue::<u8>::attach(&desc, &policy)?;
 //! # let _ = reader; Ok(()) }
-//! # #[cfg(not(any(target_os = "linux", target_os = "android")))]
+//! # #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 //! # fn main() {}
 //! ```
 //!
@@ -241,8 +241,11 @@ mod convert {
         }
     }
 
-    // `MessageQueue::create` is `Unsupported` off Linux/Android.
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    // `MessageQueue::create` is `Unsupported` off Linux, Android and FreeBSD.
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     mod tests {
         use super::*;
         use rsbinder_fmq::MessageQueue;

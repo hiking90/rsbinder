@@ -52,6 +52,25 @@ impl Token {
     }
 }
 
+/// The `wake` and `wakeFd` of a request a test makes by hand: the futex where a subscriber can
+/// sleep on it, else a socket whose other end stays open for the test's life (leaked).
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+pub(crate) fn wake_for_test() -> (i32, Option<rsbinder::ParcelFileDescriptor>) {
+    use crate::aidl::ITopic::{WAKE_FD, WAKE_FUTEX};
+    if rsbinder::fmq::shm::RO_WAIT {
+        return (WAKE_FUTEX, None);
+    }
+    let (publisher, subscriber) = crate::wake::pair().expect("a socket pair");
+    std::mem::forget(subscriber);
+    (
+        WAKE_FD,
+        Some(rsbinder::ParcelFileDescriptor::new(publisher)),
+    )
+}
+
 thread_local! {
     /// The address of the request this thread subscribes with, while it does; 0 for none.
     static ASKING: Cell<usize> = const { Cell::new(0) };
@@ -95,7 +114,7 @@ pub(crate) fn status_of(error: rsbinder::fmq::Error) -> Status {
     match error {
         rsbinder::fmq::Error::Unsupported => Status::from((
             ExceptionCode::UnsupportedOperation,
-            "topics need Linux or Android with F_SEAL_FUTURE_WRITE",
+            "topics need Linux or Android with F_SEAL_FUTURE_WRITE, or FreeBSD with capsicum",
         )),
         other => Status::from(StatusCode::from(other)),
     }

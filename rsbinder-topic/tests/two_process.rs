@@ -23,12 +23,14 @@
 //! Either way the publisher added the subscription and holds the control page mapped; the
 //! subscriber, still alive, closed it and told the publisher, which takes the subscription out.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 
 mod common;
+#[path = "../src/test_process.rs"]
+mod test_process;
 
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
@@ -44,16 +46,7 @@ use rsbinder_topic::{
 
 /// This process's memfds: the fds open on one, and the mappings of one.
 fn memfds() -> (usize, usize) {
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|target| target.to_string_lossy().starts_with("/memfd:"))
-        .count();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    (
-        fds,
-        maps.lines().filter(|line| line.contains("/memfd:")).count(),
-    )
+    test_process::memfds(std::process::id()).unwrap()
 }
 
 fn publish(tag: &str) -> (String, Publisher<Bytes>) {
@@ -310,15 +303,23 @@ fn a_reply_the_subscriber_refuses_leaves_its_page_closed() {
     assert_eq!(publisher.subscriber_count(), 0);
 }
 
-/// Whether the binder driver is the Rust one: its module is loaded.
+/// Whether this process speaks binder through the user-space broker: its driver is a socket.
+fn on_broker() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let driver = rsbinder::ProcessState::as_self().driver_name().to_owned();
+    std::fs::metadata(driver).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+/// Whether the binder driver is the Rust one: its module is loaded, and this process is on it.
 fn rust_binder() -> bool {
-    std::path::Path::new("/sys/module/rust_binder").exists()
+    std::path::Path::new("/sys/module/rust_binder").exists() && !on_broker()
 }
 
 /// A reply with fds the subscriber has no numbers for: the C driver fails it; the Rust one hangs.
 #[test]
 #[ignore = "needs a binder device and rsb_hub"]
 fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
+    init();
     if rust_binder() {
         // The Rust driver drops a reply whose fds cannot be installed; the caller never returns.
         eprintln!("skipped: the Rust binder driver leaves the caller of a failed reply waiting");
@@ -327,8 +328,15 @@ fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
     let (name, publisher) = publish("nofile");
     let before = memfds();
     let peer = Peer::spawn("nofile", &name);
-    // The C driver's `BR_FAILED_REPLY`: no fd number for the topic memory, and no errno.
-    assert_eq!(peer.says(), "failed: FailedTransaction");
+    // The C driver's `BR_FAILED_REPLY`; on a broker the read of the reply's descriptors, `EMFILE`.
+    let failed = peer.says();
+    let expected = if on_broker() {
+        "failed: Errno(-24)"
+    } else {
+        "failed: FailedTransaction"
+    };
+    assert_eq!(failed, expected);
+    assert_eq!(peer.says(), "next call: answered");
     // The subscriber closed the page and told the publisher, which takes it out with no commit.
     eventually("the notice to unmap the page", || memfds() == before);
     assert_eq!(publisher.subscriber_count(), 0);
@@ -612,7 +620,9 @@ fn fd_subscribers_of_two_publishers_wait_on_one_thread_and_learn_of_a_death() {
 }
 
 /// AC-15.2.41: receives after dropped `recv_async`s get each record, then `PublisherDied`.
-#[cfg(feature = "tokio")]
+/// The futex wake's wait threads, on a runtime with no IO driver: Linux and Android alone have
+/// that wake, and FreeBSD serves the default as `Wake::Fd`, which waits on the reactor.
+#[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
 #[test]
 #[ignore = "needs a binder device and rsb_hub"]
 fn a_receive_after_a_dropped_async_receive_learns_that_the_publisher_died() {
@@ -752,7 +762,12 @@ fn child() {
     let Some(role) = std::env::var_os(ROLE) else {
         return;
     };
-    init();
+    // `nofile` counts its fds: no pool thread, which on a broker holds a connection of its own.
+    if role == "nofile" {
+        rsbinder::ProcessState::init_default().expect("a binder device");
+    } else {
+        init();
+    }
     let name = std::env::var(NAME).unwrap();
     match role.to_str().unwrap() {
         "subscribe" => {
@@ -789,7 +804,8 @@ fn child() {
             use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
             let topic = hub::check_service(&name).unwrap();
             let (_read_end, write_end) = rustix::pipe::pipe().unwrap();
-            // One page, filled before the call: the dump waits whatever its size.
+            // One page, filled before the call (elsewhere the writes fill the pipe's own size).
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             rustix::pipe::fcntl_setpipe_size(&write_end, 4096).unwrap();
             let blocking = fcntl_getfl(&write_end).unwrap();
             fcntl_setfl(&write_end, blocking | OFlags::NONBLOCK).unwrap();
@@ -872,16 +888,27 @@ fn child() {
         }
         "nofile" => {
             let topic = hub::check_service(&name).unwrap();
-            // Two free fds: the control page and the parcel's copy; the reply's needs a third.
+            // Free: the control page, its parcel copy, and a socket wake's four; the reply's fails.
+            let wake_fds = if rsbinder::fmq::shm::RO_WAIT { 0 } else { 4 };
             let lowest = File::open("/dev/null").unwrap().as_raw_fd();
             let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
             let lowered = rustix::process::Rlimit {
-                current: Some(lowest as u64 + 2),
+                current: Some(lowest as u64 + 2 + wake_fds),
                 maximum: limit.maximum,
             };
             rustix::process::setrlimit(rustix::process::Resource::Nofile, lowered).unwrap();
             let refused = Subscriber::<Bytes>::builder().subscribe(&topic);
             say(&format!("failed: {}", verdict(refused)));
+            // The thread that could not take the reply goes on calling (a broker's links anew).
+            let again = hub::check_service(&name);
+            say(&format!(
+                "next call: {}",
+                if again.is_some() {
+                    "answered"
+                } else {
+                    "failed"
+                }
+            ));
             wait_for_eof();
         }
         "small-ring" => {
@@ -953,9 +980,8 @@ fn control_page() -> OwnedFd {
     file.write_at(b"RSTC", 0).unwrap();
     file.write_at(&LAYOUT.to_ne_bytes(), 4).unwrap();
     let fd = OwnedFd::from(file);
-    let seals = Seals::GROW | Seals::SHRINK | Seals::FUTURE_WRITE | Seals::SEAL;
-    shm::add_seals(fd.as_fd(), seals).unwrap();
-    fd
+    // Read-only for the publisher as the crate hands it over (a seal, or FreeBSD's fd rights).
+    shm::share_read_only(fd, Seals::GROW | Seals::SHRINK | Seals::SEAL).unwrap()
 }
 
 /// A payload of another name.

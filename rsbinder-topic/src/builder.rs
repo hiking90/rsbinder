@@ -226,7 +226,7 @@ impl<T: Payload + 'static, K> PublisherBuilder<T, K> {
     ///
     /// A record is at most half the ring, its payload at most `ring_bytes / 2`, rounded down to a
     /// multiple of 8, less 8 bytes; a value encoded past that fails to publish with
-    /// [`PublishError::TooLarge`](crate::PublishError::TooLarge). The ring is one memfd the
+    /// [`PublishError::TooLarge`]. The ring is one memfd the
     /// publisher allocates up front and every subscriber maps, so it is charged once, to the
     /// publisher, however many subscribers there are. A value lent from the pool
     /// ([`lend`](Self::lend)) goes into a slot, and its ring record is 24 bytes whatever its size,
@@ -335,7 +335,7 @@ impl<T: Payload + 'static, K> PublisherBuilder<T, K> {
     }
 
     /// Loans held at once and not yet published, past which a loan is refused with
-    /// [`PublishError::TooManyLoans`](crate::PublishError::TooManyLoans). Default 1; 0 counts as
+    /// [`PublishError::TooManyLoans`]. Default 1; 0 counts as
     /// 1. Only with [`lend`](Self::lend): without it the last call refuses the topic.
     pub fn max_loans(mut self, max: usize) -> Self {
         self.max_loans = Some(max);
@@ -549,9 +549,10 @@ impl<T: Payload + 'static> PublisherBuilder<T, EventTopic> {
     ///
     /// `EX_ILLEGAL_ARGUMENT` when the ring is outside 4 KiB to 1 GiB, the pool is larger than
     /// 4 GiB, or a setting of the pool was given without [`lend`](Self::lend); the status's
-    /// message names the check that failed. `EX_UNSUPPORTED_OPERATION` off Linux and Android, on
-    /// a target where a 64-bit word of a read-only mapping cannot be loaded, and on a kernel
-    /// without `F_SEAL_FUTURE_WRITE`. The status code of the OS error when the memory cannot be
+    /// message names the check that failed. `EX_UNSUPPORTED_OPERATION` off Linux, Android and
+    /// FreeBSD, on a target where a 64-bit word of a read-only mapping cannot be loaded, on a
+    /// Linux kernel without `F_SEAL_FUTURE_WRITE`, and on a FreeBSD kernel without capsicum.
+    /// The status code of the OS error when the memory cannot be
     /// made (`NoMemory` for `ENOMEM`).
     pub fn build(self) -> BinderResult<Publisher<T>> {
         Publisher::from_spec(&self.event_spec()?)
@@ -675,9 +676,10 @@ impl<T: Payload> SubscriberBuilder<T> {
         self
     }
 
-    /// How the publisher wakes this subscriber. Default [`Wake::Futex`].
+    /// How the publisher wakes this subscriber. Default [`Wake::Futex`], which FreeBSD serves as
+    /// [`Wake::Fd`] (see there).
     pub fn wake(mut self, wake: Wake) -> Self {
-        self.settings.wake = wake;
+        self.settings.wake = wake.on_this_system();
         self
     }
 
@@ -743,8 +745,8 @@ impl<T: Payload> SubscriberBuilder<T> {
     /// (`TransportCaps::CALLBACKS`: one the publisher can call on, whichever end opened it), which
     /// the publisher could not tell of an eviction, `DeadObject` for one of a session that has
     /// ended, what the parcel answers to the fds of a session that passes none,
-    /// `EX_UNSUPPORTED_OPERATION` where topics cannot work (off Linux and Android, or on a kernel
-    /// without `F_SEAL_FUTURE_WRITE`),
+    /// `EX_UNSUPPORTED_OPERATION` where topics cannot work (off Linux, Android and FreeBSD, on a
+    /// Linux kernel without `F_SEAL_FUTURE_WRITE`, or on a FreeBSD kernel without capsicum),
     /// [`ITopic::ERROR_VERSION`](crate::aidl::ITopic::ERROR_VERSION) for a publisher of another
     /// layout version, and `BadValue` for a reply it cannot use: a `topicKind` of no
     /// [`TopicKind`], topic memory that is not a sealed memfd of the expected layout, a ring

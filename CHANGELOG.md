@@ -221,6 +221,19 @@ peers; peers of either release still subscribe to each other.
 
 ### Added
 
+- FreeBSD: shared memory heaps (`MemoryHeapBase`, `SharedMemory`, large
+  blobs), FMQ, a stream's ring and topics, over the broker below (plan 22).
+  `rsbinder_fmq::shm` makes memfds and waits on a shared word with
+  `_umtx_op`. FreeBSD has no `F_SEAL_FUTURE_WRITE`: memory a peer may only
+  read reaches it as an fd whose capsicum rights allow reading alone
+  (`shm::share_read_only`, `shm::write_refused`), which a duplicate keeps and
+  nothing gives back. FreeBSD has no futex wait on a read-only mapping
+  either (`shm::RO_WAIT`), so a topic's subscriber there is always woken
+  through a socket: `Wake::Futex` is served as `Wake::Fd`, and a publisher
+  there refuses a `WAKE_FUTEX` request. A wake names no waiters on FreeBSD:
+  every waiter on the word wakes and looks again. New in `rsbinder_fmq::shm`:
+  `SUPPORTED`, `RO_WAIT`, `KERNEL_SEALS`, `share_read_only`,
+  `write_refused`; `shared_memory::is_supported()` is `true` on FreeBSD.
 - **Experimental:** feature `broker` (off by default, plan 21). On a system
   without the binder driver, `ProcessState::init` on the path of a Unix
   socket connects to a user-space broker (`rsbinder-broker`, unpublished)
@@ -232,8 +245,7 @@ peers; peers of either release still subscribe to each other.
   rsbinder's own path: Android's libbinder cannot connect to a broker.
   Not there: freezing, extended errors, the oneway spam report, SELinux
   contexts and priority inheritance, which `TransportCaps` reports by
-  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1, where
-  the shared-memory heap, FMQ and topics are not available as before.
+  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1.
   - `rsb_hub --socket[=PATH]` (rsbinder-tools feature `broker`) runs the
     broker on a thread of the service manager and serves on the socket in
     place of a binder device; `--socket-mode`, `--socket-owner` and
@@ -249,6 +261,11 @@ peers; peers of either release still subscribe to each other.
   - A stream's ring and a topic are set up on a broker as on the kernel
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
+  - A thread that has no file descriptor numbers for a frame's descriptors
+    loses its connection: the call fails with `EMFILE`, the broker takes it
+    as the thread's end, and the thread's next call connects anew, where the
+    driver fails only that delivery. The hub logs at `warn` why the broker
+    closed a connection when the process or thread did not end it.
   - `ProcessState::broker_state` is what the broker holds, as text: its
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this
@@ -479,6 +496,14 @@ peers; peers of either release still subscribe to each other.
 
 ### Fixed
 
+- A topic `Wake::Fd` subscriber's `recv_async` registers a duplicate of the
+  fd `Wait::wait_fd` returns with the runtime's reactor, so an event loop may
+  register `wait_fd` with that same runtime. On Linux that registration, or
+  `recv_async` after it, failed with `EEXIST`
+  (`RecvError::Runtime(AlreadyExists)`); on FreeBSD the two shared one
+  kqueue registration, and `recv_async` slept through commits while the
+  caller's lived or after it was dropped. The subscriber holds one more file
+  descriptor from its first `recv_async` on.
 - A stream or topic `*_async` wait made as soon as the last one ended takes the
   thread that ran that wait. The thread was not counted as free until it had
   told its caller, so waits made one after another could hold two or three

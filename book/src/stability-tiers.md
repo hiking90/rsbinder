@@ -162,7 +162,8 @@ tweaks; wire formats are already locked.
   seal and map through it as well. It is listed apart from the queue
   because its tier is its own: there is no wire or layout here to be faithful
   to — the module wraps system calls — so what Provisional covers is the Rust
-  signatures. memfd, seals and futex are Linux and Android. `Mapping` needs
+  signatures. memfd, seals and futex are Linux, Android and FreeBSD (where
+  `share_read_only` limits capsicum rights and `RO_WAIT` is `false`). `Mapping` needs
   only `mmap`, so it works on macOS too (on WASI `Mapping::map` returns
   `Unsupported`), and `Bytes` only atomics. `RoWord64` exists on the 64-bit
   architectures, on 32-bit x86 with SSE2 and on 32-bit ARM with 64-bit

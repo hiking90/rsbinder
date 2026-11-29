@@ -143,7 +143,11 @@ impl<'a, M: Trust> Sample<'a, M> {
     }
 
     /// Whether the value lies in a slot of the pool, for tests of where samples come from.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn is_loaned(&self) -> bool {
         matches!(self.source, Source::Slot { .. })
     }
@@ -155,7 +159,7 @@ impl Sample<'_, Untrusted> {
     /// The slice borrows the sample mutably, so [`copy_to`](Self::copy_to) and
     /// [`to_owned`](Self::to_owned), which read the slot another way, wait until it is gone. A
     /// subscriber that vouches for its publisher once, rather than at each call, is
-    /// [`Trusted`](crate::Trusted), whose samples deref to the slice.
+    /// [`Trusted`], whose samples deref to the slice.
     ///
     /// # Safety
     ///

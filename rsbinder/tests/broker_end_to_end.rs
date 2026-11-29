@@ -50,6 +50,9 @@ const TX_COUNT: TransactionCode = FIRST_CALL_TRANSACTION + 3;
 const TX_PIPES: TransactionCode = FIRST_CALL_TRANSACTION + 4;
 /// A binder made for this reply out, held by nothing here but the reply's parcel.
 const TX_MAKE: TransactionCode = FIRST_CALL_TRANSACTION + 5;
+/// The fd of a read-only heap that holds [`HEAP_TEXT`] out.
+const TX_HEAP: TransactionCode = FIRST_CALL_TRANSACTION + 6;
+const HEAP_TEXT: &[u8] = b"read-only through the broker";
 
 /// The object both sides have: the manager's answers the client, the client's the call back.
 struct Echo {
@@ -90,6 +93,12 @@ impl Remotable for Echo {
             }
             TX_COUNT => reply.write(&self.count.load(Ordering::SeqCst)),
             TX_MAKE => reply.write(&object("made")),
+            TX_HEAP => {
+                use rsbinder::shared_memory::{MemoryHeapBase, FLAG_READ_ONLY};
+                let heap = MemoryHeapBase::new(4096, FLAG_READ_ONLY)?;
+                heap.write_at(0, HEAP_TEXT)?;
+                reply.write(&heap.to_parcel_fd()?)
+            }
             TX_PIPES => {
                 let mut theirs: ParcelFileDescriptor = reader.read()?;
                 theirs
@@ -252,6 +261,26 @@ fn client(path: &Path) {
         read.read_to_string(&mut into).expect("what it wrote");
         theirs.read_to_string(&mut from).expect("what it sent");
         assert_eq!((into.as_str(), from.as_str()), ("into yours", "from mine"));
+    }
+
+    // A read-only heap's fd, through the broker, is still refused a writable mapping here.
+    if rsbinder::shared_memory::is_supported() {
+        use rsbinder::shared_memory::{MappedHeap, FLAG_READ_ONLY};
+        use std::os::fd::{AsFd, OwnedFd};
+        let data = proxy.prepare_transact(true).expect("a parcel");
+        let mut reply = proxy
+            .submit_transact(TX_HEAP, &data, 0)
+            .expect("a call that sends a heap")
+            .expect("its reply");
+        let fd = OwnedFd::from(reply.read::<ParcelFileDescriptor>().expect("the heap's fd"));
+        assert!(rsbinder::fmq::shm::write_refused(fd.as_fd()));
+        let size = rustix::param::page_size();
+        let writable = MappedHeap::from_fd(fd.try_clone().expect("a dup"), size, 0, 0);
+        assert!(writable.is_err(), "a writable mapping of a read-only heap");
+        let heap = MappedHeap::from_fd_strict(fd, size, 0, FLAG_READ_ONLY).expect("read-only");
+        let mut got = vec![0u8; HEAP_TEXT.len()];
+        heap.read_at(0, &mut got).expect("a read");
+        assert_eq!(got, HEAP_TEXT);
     }
 
     // Many calls, larger than one read of the socket.

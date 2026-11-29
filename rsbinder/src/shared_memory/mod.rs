@@ -31,7 +31,7 @@
 //! [`ParcelFileDescriptor`] does.
 //!
 //! Targets without a backing store (anything other than Linux,
-//! Android, macOS) compile the whole trait surface, but every
+//! Android, FreeBSD, macOS) compile the whole trait surface, but every
 //! `MemoryHeapBase` constructor returns
 //! `Err(StatusCode::InvalidOperation)`; the receiver side
 //! (`MappedHeap::from_fd`) still maps a received fd. Check
@@ -52,6 +52,7 @@
 //! | target | create | size guard |
 //! |---|---|---|
 //! | linux / android | `memfd_create(MFD_CLOEXEC \| MFD_ALLOW_SEALING)` | `F_SEAL_GROW \| F_SEAL_SHRINK` (+`F_SEAL_FUTURE_WRITE` for read-only, +`F_SEAL_SEAL` unless [`FLAG_MEMFD_ALLOW_SEALING`]) — the AOSP `MemoryHeapBase::FORCE_MEMFD` path |
+//! | freebsd | `memfd_create(MFD_CLOEXEC \| MFD_ALLOW_SEALING)`, two fds: the owner's, and a duplicate whose capsicum rights allow only reading, mapping for reading, `fstat` and `fcntl` (`rsbinder_fmq::shm::share_read_only`), exported for read-only | `F_SEAL_GROW \| F_SEAL_SHRINK` (+`F_SEAL_SEAL` unless [`FLAG_MEMFD_ALLOW_SEALING`]). FreeBSD has no `F_SEAL_FUTURE_WRITE`: the read-only fd refuses `PROT_WRITE` mappings, `mprotect` upgrades and writes, in every duplicate of it, and the rights cannot be given back. A read-only region `Parcel::write_blob` fills with `pwrite(2)` gets `F_SEAL_WRITE` too, which no fd escapes |
 //! | macos | `shm_open` + immediate `shm_unlink` (two fds: `O_RDWR` for the owner, `O_RDONLY` to export) | kernel-inherent: a POSIX shm object accepts exactly **one** `ftruncate` (≡ `F_SEAL_GROW \| F_SEAL_SHRINK`), and an `O_RDONLY` fd refuses `PROT_WRITE` mappings and `mprotect` upgrades (≡ `F_SEAL_FUTURE_WRITE`). See plan 4-7b |
 //! | other | no backing store — every [`MemoryHeapBase`] constructor returns `InvalidOperation`, and [`is_supported`] is `false`. The receiver side is not all gone: see [`MappedHeap::from_fd`] | — |
 //!
@@ -64,10 +65,13 @@
 //! `seals()` reports).
 //!
 //! `seals()` reports the **effective protections** of the fd a heap
-//! exports as `SEAL_*` bits: `F_GET_SEALS` on Linux/Android, synthesized
-//! from the kernel semantics above on macOS (`SEAL_SHRINK | SEAL_GROW`,
-//! plus `SEAL_FUTURE_WRITE` when the exported fd is read-only; never
-//! `SEAL_SEAL`). On macOS only a POSIX shm object qualifies: it has no
+//! exports as `SEAL_*` bits: `F_GET_SEALS` on Linux/Android; on FreeBSD
+//! `F_GET_SEALS` plus `SEAL_FUTURE_WRITE` when the fd's rights refuse a
+//! writable mapping; synthesized from the kernel semantics above on macOS
+//! (`SEAL_SHRINK | SEAL_GROW`, plus `SEAL_FUTURE_WRITE` when the exported
+//! fd is read-only; never `SEAL_SEAL`). As on macOS, a FreeBSD heap's
+//! `seal_future_write` limits the fds exported after it, not one handed
+//! out before. On macOS only a POSIX shm object qualifies: it has no
 //! vnode, so `st_mode` carries no `S_IFMT` bits. A regular file (resizable
 //! by any holder) yields `None`, matching `F_GET_SEALS` failing on
 //! non-memfd fds on Linux.

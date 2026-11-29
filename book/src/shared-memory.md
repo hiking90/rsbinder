@@ -7,8 +7,8 @@ copy per call, Android services share **memory** instead: the buffer is an
 anonymous shared region, only its file descriptor crosses the binder, and
 both processes map the same pages.
 
-rsbinder's `shared_memory` module provides that pattern on Linux, Android
-**and macOS**, wire-compatible with Android's own types:
+rsbinder's `shared_memory` module provides that pattern on Linux, Android,
+**FreeBSD and macOS**, wire-compatible with Android's own types:
 
 | rsbinder | Android equivalent | on the wire |
 |---|---|---|
@@ -28,6 +28,9 @@ this page walks through it.
 A shared region is a file descriptor, so it travels wherever an fd can:
 
 * **Kernel binder** (Linux with binderfs, Android) — always.
+* **The user-space broker** ([Without a Binder Driver](./userspace-broker.md),
+  FreeBSD or Linux without a device) — always, as on the driver; how a
+  read-only region is kept read-only on FreeBSD is in that chapter.
 * **Unix-socket RPC** — when both sides opt into fd passing
   (`FileDescriptorTransportMode::Unix`, see below).
 * **TCP / vsock / TLS RPC** — never through the entry API, which refuses

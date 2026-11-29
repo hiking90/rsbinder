@@ -790,10 +790,11 @@ const RING_OVER_RPC: crate::TransportCaps = crate::TransportCaps::SAME_HOST
     .union(crate::TransportCaps::FD_PASSING)
     .union(crate::TransportCaps::CALLBACKS);
 
-/// Linux/Android: kernel/local peers get a ring; RPC peers only when opted in and capable.
+/// Where FMQ runs (`shm::SUPPORTED`): kernel/local peers get a ring; RPC peers only when opted
+/// in and capable.
 fn over_ring(peer: &SIBinder, policy: &ReceiverPolicy) -> bool {
     let opted_in = policy.ring_use == RingUse::AlsoUnixRpc;
-    if !cfg!(any(target_os = "linux", target_os = "android")) {
+    if !rsbinder_fmq::shm::SUPPORTED {
         if opted_in {
             log::debug!("stream: RingUse::AlsoUnixRpc, but this platform has no ring");
         }
@@ -2052,14 +2053,11 @@ mod tests {
     }
 
     #[test]
-    fn a_local_peer_gets_a_ring_endpoint_on_linux() {
+    fn a_local_peer_gets_a_ring_endpoint_where_fmq_runs() {
         let peer = Token::new().binder();
         let (rx, endpoint) = Receiver::<i32>::new(&peer).expect("a receiver");
         assert!(endpoint.sink.is_some());
-        assert_eq!(
-            endpoint.ring.is_some(),
-            cfg!(any(target_os = "linux", target_os = "android"))
-        );
+        assert_eq!(endpoint.ring.is_some(), rsbinder_fmq::shm::SUPPORTED);
         assert!(!rx.is_finished());
         // And again, from the receiver.
         let again = rx.endpoint().expect("endpoint");
@@ -2354,7 +2352,7 @@ mod tests {
     }
 
     /// A ring holding nothing but `(512 - END_RESERVE) / 8` unread `i32` records.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn full_ring(policy: &SinkPolicy) -> (Sink<i32>, Receiver<i32>, i32) {
         let peer = Token::new().binder();
         let (rx, endpoint) = Receiver::<i32>::with_policy(
@@ -2375,7 +2373,7 @@ mod tests {
     }
 
     /// A consumer nobody reads keeps the ring full; the timeout ends the send and costs no item.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[test]
     fn a_send_timeout_ends_a_send_on_a_full_ring_and_the_stream_goes_on() {
         let timeout = Duration::from_millis(50);
@@ -2404,7 +2402,7 @@ mod tests {
     }
 
     /// `Duration::ZERO` tries once; `send_all` stops at the item that timed out, keeping the rest.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[test]
     fn a_zero_send_timeout_never_waits_and_send_all_keeps_what_went_in() {
         let (sink, mut rx, fill) = full_ring(&timed_policy(Duration::ZERO));

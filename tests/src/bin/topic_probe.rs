@@ -3,8 +3,9 @@
 
 //! The topic registry probe of `tests/scripts/run_topic_registry_ac.sh` (plan 15 P5-3).
 //!
-//! Drives the registry `rsb_hub` serves with its `topic` feature over real kernel binder, and
-//! prints what each step got, so the script judges a real hub's answers:
+//! Drives the registry `rsb_hub` serves with its `topic` feature over real kernel binder, or
+//! with the `broker` feature and no binder device over the broker's socket, and prints what each
+//! step got, so the script judges a real hub's answers:
 //!
 //! ```text
 //! topic_probe [--mmap BYTES] OP...
@@ -396,6 +397,17 @@ fn step(op: &str, arg: &str, kept: &mut Vec<Box<dyn Any>>) {
     }
 }
 
+/// The driver `init_default` takes here: the binder device, or with none the broker's socket.
+fn driver() -> &'static str {
+    #[cfg(feature = "broker")]
+    if !std::path::Path::new(DEFAULT_BINDER_PATH).exists()
+        && std::path::Path::new(rsbinder::DEFAULT_BROKER_PATH).exists()
+    {
+        return rsbinder::DEFAULT_BROKER_PATH;
+    }
+    DEFAULT_BINDER_PATH
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mmap = match args.first().map(String::as_str) {
@@ -408,12 +420,8 @@ fn main() {
     };
     match mmap {
         Some(size) => {
-            ProcessState::init_with_mmap_size(
-                DEFAULT_BINDER_PATH,
-                DEFAULT_MAX_BINDER_THREADS,
-                size,
-            )
-            .expect("a binder device");
+            ProcessState::init_with_mmap_size(driver(), DEFAULT_MAX_BINDER_THREADS, size)
+                .expect("a binder device");
         }
         None => {
             ProcessState::init_default().expect("a binder device");

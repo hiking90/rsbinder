@@ -21,7 +21,7 @@
 //! rounded up to 8 bytes. A resumed watcher meets the last publisher by a notice sent again or by
 //! a lookup (plan 15 D14-e).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 
 mod common;
 

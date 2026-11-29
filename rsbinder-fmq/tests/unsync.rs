@@ -11,7 +11,7 @@
 //! 64-bit atomics); what `attach` returns on the others is a unit test in `src/lib.rs`.
 
 #![cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     target_has_atomic = "64",
     any(
         target_pointer_width = "64",
@@ -103,17 +103,27 @@ fn a_new_queue_is_three_grantors_of_the_unsynchronized_flavor() {
 fn read_only_readers_seals_the_fd_against_writable_mappings() {
     let mut writer = UnsyncWriter::<u32>::create(64, &sealed()).unwrap();
     let desc = writer.descriptor().unwrap();
-    assert_eq!(
-        shm::seals(desc.fds[0].as_fd()).unwrap(),
-        Seals::GROW | Seals::SHRINK | Seals::SEAL | Seals::FUTURE_WRITE
-    );
     let fd = desc.fds[0].as_fd();
-    assert_eq!(
-        Mapping::map(fd, 0, 16).err(),
-        Some(Error::Os(Errno::from_raw(
-            rustix::io::Errno::PERM.raw_os_error()
-        )))
-    );
+    assert!(shm::write_refused(fd));
+    if cfg!(target_os = "freebsd") {
+        // No `FUTURE_WRITE` there: the fd's capsicum rights refuse the mapping.
+        assert_eq!(
+            shm::seals(fd).unwrap(),
+            Seals::GROW | Seals::SHRINK | Seals::SEAL
+        );
+        assert!(Mapping::map(fd, 0, 16).is_err());
+    } else {
+        assert_eq!(
+            shm::seals(fd).unwrap(),
+            Seals::GROW | Seals::SHRINK | Seals::SEAL | Seals::FUTURE_WRITE
+        );
+        assert_eq!(
+            Mapping::map(fd, 0, 16).err(),
+            Some(Error::Os(Errno::from_raw(
+                rustix::io::Errno::PERM.raw_os_error()
+            )))
+        );
+    }
     // The writer's mapping predates the seal, and a reader needs no more than `PROT_READ`.
     let mut reader = reader(&writer);
     writer.write(&[7, 8, 9]).unwrap();

@@ -227,6 +227,9 @@ tier_hermetic() {
         run "FreeBSD check" cargo check --target x86_64-unknown-freebsd \
             --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
             -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
+        run "FreeBSD test code" cargo clippy --target x86_64-unknown-freebsd --all-targets \
+            --features rsbinder/rpc,rsbinder/broker,tests/broker,tests/rpc \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p tests -- -D warnings
     else
         skip "FreeBSD check" "rustup target add x86_64-unknown-freebsd"
     fi

@@ -1190,7 +1190,7 @@ pub struct VariableDecl {
     pub identifier: String,
     pub const_expr: Option<ConstExpr>,
     /// `@deprecated` note from the preceding javadoc block, if any. `Some("")`
-    /// is a bare tag. See [`deprecated_at`].
+    /// is a bare tag. See [`deprecated_in`].
     pub deprecated: Option<String>,
 }
 

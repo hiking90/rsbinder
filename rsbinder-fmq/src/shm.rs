@@ -13,7 +13,8 @@
 //!
 //! | Need | Item |
 //! |---|---|
-//! | Make the memory | [`create`] (a memfd), [`add_seals`], [`seal_unsupported`], [`seals`], [`Seals`] |
+//! | Make the memory | [`create`] (a memfd), [`add_seals`], [`seal_unsupported`], [`seals`], [`Seals`], [`KERNEL_SEALS`] |
+//! | Hand it to a peer that may only read it, and tell such an fd | [`share_read_only`], [`write_refused`] |
 //! | Map it | [`Mapping`], [`RoMapping`], and [`Mapping::heap`] for tests |
 //! | Split it by its layout | [`Carve`], [`RoCarve`] |
 //! | Load and store a word, an array of words | [`Word`], [`Words`] |
@@ -51,8 +52,19 @@
 //!
 //! # Platforms
 //!
-//! memfd, seals and futex are Linux and Android; elsewhere those functions
-//! return [`Error::Unsupported`](crate::Error::Unsupported). `RoWord64`
+//! memfd, seals, [`share_read_only`] and futex are Linux, Android and
+//! FreeBSD ([`SUPPORTED`]); elsewhere those functions return
+//! [`Error::Unsupported`](crate::Error::Unsupported). FreeBSD differs in
+//! four places, each told where it applies:
+//!
+//! | | Linux and Android | FreeBSD |
+//! |---|---|---|
+//! | Read-only for a peer while the owner writes ([`share_read_only`]) | [`Seals::FUTURE_WRITE`], on the file | capsicum rights, on the fd |
+//! | Wait and wake on a word of a read-only mapping ([`RO_WAIT`]) | yes | no: `EFAULT`, and [`RoWord32::wait`] is `Unsupported` |
+//! | Wake mask ([`futex_wake`]'s `bits`) | honored | every waiter on the word wakes |
+//! | [`verify_received`] | seals, tmpfs, no hole | seals and size only |
+//!
+//! `RoWord64`
 //! apart, none of the module needs 64-bit atomics, so a Linux target without
 //! them (`armv5te-unknown-linux-gnueabi`) has the rest. [`futex_wake`] has one
 //! more condition on a 32-bit Linux target that rustix serves through libc
@@ -91,6 +103,7 @@ mod futex;
 mod mapping;
 mod memfd;
 mod piece;
+mod read_only;
 // Workspace-internal (`rsbinder::stream`, `rsbinder-topic`), outside the tier; see its module doc.
 #[doc(hidden)]
 pub mod spin;
@@ -101,8 +114,30 @@ pub use element::Element;
 pub use futex::{futex_wait, futex_wake, Deadline};
 pub use mapping::{Mapping, RoMapping};
 pub use memfd::{
-    add_seals, create, seal_unsupported, seals, verify_received, CreateOptions, Seals,
+    add_seals, create, seal_unsupported, seals, verify_received, CreateOptions, Seals, KERNEL_SEALS,
 };
+pub use read_only::{share_read_only, write_refused};
+
+/// Whether this target makes memfds, seals them, hands them on read-only
+/// ([`share_read_only`]) and waits on a word of a writable shared mapping
+/// across processes: Linux, Android and FreeBSD.
+///
+/// It is what a protocol over shared memory tests before anything else, in
+/// place of naming the systems. A protocol whose waiter maps the word
+/// read-only also needs [`RO_WAIT`].
+pub const SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+));
+
+/// Whether a wait and a wake work on a word of a read-only mapping
+/// ([`RoWord32::wait`], [`RoWord32::wake`]): Linux and Android.
+///
+/// FreeBSD's `_umtx_op` answers such a word with `EFAULT`, so there a
+/// process that may only read a word cannot sleep on it, and a protocol
+/// wakes it another way (rsbinder-topic uses a socket).
+pub const RO_WAIT: bool = cfg!(any(target_os = "linux", target_os = "android"));
 pub use piece::{
     ring_parts, AtomicU64, Bytes, Carve, Lendable, RoBytes, RoCarve, RoLendable, Word, WordType,
     Words,

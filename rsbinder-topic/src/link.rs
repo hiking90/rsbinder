@@ -415,13 +415,21 @@ impl Links {
     }
 
     /// The wake bytes sent so far.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn sends(&self) -> u64 {
         self.sends
     }
 
     /// Take a wait in `state` as woken already in every link, as one `2^30` commits back is.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn take_as_woken(&self, state: u32) {
         for link in &self.links {
             link.woken.store(state, Ordering::Relaxed);

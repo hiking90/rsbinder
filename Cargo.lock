@@ -893,6 +893,7 @@ name = "rsbinder-broker"
 version = "0.14.0"
 dependencies = [
  "libc",
+ "log",
  "loom",
  "rustix",
 ]
@@ -1299,6 +1300,7 @@ version = "0.14.0"
 dependencies = [
  "async-trait",
  "env_logger",
+ "libc",
  "log",
  "rsbinder",
  "rsbinder-aidl",

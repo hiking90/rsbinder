@@ -636,7 +636,7 @@ pub(crate) fn lookup_accessor_provider(name: &str) -> Option<crate::binder::SIBi
 ///
 /// - The first provider binder for `name` is not an `IAccessor`, cannot
 ///   report its instance name, or reports another one:
-///   [`StatusCode::InvalidOperation`](crate::StatusCode::InvalidOperation),
+///   [`StatusCode::InvalidOperation`],
 ///   as AOSP `getInjectedAccessor` returns for any `validateAccessor`
 ///   failure. The cause is logged at `error`.
 /// - Connecting through the accessor fails: the error

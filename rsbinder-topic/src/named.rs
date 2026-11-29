@@ -1166,7 +1166,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1182,7 +1182,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1199,7 +1199,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1215,7 +1215,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1231,7 +1231,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1249,7 +1249,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1266,7 +1266,7 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         test,
         not(loom),
         not(miri),
-        any(target_os = "linux", target_os = "android"),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
         any(
             target_pointer_width = "64",
             all(target_arch = "x86", target_feature = "sse2"),
@@ -1360,6 +1360,9 @@ impl<T: Payload + 'static, M: Trust> Wait for NamedSubscriber<T, M> {
         }
         if let Some(connection) = self.current.as_mut() {
             connection.subscriber.finish_wait();
+        }
+        if let Some(fds) = &self.named.fds {
+            fds.settle();
         }
     }
 }

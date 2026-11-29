@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use rsbinder::{ParcelFileDescriptor, SIBinder};
 
-use crate::aidl::ITopic::WAKE_FUTEX;
 use crate::aidl::SubscribeRequest::SubscribeRequest;
 use crate::connect::{Asking, Token};
 use crate::layout::{ControlPage, CLOSED, VERSION};
@@ -41,14 +40,15 @@ impl Quiet {
     fn subscribe(publisher: &Publisher<Bytes>) -> Self {
         let (fd, page) = ControlPage::create(MAX_PINS).unwrap();
         let token = Token::detached();
+        let (wake, wake_fd) = crate::connect::wake_for_test();
         let request = SubscribeRequest {
             version: VERSION as i32,
             r#type: Bytes::type_name().to_owned(),
             token: Some(token.clone()),
             control: Some(ParcelFileDescriptor::from(fd)),
             pins: MAX_PINS as i32,
-            wake: WAKE_FUTEX,
-            wakeFd: None,
+            wake,
+            wakeFd: wake_fd,
             flags: 0,
         };
         let _asking = Asking::new(&request);

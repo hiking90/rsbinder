@@ -1243,7 +1243,7 @@ impl RpcClientConfig {
     /// [`RpcSession::add_outgoing_connection`] and
     /// [`RpcSession::add_incoming_connection`] can open more connections
     /// for as long as the session lives. Move what it needs into it, or
-    /// share it through an [`Arc`](std::sync::Arc).
+    /// share it through an [`Arc`].
     ///
     /// ```no_run
     /// # #[cfg(all(feature = "rpc-vsock", target_os = "linux"))]

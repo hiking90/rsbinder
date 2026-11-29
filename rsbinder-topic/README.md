@@ -5,7 +5,8 @@
 [![GitHub](https://img.shields.io/badge/github-hiking90%2Frsbinder-8da0cb?logo=github)](https://github.com/hiking90/rsbinder/tree/master/rsbinder-topic)
 
 **Experimental.** One publisher and many subscribers over kernel binder, on
-Linux and Android. A binder call sets each subscription up; after it the
+Linux and Android, and over rsbinder's user-space broker on FreeBSD (and on
+Linux without a binder device). A binder call sets each subscription up; after it the
 records travel through shared memory, and no binder transaction is made for
 them.
 

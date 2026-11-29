@@ -680,7 +680,7 @@ impl PublishedNative {
 /// handle-0 ping on SDK >= 30, runs with the restriction lifted, so it
 /// neither logs nor panics and can block on the service manager. The
 /// interface descriptor a kernel proxy asks for when first needed
-/// ([`IBinder::descriptor`](crate::IBinder::descriptor)) is under it: on a
+/// ([`IBinder::descriptor`]) is under it: on a
 /// `FatalIfNotOneway` thread that first ask panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # rsb_hub's topic registry (plan 15 P5-3): AC-15.5.7, 5.8, 5.12, and 5.1b and
 # 5.5 once more against a real hub; and plan 16's AC-16.6, a binder of a
-# stopped process handed to the hub. Needs a Linux host with a writable
-# /dev/binderfs/binder and no rsb_hub running: the script starts its own.
+# stopped process handed to the hub. Needs a writable /dev/binderfs/binder, or
+# where there is no binder device (FreeBSD) a writable /var/run/rsbinder for
+# the broker's socket, and no rsb_hub running: the script starts its own.
 #
 #   ./tests/scripts/run_topic_registry_ac.sh
 #
@@ -11,6 +12,8 @@
 # both again without it, so target/debug/rsb_hub stays the hub every other
 # script runs (the feature is part of the artifact hash, so the dependencies
 # are built once); and `topic_probe`, the client. The copies go when it ends.
+# Without a binder device every build adds the `broker` feature, the hubs
+# serve on the socket and rsb_service is told to use it (tests/scripts/portable.sh).
 #
 # Runs as the invoking user. Allowed and refused are told apart by name, as
 # in run_hub_policy_ac.sh; the subject sets themselves are the unit tests'.
@@ -23,6 +26,7 @@
 set -u
 
 cd "$(dirname "$0")/../.." || exit 1
+. tests/scripts/portable.sh
 
 HUB=./target/debug/rsb_hub
 HUB_TOPIC=./target/debug/rsb_hub_topic
@@ -45,19 +49,20 @@ fi
 # Until the build without the feature is done, target/debug/rsb_hub may be the topic one.
 PLAIN=0
 # Inode and ctime: cargo's uplift replaces the file, by a hard link or a copy, and so changes one.
-built() { stat -c '%i %z' "target/debug/$1" 2>/dev/null; }
+built() { file_id "target/debug/$1"; }
 PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb_service)
 trap '[ "$PLAIN" -eq 1 ] || { [ "$(built rsb_hub)" = "$PRE_HUB" ] || rm -f target/debug/rsb_hub
       [ "$(built rsb_service)" = "$PRE_SVC" ] || rm -f target/debug/rsb_service; }
       rm -f "$HUB_TOPIC" "$SVC_TOPIC"' EXIT
-cargo build -q -p rsbinder-tools --features topic --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb_service || exit 1
 cp -f target/debug/rsb_hub "$HUB_TOPIC" && cp -f target/debug/rsb_service "$SVC_TOPIC" || exit 1
-cargo build -q -p rsbinder-tools --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb_service || exit 1
 PLAIN=1
-cargo build -q -p tests --bin topic_probe || exit 1
+cargo build -q -p tests $(features) --bin topic_probe || exit 1
+SVC=("$SVC_TOPIC" "${SVC_SOCKET[@]}")
 
 # Not under /tmp: rsb_hub refuses a configuration a world-writable directory holds.
-WORK=$(mktemp -d -p "${XDG_RUNTIME_DIR:-${HOME:?}}" rsb-topic-ac.XXXXXX) || exit 1
+WORK=$(mktemp -d "${XDG_RUNTIME_DIR:-${HOME:?}}/rsb-topic-ac.XXXXXX") || exit 1
 CFG=$WORK/cfg
 LOG=
 HUBS=()
@@ -94,7 +99,7 @@ start_hub() {
     HUBS+=("$SECTION"); LOG=$WORK/hub.${#HUBS[@]}.log
     for try in $(seq 5); do
         : > "$LOG"
-        RUST_LOG=info "$bin" "$@" >"$LOG" 2>&1 &
+        RUST_LOG=info "$bin" "${HUB_SOCKET[@]}" "$@" >"$LOG" 2>&1 &
         HUB_PID=$!
         for i in $(seq 100); do
             grep -q "rsb_hub: serving on" "$LOG" && return 0
@@ -150,7 +155,7 @@ wait_line() {
 }
 # wait_until FILE REGEX DEADLINE_MS: by the clock, not by polls; one more look past the deadline.
 wait_until() {
-    while [ "$(date +%s%3N)" -lt "$3" ]; do
+    while [ "$(now_ms)" -lt "$3" ]; do
         grep -qE "$2" "$1" 2>/dev/null && return 0
         sleep 0.05
     done
@@ -174,14 +179,13 @@ stop_until_stopped() {
         kill -STOP "$pid"
         for i in $(seq 101); do
             [ "$i" -eq 101 ] && { bad "pid $pid did not stop"; return 1; }
-            awk '{sub(/.*\) /, ""); if ($1 != "T") f=1} END {exit !f}' \
-                /proc/"$pid"/task/*/stat 2>/dev/null || break
+            all_stopped "$pid" && break
             sleep 0.01
         done
     done
 }
 dump_value() {
-    timeout 10 "$SVC_TOPIC" dump manager 2>/dev/null | sed -n "s/.* $1=\([0-9]*\).*/\1/p"
+    timeout 10 "${SVC[@]}" dump manager 2>/dev/null | sed -n "s/.* $1=\([0-9]*\).*/\1/p"
 }
 # reload: SIGHUP, then wait for the hub to log one more reload, done or failed.
 reload() {
@@ -203,13 +207,13 @@ reloaded() {
 ######################################################################
 note "AC-15.5.7  a hub without the feature refuses topic rules"
 config "$PERMISSIVE" "$PERMISSIVE_TOPIC"
-out=$(timeout 5 "$HUB" --config "$CFG" 2>&1); rc=$?
+out=$(timeout 5 "$HUB" "${HUB_SOCKET[@]}" --config "$CFG" 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "does not start (exit 1)" || bad "exit $rc"
 echo "$out" | grep -q "20-topic.toml: TOML parse error" && ok "names the refused file" \
     || bad "message: $out"
 config "$PERMISSIVE" "20-t.toml=[[topic]]
 name = \"x.*\""
-out=$(timeout 5 "$HUB" --config "$CFG" 2>&1); rc=$?
+out=$(timeout 5 "$HUB" "${HUB_SOCKET[@]}" --config "$CFG" 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "[[topic]] alone: does not start (exit 1)" || bad "exit $rc"
 echo "$out" | grep -q "20-t.toml: TOML parse error" && ok "names the refused file" \
     || bad "message: $out"
@@ -220,7 +224,7 @@ if start_hub "$HUB" --config "$CFG"; then
     reload
     grep -q "reload of .* failed, keeping" "$LOG" && ok "SIGHUP keeps the configuration in force" \
         || bad "no failed reload: $(tail -2 "$LOG")"
-    timeout 10 "$SVC_TOPIC" list >/dev/null 2>&1 && ok "and the list it grants still answers" \
+    timeout 10 "${SVC[@]}" list >/dev/null 2>&1 && ok "and the list it grants still answers" \
         || bad "list refused after the failed reload"
     probe_now "$WORK/out" find
     want "$WORK/out" "RESULT find  NOTFOUND" "no registry to find"
@@ -242,7 +246,7 @@ if start_hub "$HUB_TOPIC" --insecure-allow-all; then
     want "$WORK/a" "RESULT lookup ia.a FOUND" "lookup allowed"
     want "$WORK/a" "LISTED ia.a $MY_UID 0" "list allowed"
     want "$WORK/a" "RESULT addreserved  SECURITY" "the registry's name is refused even so"
-    timeout 10 "$SVC_TOPIC" dump manager > "$WORK/dump" 2>&1
+    timeout 10 "${SVC[@]}" dump manager > "$WORK/dump" 2>&1
     grep -q "topic registry: registered as rsbinder.topic.registry, access control DISABLED" \
         "$WORK/dump" && ok "the dump shows the registry" || bad "dump: $(head -8 "$WORK/dump")"
 else
@@ -259,7 +263,7 @@ if start_hub "$HUB_TOPIC" --config "$CFG" --allow-cross-uid-overwrite; then
     want "$WORK/a" "RESULT addreserved  SECURITY" "the registry's name is refused"
     want "$WORK/a" "RESULT publish other.a OK" "a name outside the prefix is there"
     # Stdout alone: a `RUST_LOG` the caller exported puts log lines on stderr.
-    timeout 10 "$SVC_TOPIC" topics ls. > "$WORK/topics" 2>>"$WORK/probe.err"; rc=$?
+    timeout 10 "${SVC[@]}" topics ls. > "$WORK/topics" 2>>"$WORK/probe.err"; rc=$?
     [ "$rc" -eq 0 ] && ok "topics exits 0" || bad "topics exit $rc"
     head -1 "$WORK/topics" | grep -qE "^NAME +UID +PID +AGE +WATCHERS$" && ok "a header of the columns" \
         || bad "header: $(head -1 "$WORK/topics")"
@@ -309,7 +313,7 @@ if start_hub "$HUB_TOPIC" --config "$CFG"; then
     want "$WORK/a" "LISTED ac.open.a $MY_UID 0" "list shows what the caller may subscribe to"
     if grep -q "^LISTED ac.hidden.a " "$WORK/a"; then bad "and leaves out what it may not"
     else ok "and leaves out what it may not"; fi
-    timeout 10 "$SVC_TOPIC" dump manager > "$WORK/dump" 2>&1
+    timeout 10 "${SVC[@]}" dump manager > "$WORK/dump" 2>&1
     grep -q "topic registry: registered as rsbinder.topic.registry, 3 topic rule(s)" "$WORK/dump" \
         && ok "the dump counts the topic rules" || bad "dump: $(grep 'topic registry' "$WORK/dump")"
     grep -q " notices_failed=0 " "$WORK/dump" && ok "the dump carries the counters" \
@@ -325,7 +329,7 @@ if start_hub "$HUB_TOPIC" --config "$CFG"; then
     reloaded
     probe_now "$WORK/b" list:ac.
     want "$WORK/b" "RESULT list ac. SECURITY" "\"none\": refused"
-    timeout 10 "$SVC_TOPIC" topics > "$WORK/topics" 2>&1; rc=$?
+    timeout 10 "${SVC[@]}" topics > "$WORK/topics" 2>&1; rc=$?
     [ "$rc" -eq 2 ] && ok "topics exits 2" || bad "topics exit $rc"
     grep -q "hub's policy is the reason" "$WORK/topics" && grep -q '\[global\] topics' "$WORK/topics" \
         && ok "and says which policy" || bad "topics: $(cat "$WORK/topics")"
@@ -337,7 +341,7 @@ stop_probes; stop_hub
 note "AC-15.5.7  [global] topics in two files"
 config "$PERMISSIVE" "$PERMISSIVE_TOPIC" "30-again.toml=[global]
 topics = \"none\""
-out=$(timeout 5 "$HUB_TOPIC" --config "$CFG" 2>&1); rc=$?
+out=$(timeout 5 "$HUB_TOPIC" "${HUB_SOCKET[@]}" --config "$CFG" 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "does not start (exit 1)" || bad "exit $rc"
 echo "$out" | grep -q "\[global\] topics is defined in both" && ok "names both files" || bad "$out"
 
@@ -465,7 +469,7 @@ if start_hub "$HUB_TOPIC" --config "$CFG"; then
     fi
     for pid in "${watchers[@]}"; do kill -CONT "$pid"; done
     # One deadline for all 8; a watcher reached past it gets one look, not a second of its own.
-    deadline=$(( $(date +%s%3N) + 10000 )); met=0
+    deadline=$(( $(now_ms) + 10000 )); met=0
     for i in $(seq 8); do
         wait_until "$WORK/w$i" "^GOT sw.a last$" "$deadline" && met=$((met+1))
     done
@@ -492,7 +496,7 @@ if start_hub "$HUB_TOPIC" --config "$CFG"; then
         && ok "the publisher's notice is owed ($(dump_value owed) owed)" \
         || bad "no owed notice of sm.a: $(grep 'a notice of' "$LOG" | tail -2)"
     touch "$WORK/go2"
-    wait_until "$WORK/s" "^GOT sm.a small$" $(( $(date +%s%3N) + 30000 )) \
+    wait_until "$WORK/s" "^GOT sm.a small$" $(( $(now_ms) + 30000 )) \
         && ok "it arrives within 30 s of the pool" \
         || bad "never arrived: $(cat "$WORK/s")"
 else

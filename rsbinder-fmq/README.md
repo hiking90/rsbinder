@@ -106,7 +106,9 @@ built on them needs no `unsafe` to reach shared memory. Then `futex_wait` /
 `verify_received` (refuses a peer's fd unless it is a sealed memfd with every
 page in place, so that the peer cannot shrink the file or leave a page
 missing under the mapping). memfd, seals and futex
-are Linux and Android. `Mapping` needs only `mmap`, so it works on macOS too
+are Linux, Android and FreeBSD; FreeBSD has no `F_SEAL_FUTURE_WRITE` and no
+futex wait on a read-only mapping, so `share_read_only` limits the fd's
+capsicum rights there and `RO_WAIT` is `false`. `Mapping` needs only `mmap`, so it works on macOS too
 (on WASI `Mapping::map` returns `Unsupported`), and `Bytes` only atomics.
 `RoWord64` exists on the 64-bit architectures, on 32-bit x86 with SSE2 and on
 32-bit ARM with 64-bit atomics.

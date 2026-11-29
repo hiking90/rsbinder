@@ -16,9 +16,9 @@
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
-use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(feature = "tokio")]
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -105,6 +105,11 @@ pub enum Wake {
     /// A futex on a word of the topic's memory: one wake system call per commit serves every
     /// subscriber of this kind that sleeps, however many. A wait holds a thread: `recv` the
     /// calling one, `recv_async` a wait thread of rsbinder's own, which is never queued.
+    ///
+    /// Linux and Android. FreeBSD has no futex wait on a word of a read-only mapping, which is
+    /// how a subscriber maps the topic's memory (`rsbinder::fmq::shm::RO_WAIT`): there a
+    /// subscriber that asks for this one, or takes the default, is woken as with
+    /// [`Fd`](Self::Fd), its file descriptors and its publish cost included.
     #[default]
     Futex,
     /// A byte on a socket of this subscription alone, which the publisher sends without waiting
@@ -113,8 +118,23 @@ pub enum Wake {
     /// for several with [`wait_any`](crate::wait_any) or an event loop of its own, and
     /// `recv_async` waits on the runtime's reactor without holding a thread. One file descriptor
     /// to poll; the subscription holds two in this process (both ends of a socket pair it makes,
-    /// one to poll and one to wake its own waits with) and the publisher one.
+    /// one to poll and one to wake its own waits with) and the publisher one. From its first
+    /// `recv_async` on it holds a third: a duplicate of the one to poll, which the runtime's
+    /// reactor watches, so that an event loop of the caller's may register the one to poll with
+    /// that same runtime.
     Fd,
+}
+
+impl Wake {
+    /// The wake a subscription asking for this one gets here: [`Fd`](Self::Fd) where a subscriber
+    /// cannot sleep on the topic's read-only memory (`shm::RO_WAIT`), else this one.
+    pub(crate) const fn on_this_system(self) -> Self {
+        if rsbinder::fmq::shm::RO_WAIT {
+            self
+        } else {
+            Wake::Fd
+        }
+    }
 }
 
 /// The largest ring a subscriber maps unless its builder says otherwise (plan 15 field D12).
@@ -146,7 +166,7 @@ impl Default for Settings {
             start: Start::Auto,
             max_ring_bytes: DEFAULT_MAX_RING,
             max_pool_bytes: DEFAULT_MAX_POOL,
-            wake: Wake::Futex,
+            wake: Wake::Futex.on_this_system(),
             unwaited: false,
         }
     }
@@ -195,7 +215,7 @@ impl Settings {
 /// `M` says whether this subscriber vouches for its publisher, which decides how a value the
 /// publisher lent is read ([`Sample`]). A builder makes an [`Untrusted`] subscriber; on a topic of
 /// [`Bytes`], `unsafe` [`trust_publisher`](Subscriber::trust_publisher) makes it
-/// [`Trusted`](crate::Trusted).
+/// [`Trusted`].
 #[must_use = "dropping the subscriber at once ends the subscription at once"]
 pub struct Subscriber<T: Payload, M: Trust = Untrusted> {
     /// Raises `ABANDON` on drop, first of the fields: a pool wait lets go of the memory now.
@@ -502,7 +522,7 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     ///
     /// [`RecvError::Empty`] when no record is unread. After the publisher's process died, every
     /// record it committed is still returned, and then
-    /// [`Closed::PublisherDied`](crate::Closed::PublisherDied).
+    /// [`Closed::PublisherDied`].
     ///
     /// On a [`TopicKind::State`] topic every receive returns the newest value, as
     /// [`try_latest`](Self::try_latest) does: the values before it are past values, skipped and
@@ -533,7 +553,7 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// Returns what [`try_recv`](Self::try_recv) does once a record is unread, or
     /// [`RecvError::Cancelled`] when an [`Interrupter`] ends the wait. After the publisher's
     /// process died, it returns the records committed before the death and then
-    /// [`Closed::PublisherDied`](crate::Closed::PublisherDied) without waiting.
+    /// [`Closed::PublisherDied`] without waiting.
     ///
     /// Before it sleeps the wait looks at the ring, and for a while watches the publisher's
     /// committed position, so a record committed meanwhile is returned without a sleep. A sleep
@@ -593,13 +613,15 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// before it waits itself. The join lasts until that wait ends, as any wait does, at a
     /// commit, an interrupt or a death. A [`recv_timeout`](Self::recv_timeout) whose
     /// `timeout` passes first looks at the ring once more and does not wait. Besides `recv`'s
-    /// results, [`RecvError::Runtime`] when no thread can be started for the wait, or the reactor
-    /// cannot take the subscription's file descriptor.
+    /// results, [`RecvError::Runtime`] when no thread can be started for the wait, or the
+    /// subscription's file descriptor cannot be duplicated for the reactor (`EMFILE`) or the
+    /// reactor cannot take it.
     ///
     /// # Panics
     ///
     /// With [`Wake::Fd`], outside a Tokio runtime or in one whose IO driver is off, as
-    /// `AsyncFd::register` does.
+    /// `AsyncFd::register` does. On FreeBSD that is every subscriber, whatever wake it asked
+    /// for (see [`Wake::Futex`]).
     #[cfg(feature = "tokio")]
     pub async fn recv_async(&mut self) -> Result<T, RecvError> {
         self.wait_async_with(|subscriber| subscriber.look(false))
@@ -939,20 +961,32 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     }
 
     /// The publisher's pool as this subscriber mapped it, for tests of the subscription.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn pool(&self) -> Option<&LoadedPool> {
         self.reader.pool().map(PoolReader::pool)
     }
 
     /// This subscriber's waiting state, for tests that pause or watch a wait.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn local(&self) -> &Arc<Local<Parts>> {
         &self.local
     }
 
     /// The death recipient of this subscription, for tests that run it on a publisher of this
     /// process, which has none.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn death_notice(&self) -> Died {
         Died {
             local: self.local.clone(),
@@ -1234,35 +1268,22 @@ impl Drop for Abandon {
     }
 }
 
-/// A [`Wake::Fd`] subscription's fd, registered with the runtime's reactor.
+/// A [`Wake::Fd`] subscription's fd, registered with the runtime's reactor under a number of its
+/// own: a duplicate, so that the caller's registration of [`crate::Wait::wait_fd`] with the same runtime
+/// is another one. epoll refuses a second registration of one fd number (`EEXIST`); a kqueue
+/// keeps one for both, and the later `EV_ADD` or the caller's `EV_DELETE` would take it from this
+/// one.
 #[cfg(feature = "tokio")]
-struct Reactor(AsyncFd<Unowned>);
-
-/// The fd of a subscription's [`FdWake`], with the `Local` whose words own it.
-#[cfg(feature = "tokio")]
-struct Unowned {
-    fd: RawFd,
-    _local: Arc<Local<Parts>>,
-}
-
-#[cfg(feature = "tokio")]
-impl AsRawFd for Unowned {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
+struct Reactor(AsyncFd<OwnedFd>);
 
 #[cfg(feature = "tokio")]
 impl Reactor {
-    fn new(local: &Arc<Local<Parts>>) -> std::io::Result<Self> {
+    fn new(local: &Local<Parts>) -> std::io::Result<Self> {
         let fd = local.words().fd.as_ref().map(FdWake::fd);
         let fd = fd.expect("a `Wake::Fd` subscription waits on the reactor");
-        let unowned = Unowned {
-            fd: fd.as_raw_fd(),
-            _local: Arc::clone(local),
-        };
-        // SAFETY: `unowned` keeps `local` alive, whose words, set once, own the fd as an `OwnedFd`.
-        let registered = unsafe { AsyncFd::register_with_interest(unowned, Interest::READABLE) };
+        let fd = fd.try_clone_to_owned()?;
+        // SAFETY: the `AsyncFd` owns `fd` and closes it only when dropped, after deregistering it.
+        let registered = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
         Ok(Self(registered?))
     }
 
@@ -1370,7 +1391,11 @@ impl Interrupter {
     }
 
     /// `interrupt`, and the wakes it tried, those that failed included.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn interrupt_counting(&self) -> usize {
         match &self.target {
             Target::Subscriber(local) => {

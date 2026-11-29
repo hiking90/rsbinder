@@ -401,7 +401,11 @@ impl<T: Payload, L: Loads> TypedReader<T, L> {
     }
 
     /// The publisher's pool, as this reader mapped it.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn pool(&self) -> Option<&PoolReader> {
         self.pool.as_ref()
     }

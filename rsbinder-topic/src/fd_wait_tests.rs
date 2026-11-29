@@ -72,6 +72,24 @@ fn fd_subscriber<T: Payload + 'static>(publisher: &Publisher<T>) -> Subscriber<T
     woken_by(publisher, Wake::Fd)
 }
 
+/// A futex wake, asked for or the default, polls an fd where no wait on read-only memory is.
+#[test]
+fn a_futex_wake_is_an_fd_wake_where_read_only_memory_has_no_wait() {
+    let publisher = topic(64 << 10);
+    let default = Subscriber::<Bytes>::builder()
+        .start_at(Start::Next)
+        .subscribe(&publisher.as_binder())
+        .unwrap();
+    let futex = woken_by(&publisher, Wake::Futex);
+    let polled = !rsbinder::fmq::shm::RO_WAIT;
+    assert_eq!(default.wait_fd().is_some(), polled);
+    assert_eq!(futex.wait_fd().is_some(), polled);
+    assert!(fd_subscriber(&publisher).wait_fd().is_some());
+    let receiving = asleep(futex, recv);
+    publisher.publish(&num(7)).unwrap();
+    assert_eq!(receiving.join().unwrap(), Ok(7));
+}
+
 /// The bound of every wait here: a lost wake fails a test instead of hanging it.
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -120,6 +138,8 @@ fn a_receive_sleeps_until_a_commit_and_one_byte_ends_it() {
 }
 
 /// AC-15.2.45: one publish wakes both kinds: one futex wake for all, a byte for each fd waiter.
+// `Wake::Futex` is served as `Wake::Fd` where a read-only word has no wait (FreeBSD).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn futex_and_fd_waiters_of_one_topic_wake_with_one_futex_wake_and_a_byte_each() {
     let publisher = topic(64 << 10);
@@ -341,6 +361,7 @@ fn wait_any_returns_at_once_with_a_record_unread_and_false_after_its_timeout() {
     assert_eq!(publisher.sends(), 0);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "no file descriptor to poll")]
 fn wait_any_refuses_a_subscription_woken_by_the_futex() {
@@ -350,6 +371,7 @@ fn wait_any_refuses_a_subscription_woken_by_the_futex() {
     let _ = wait_any(&mut [&mut subscriber], Some(Duration::ZERO));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[should_panic(expected = "finish_wait: a subscription made with `Wake::Futex`")]
 fn a_subscription_woken_by_the_futex_has_no_wait_to_finish() {
@@ -734,11 +756,14 @@ fn a_subscriber_that_closes_its_socket_is_taken_out_and_raises_no_sigpipe() {
 
 /// AC-15.2.18: a `recv` held in a page fault holds its socket's lock, and no publish waits for it.
 #[test]
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "x86",
-    target_arch = "arm"
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm"
+    )
 ))]
 fn a_receive_held_in_a_page_fault_holds_no_publish() {
     // `_IOWR(0xAA, nr, size)` of `linux/userfaultfd.h`, in the encoding of these architectures.
@@ -853,7 +878,8 @@ mod reactor {
     }
 
     fn threads() -> usize {
-        std::fs::read_dir("/proc/self/task").unwrap().count()
+        let names = crate::test_process::thread_names(std::process::id());
+        names.unwrap().len()
     }
 
     #[test]
@@ -911,7 +937,12 @@ mod reactor {
         };
         assert_eq!(waiting(Wake::Fd), 0);
         // The futex's waits hold a pool thread each: what the count above would have seen.
-        assert!(waiting(Wake::Futex) >= 8);
+        let futex = waiting(Wake::Futex);
+        if rsbinder::fmq::shm::RO_WAIT {
+            assert!(futex >= 8, "{futex}");
+        } else {
+            assert_eq!(futex, 0, "a futex wake is an fd wake here");
+        }
     }
 
     /// A dropped `recv_async` leaves nothing behind: no wait raised, nothing on the pool.
@@ -1057,34 +1088,47 @@ mod reactor {
         }
     }
 
-    /// The caller registered the fd already; each refusal errs until the reactor takes the fd.
+    /// The caller's registration of `wait_fd()` with the runtime `recv_async` waits on is its
+    /// own, made before the subscriber's or after: a publish wakes the receive while it lives and
+    /// once it is dropped. epoll would refuse a second registration of one fd number (`EEXIST`),
+    /// and a kqueue keeps one for both, which the caller's change or drop takes from the
+    /// subscriber.
     #[test]
-    fn a_reactor_that_refuses_the_fd_is_a_runtime_error_and_not_a_cancel() {
+    fn a_callers_registration_of_the_fd_on_the_same_runtime_is_its_own() {
         use tokio::io::{unix::AsyncFd, Interest};
         let runtime = runtime();
-        let publisher = topic(64 << 10);
-        let mut subscriber = fd_subscriber(&publisher);
-        let fd = Theirs(subscriber.wait_fd().unwrap().as_raw_fd());
-        let refused = Err(RecvError::Runtime(std::io::ErrorKind::AlreadyExists));
-        let theirs = runtime.block_on(async {
+        let publisher = Arc::new(topic(64 << 10));
+        // `recv_async` of record `n`, published once the receive sleeps.
+        let receive = |subscriber: &mut Subscriber<Bytes>, n: u32| {
+            let local = subscriber.local().clone();
+            let publisher = Arc::clone(&publisher);
+            let publishing = thread::spawn(move || {
+                eventually("the receive sleeps", || local.is_parked());
+                publisher.publish(&num(n)).unwrap();
+            });
+            let got = runtime.block_on(async {
+                let waited = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
+                waited.map(|got| got.map(|bytes| value(&bytes)))
+            });
+            assert_eq!(got.ok(), Some(Ok(n)));
+            publishing.join().unwrap();
+        };
+        for theirs_first in [true, false] {
+            let mut subscriber = fd_subscriber(&publisher);
+            if !theirs_first {
+                receive(&mut subscriber, 1);
+            }
+            let fd = Theirs(subscriber.wait_fd().unwrap().as_raw_fd());
+            let _enter = runtime.enter();
             // SAFETY: the subscriber, which owns the fd, outlives this registration.
             let theirs = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
             let theirs = theirs.unwrap();
-            for _ in 0..2 {
-                let refused_now = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
-                let refused_now = refused_now.expect("a refusal that did not return");
-                assert_eq!(refused_now.map(drop), refused);
-            }
-            theirs
-        });
-        drop(theirs);
-        publisher.publish(&num(4)).unwrap();
-        let got = runtime.block_on(async {
-            let waited = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
-            waited.map(|got| got.map(|bytes| value(&bytes)))
-        });
-        assert_eq!(got.ok(), Some(Ok(4)));
+            receive(&mut subscriber, 2);
+            drop(theirs);
+            receive(&mut subscriber, 3);
+        }
         // With no record, the wait registers the fd now and an interrupt ends it as `Cancelled`.
+        let mut subscriber = fd_subscriber(&publisher);
         let interrupter = subscriber.interrupter();
         let local = subscriber.local().clone();
         let receiving = runtime.spawn(async move {

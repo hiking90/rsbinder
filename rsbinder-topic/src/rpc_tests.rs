@@ -14,7 +14,7 @@ use rsbinder::{
     BinderResult, ExceptionCode, Interface, ParcelFileDescriptor, SIBinder, StatusCode, Strong,
 };
 
-use crate::aidl::ITopic::{BnTopic, ITopic, WAKE_FUTEX};
+use crate::aidl::ITopic::{BnTopic, ITopic};
 use crate::aidl::ITopicRegistry::ITopicRegistry;
 use crate::aidl::ITopicWatcher::BnTopicWatcher;
 use crate::aidl::SubscribeRequest::SubscribeRequest;
@@ -39,21 +39,62 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A server of `root` that passes fds and takes incoming connections, on an abstract socket.
-fn serve(root: SIBinder) -> (Vec<u8>, Arc<RpcServer>) {
+/// Where a server listens: an abstract socket where Linux has them, else a path under the
+/// temporary directory.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type Address = Vec<u8>;
+
+/// A socket's path, removed when the test drops it: the server, on a thread that never ends,
+/// is never dropped to remove it itself.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+struct Address(std::path::PathBuf);
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl Drop for Address {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn listen(name: &str) -> (Address, Arc<RpcServer>) {
+    let name = name.as_bytes().to_vec();
+    let server = RpcServer::setup_unix_server_abstract(&name).unwrap();
+    (name, server)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn listen(name: &str) -> (Address, Arc<RpcServer>) {
+    let path = std::env::temp_dir().join(name);
+    let server = RpcServer::setup_unix_server(&path).unwrap();
+    (Address(path), server)
+}
+
+/// A client of the server at `address`, offering wire version [`WIRE`].
+fn client(address: &Address) -> RpcClientConfig {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return RpcClientConfig::unix_abstract(address, WIRE);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    return RpcClientConfig::unix(&address.0, WIRE);
+}
+
+/// A server of `root` that passes fds and takes incoming connections, on a unix socket.
+fn serve(root: SIBinder) -> (Address, Arc<RpcServer>) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("rsbinder-topic-rpc-{}-{serial}", std::process::id()).into_bytes();
-    let server = RpcServer::setup_unix_server_abstract(&name).unwrap();
+    let (address, server) = listen(&format!(
+        "rsbinder-topic-rpc-{}-{serial}",
+        std::process::id()
+    ));
     server.set_android13plus(WIRE);
     server.set_supported_fd_modes(&[FileDescriptorTransportMode::Unix]);
     server.set_root(root).unwrap();
     std::mem::forget(server.run_background().unwrap());
-    (name, server)
+    (address, server)
 }
 
-fn connect(name: &[u8], incoming: u32) -> RpcSession {
-    let config = RpcClientConfig::unix_abstract(name, WIRE)
+fn connect(address: &Address, incoming: u32) -> RpcSession {
+    let config = client(address)
         .fd_mode(FileDescriptorTransportMode::Unix)
         .incoming_connections(incoming);
     RpcSession::setup_client_android13plus_with_config(config).unwrap()
@@ -62,14 +103,15 @@ fn connect(name: &[u8], incoming: u32) -> RpcSession {
 /// A request as `SubscriberBuilder::subscribe` makes it, with `token` given.
 fn request(token: SIBinder) -> (SubscribeRequest, ControlPage) {
     let (fd, page) = ControlPage::create(MAX_PINS).unwrap();
+    let (wake, wake_fd) = crate::connect::wake_for_test();
     let request = SubscribeRequest {
         version: VERSION as i32,
         r#type: Bytes::type_name().to_owned(),
         token: Some(token),
         control: Some(ParcelFileDescriptor::from(fd)),
         pins: MAX_PINS as i32,
-        wake: WAKE_FUTEX,
-        wakeFd: None,
+        wake,
+        wakeFd: wake_fd,
         flags: 0,
     };
     (request, page)
@@ -294,7 +336,7 @@ fn a_subscription_call_answered_off_its_thread_is_refused() {
 fn a_unix_session_that_passes_no_fds_cannot_subscribe() {
     let publisher = publisher();
     let (name, server) = serve(publisher.as_binder());
-    let config = RpcClientConfig::unix_abstract(name, WIRE).incoming_connections(1);
+    let config = client(&name).incoming_connections(1);
     let session = RpcSession::setup_client_android13plus_with_config(config).unwrap();
     let topic = session.get_root().unwrap();
     let refused = Subscriber::<Bytes>::builder().subscribe(&topic);

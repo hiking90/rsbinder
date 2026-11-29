@@ -41,7 +41,8 @@ pub enum StreamError {
     /// A header that is no header.
     Wire(WireError),
     /// A frame counts descriptors that did not come, descriptors came that no frame counts, or
-    /// the system dropped some for want of room.
+    /// the system dropped some for want of room or of descriptor numbers (Linux's
+    /// `MSG_CTRUNC`, FreeBSD's `EMFILE`/`ENFILE` from the read).
     Descriptors,
 }
 
@@ -126,6 +127,10 @@ impl Inbox {
             Err(error) => {
                 if error == Errno::AGAIN || error == Errno::WOULDBLOCK {
                     return Ok(false);
+                }
+                // FreeBSD's `MSG_CTRUNC`: the read fails, the bytes stay, the descriptors go.
+                if error == Errno::MFILE || error == Errno::NFILE {
+                    return Err(StreamError::Descriptors);
                 }
                 return Err(StreamError::Io(error.into()));
             }

@@ -158,6 +158,13 @@ jobs:
           cargo check --target x86_64-unknown-freebsd \
             --features rsbinder/rpc,rsbinder/broker,rsbinder-broker/broker,rsbinder-tools/broker \
             -p rsbinder -p rsbinder-fmq -p rsbinder-broker -p rsbinder-topic -p rsbinder-tools
+      - name: Check the FreeBSD test code
+        # The tests of shared memory, FMQ and topics run on FreeBSD (plan 22) and are gated
+        # per OS; this keeps the gates compiling where no FreeBSD machine runs them.
+        run: |
+          cargo clippy --target x86_64-unknown-freebsd --all-targets \
+            --features rsbinder/rpc,rsbinder/broker,tests/broker,tests/rpc \
+            -p rsbinder -p rsbinder-fmq -p rsbinder-topic -p tests -- -D warnings
       - name: Check rustdoc
         # docs.rs builds `rsbinder` with `all-features`, so a link that only
         # resolves with `rpc` on still ships — but anyone running `cargo doc`

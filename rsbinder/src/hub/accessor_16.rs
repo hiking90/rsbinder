@@ -180,10 +180,10 @@ impl IBinder for AccessorRoot {
 /// 3–5 follow `toBinderService`, which returns the `addConnection`
 /// status as is and `Status::fromStatusT` of a session failure.
 ///
-/// - `accessor` is not an `IAccessor`: [`StatusCode::BadType`](crate::StatusCode::BadType).
+/// - `accessor` is not an `IAccessor`: [`StatusCode::BadType`].
 /// - `getInstanceName` fails: that call's `Status`, unchanged.
 /// - The accessor reports another instance name:
-///   [`StatusCode::NameNotFound`](crate::StatusCode::NameNotFound). No
+///   [`StatusCode::NameNotFound`]. No
 ///   connection is requested from such an accessor.
 /// - `addConnection` fails: that call's `Status`, unchanged — typically a
 ///   service-specific error carrying one of the `IAccessor::ERROR_*`
@@ -191,12 +191,12 @@ impl IBinder for AccessorRoot {
 ///   `ERROR_FAILED_TO_CONNECT_TO_SOCKET` into a null service so the
 ///   caller retries; here it is this `Err`, and the retry is the caller's.
 /// - The connection is an `AF_INET`/`AF_INET6` socket:
-///   [`StatusCode::BadType`](crate::StatusCode::BadType), unless
+///   [`StatusCode::BadType`], unless
 ///   `rpc::set_accessor_plaintext_inet(true)` was called (feature
 ///   `rpc-tcp-debug`). Without that feature every inet socket is `BadType`,
 ///   as any family with no backend is.
 /// - The RPC handshake, the root request, or the wrapper fails: the
-///   [`StatusCode`](crate::StatusCode) of that failure as a `Status`.
+///   [`StatusCode`] of that failure as a `Status`.
 ///
 /// Every failure is also logged at `warn` with the instance name.
 ///
@@ -284,14 +284,14 @@ static ACCESSOR_PLAINTEXT_INET: std::sync::atomic::AtomicBool =
 /// socket, process-wide; returns the value it replaces. Off by default.
 ///
 /// The switch is read by the accessor path only
-/// ([`try_resolve_accessor`](crate::hub::android_16::try_resolve_accessor),
+/// ([`try_resolve_accessor`],
 /// [`try_resolve_via_process_local`](crate::hub::android_16::try_resolve_via_process_local)
 /// and a service manager lookup that resolves an accessor). There the
 /// accessor, not this process, picks the socket, and an inet socket runs
 /// the `rpc-tcp-debug` transport: no encryption, no peer identity
 /// ([`PeerIdentity::Anonymous`](crate::rpc::PeerIdentity::Anonymous)).
 /// With the switch off such a socket is refused with
-/// [`StatusCode::BadType`](crate::StatusCode::BadType) and an `error` log
+/// [`StatusCode::BadType`] and an `error` log
 /// that names this function.
 ///
 /// The `rpc-tcp-debug` feature is not enough by itself because Cargo

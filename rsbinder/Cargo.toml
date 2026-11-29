@@ -214,6 +214,10 @@ required-features = ["macros", "rpc"]
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
+# A named `shm_open` object opened read-only, for a test of adopting one (`shared.rs`).
+[target.'cfg(target_os = "freebsd")'.dev-dependencies]
+rustix = { workspace = true, features = ["shm"] }
+
 # Plan 4-7a: POSIX `shm_open` backing for `shared_memory::MemoryHeapBase`
 # on darwin (no `memfd_create`). `shm` implies rustix's `fs`.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -18,13 +18,9 @@ pub(crate) use crate::shm::AtomicU64;
 pub use crate::shm::Element;
 use crate::shm::{self, Bytes, CreateOptions, Deadline, Mapping, RoMapping, Seals, Word};
 
-/// `Unsupported` where no queue can exist: off Linux and Android, or without 64-bit atomics.
+/// `Unsupported` where no queue can exist: without `shm::SUPPORTED`, or without 64-bit atomics.
 pub(crate) fn check_target() -> Result<()> {
-    let runs_a_queue = cfg!(all(
-        any(target_os = "linux", target_os = "android"),
-        target_has_atomic = "64"
-    ));
-    if runs_a_queue {
+    if shm::SUPPORTED && cfg!(target_has_atomic = "64") {
         Ok(())
     } else {
         Err(Error::Unsupported)
@@ -174,8 +170,9 @@ impl<T: Element> MessageQueue<T> {
     /// # Errors
     ///
     /// [`Error::Unsupported`] comes first: on a target that cannot run a
-    /// queue — one that is not Linux or Android, or has no 64-bit atomics —
-    /// it is returned whatever the arguments are, before any system call.
+    /// queue — one that is not Linux, Android or FreeBSD, or has no 64-bit
+    /// atomics — it is returned whatever the arguments are, before any
+    /// system call.
     /// On the other targets: [`Error::BadValue`] for a zero-sized `T` or a
     /// `capacity` outside the bounds above, then [`Error::Os`] when
     /// creating, allocating, sealing or mapping the memfd fails.
@@ -241,8 +238,8 @@ impl<T: Element> MessageQueue<T> {
     /// # Errors
     ///
     /// [`Error::Unsupported`] comes first: on a target that cannot run a
-    /// queue — one that is not Linux or Android, or has no 64-bit atomics —
-    /// it is returned whatever `desc` and `policy` hold, before any system
+    /// queue — one that is not Linux, Android or FreeBSD, or has no 64-bit
+    /// atomics — it is returned whatever `desc` and `policy` hold, before any system
     /// call. On the other targets: [`Error::Os`] when an fd cannot be
     /// duplicated, [`Error::InvalidDescriptor`] for a descriptor the checks
     /// above or `policy` refuse, and [`Error::Os`] when a system call those
@@ -334,7 +331,7 @@ impl<T: Element> MessageQueue<T> {
     /// wrap.
     ///
     /// ```
-    /// # #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// # #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     /// # fn main() -> Result<(), rsbinder_fmq::Error> {
     /// let mut queue = rsbinder_fmq::MessageQueue::<u32>::create(8, false)?;
     /// if let Some(mut txn) = queue.begin_write(3)? {
@@ -344,7 +341,7 @@ impl<T: Element> MessageQueue<T> {
     /// }
     /// assert_eq!(queue.available_to_read()?, 3);
     /// # Ok(()) }
-    /// # #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    /// # #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     /// # fn main() {}
     /// ```
     pub fn begin_write(&mut self, n: usize) -> Result<Option<WriteTxn<'_, T>>> {
@@ -483,8 +480,8 @@ impl<T: Element> MessageQueue<T> {
     }
 
     /// [`write`](Self::write), waiting on the EventFlag for
-    /// [`NOT_FULL`](crate::NOT_FULL) while the items do not fit and setting
-    /// [`NOT_EMPTY`](crate::NOT_EMPTY) once they are in: libfmq's
+    /// [`NOT_FULL`] while the items do not fit and setting
+    /// [`NOT_EMPTY`] once they are in: libfmq's
     /// `writeBlocking(data, count, timeOutNanos)`.
     /// [`write_blocking_with`](Self::write_blocking_with) with
     /// [`Notify::WRITE`].
@@ -512,7 +509,7 @@ impl<T: Element> MessageQueue<T> {
     /// wait mask; the wait then takes the bit off the word and tries the
     /// transfer again, so the bit is not seen by anyone else. To stop a
     /// blocked writer from outside, give it a deadline, or wait on the
-    /// [`EventFlag`](crate::EventFlag) yourself and transfer with
+    /// [`EventFlag`] yourself and transfer with
     /// [`write`](Self::write).
     pub fn write_blocking(&mut self, items: &[T], timeout: Option<Duration>) -> Result<()> {
         self.write_blocking_with(items, Notify::WRITE, timeout)
@@ -536,8 +533,8 @@ impl<T: Element> MessageQueue<T> {
     }
 
     /// [`read`](Self::read), waiting on the EventFlag for
-    /// [`NOT_EMPTY`](crate::NOT_EMPTY) while too few elements are available
-    /// and setting [`NOT_FULL`](crate::NOT_FULL) once they are out: libfmq's
+    /// [`NOT_EMPTY`] while too few elements are available
+    /// and setting [`NOT_FULL`] once they are out: libfmq's
     /// `readBlocking(data, count, timeOutNanos)`.
     /// [`read_blocking_with`](Self::read_blocking_with) with
     /// [`Notify::READ`]. The timeout, the failures, and what ends the wait
@@ -911,10 +908,10 @@ pub struct Notify {
 
 impl Notify {
     /// The bits of [`MessageQueue::write_blocking`]: wait on
-    /// [`NOT_FULL`](crate::NOT_FULL), wake [`NOT_EMPTY`](crate::NOT_EMPTY).
+    /// [`NOT_FULL`], wake [`NOT_EMPTY`].
     pub const WRITE: Notify = Notify::new(mask(NOT_FULL), NOT_EMPTY);
     /// The bits of [`MessageQueue::read_blocking`]: wait on
-    /// [`NOT_EMPTY`](crate::NOT_EMPTY), wake [`NOT_FULL`](crate::NOT_FULL).
+    /// [`NOT_EMPTY`], wake [`NOT_FULL`].
     pub const READ: Notify = Notify::new(mask(NOT_EMPTY), NOT_FULL);
 
     /// Wait on `wait`, wake `wake`.
@@ -984,7 +981,7 @@ impl<T: Element> std::fmt::Debug for MessageQueue<T> {
 ///
 /// # Soundness
 ///
-/// Every copy goes through the ring's [`Bytes`](shm::Bytes), which checks
+/// Every copy goes through the ring's [`Bytes`], which checks
 /// the range against the ring's length and gives each ring byte one access
 /// size for every copy, whatever its start and length (see that type); the
 /// caller's slice is ordinary memory on the other side of the copy. `'a` is

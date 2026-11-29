@@ -155,7 +155,7 @@ fn builders_are_shared_across_threads() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),

@@ -10,7 +10,8 @@
 //! (`subscriber.rs`).
 //!
 //! All three are sealed memfds. Each side maps the object it made read-write and the peer's
-//! read-only, and `F_SEAL_FUTURE_WRITE` makes the kernel refuse the peer any other mapping. The
+//! read-only, and the fd it hands over is `shm::share_read_only`'s, which the kernel refuses any
+//! other mapping (`F_SEAL_FUTURE_WRITE` on Linux and Android, capsicum rights on FreeBSD). The
 //! offsets and sizes are fixed in bytes and do not depend on the page size or on the width of a
 //! pointer, since a 32-bit and a 64-bit process may share one object.
 //!
@@ -77,10 +78,11 @@
 //!
 //! The six entry points — [`create_topic`], [`map_topic`], [`create_pool`], [`map_pool`],
 //! [`ControlPage::create`] and [`ControlView::map`] — return `Unsupported` before they look at an
-//! argument where topics cannot work: off Linux and Android, and where `shm::RoWord64::PRESENT` is
-//! `false` (no 8-byte load of a read-only mapping is known not to write there). The three that
-//! make a memfd return it as well on a kernel without `F_SEAL_FUTURE_WRITE`; there is no way to
-//! make any of the objects without that seal.
+//! argument where topics cannot work: off Linux, Android and FreeBSD (`shm::SUPPORTED`), and where
+//! `shm::RoWord64::PRESENT` is `false` (no 8-byte load of a read-only mapping is known not to
+//! write there). The three that make a memfd return it as well where `shm::share_read_only`
+//! cannot make a read-only fd: a Linux kernel without `F_SEAL_FUTURE_WRITE`, a FreeBSD kernel
+//! without capsicum. There is no way to make any of the objects without that protection.
 //!
 //! The three that map check the fd first (`shm::verify_received`: a sealed memfd with every page
 //! present), then its size, then the words that say what it is. For topic memory the size gives
@@ -106,8 +108,6 @@ use rsbinder::fmq::shm::{
     self, Bytes, Carve, CreateOptions, Lendable, Mapping, RoBytes, RoCarve, RoLendable, RoMapping,
     RoWord32, RoWord64, Seals, Word, Words,
 };
-#[cfg(test)]
-use rsbinder::fmq::Errno;
 use rsbinder::fmq::{Descriptor, Error, Flavor, Grantor, Result};
 
 use crate::pool::{GenerationLoads, Generations, LendError, LentSlot, Pin, Pins, Slots};
@@ -185,9 +185,10 @@ pub(crate) fn seen_field(seq: u32) -> u32 {
     seq << SEEN_SHIFT
 }
 
-/// `Unsupported` where topics cannot work: off Linux and Android, or where `RoWord64` has no value.
+/// `Unsupported` where topics cannot work: where `rsbinder_fmq` makes no shared memory
+/// (`shm::SUPPORTED`), or where `RoWord64` has no value.
 pub(crate) fn check_target() -> Result<()> {
-    if RoWord64::PRESENT && cfg!(any(target_os = "linux", target_os = "android")) {
+    if RoWord64::PRESENT && shm::SUPPORTED {
         Ok(())
     } else {
         Err(Error::Unsupported)
@@ -196,32 +197,21 @@ pub(crate) fn check_target() -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// Set by a test: `add_seals` then answers as a kernel without `F_SEAL_FUTURE_WRITE` does.
+    /// Set by a test: `share` then answers as a kernel without `F_SEAL_FUTURE_WRITE` does.
     pub(crate) static NO_FUTURE_WRITE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-/// Add `seals` to `fd`: `shm::add_seals`, behind the switch above.
-fn add_seals(fd: BorrowedFd<'_>, seals: Seals) -> Result<()> {
+/// Seal a mapped memfd and make it the peers' fd, which none can map writable (`share_read_only`).
+fn share(fd: OwnedFd) -> Result<OwnedFd> {
     #[cfg(test)]
-    if seals.contains(Seals::FUTURE_WRITE) && NO_FUTURE_WRITE.get() {
-        // The errno a kernel answers for a seal it does not know.
-        let einval = Errno::from_raw(rustix::io::Errno::INVAL.raw_os_error());
-        return Err(Error::Os(einval));
+    if NO_FUTURE_WRITE.get() {
+        return Err(Error::Unsupported);
     }
-    shm::add_seals(fd, seals)
+    shm::share_read_only(fd, Seals::GROW | Seals::SHRINK | Seals::SEAL)
 }
 
-/// Seal a memfd this process has mapped: no resizing, no new writable mapping, no further seal.
-fn seal(fd: BorrowedFd<'_>) -> Result<()> {
-    let seals = Seals::GROW | Seals::SHRINK | Seals::FUTURE_WRITE | Seals::SEAL;
-    match add_seals(fd, seals) {
-        Err(e) if shm::seal_unsupported(seals, &e) => Err(Error::Unsupported),
-        other => other,
-    }
-}
-
-/// A memfd laid out by `fill` through a writable mapping, then sealed, which refuses later ones.
+/// A memfd laid out by `fill` through a writable mapping, then shared: its only fd maps read-only.
 fn make<T>(
     name: &str,
     size: u64,
@@ -230,8 +220,7 @@ fn make<T>(
 ) -> Result<(OwnedFd, T)> {
     let fd = shm::create(size, &CreateOptions::new(name).populate(populate))?;
     let laid = fill(Mapping::map(fd.as_fd(), 0, size)?)?;
-    seal(fd.as_fd())?;
-    Ok((fd, laid))
+    Ok((share(fd)?, laid))
 }
 
 /// Map a peer's fd read-only once it passes [`shm::verify_received`] and `sized` (its size).
@@ -333,8 +322,10 @@ impl Stores for Stored {
     }
 
     fn wake_seq(&self) {
-        // Fails only where the system call does not exist; there no subscriber can sleep either.
-        let _ = shm::futex_wake(&self.seq, std::num::NonZeroU32::MAX);
+        // No subscriber sleeps on `seq` where its read-only mapping cannot (`shm::RO_WAIT`).
+        if shm::RO_WAIT {
+            let _ = shm::futex_wake(&self.seq, std::num::NonZeroU32::MAX);
+        }
     }
 
     fn store_ring(&self, position: u64, src: &[u8]) {
@@ -755,7 +746,11 @@ impl LoadedPool {
     }
 
     /// The addresses the slots cover, for tests that a sample lies in them.
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        test,
+        not(loom),
+        any(target_os = "linux", target_os = "android", target_os = "freebsd")
+    ))]
     pub(crate) fn addresses(&self) -> std::ops::Range<usize> {
         let start = self.area.as_ptr() as usize;
         start..start + self.area.len()
@@ -936,7 +931,7 @@ mod heap {
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),
@@ -945,7 +940,10 @@ mod heap {
 ))]
 mod tests;
 
-#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+))]
 mod unsupported_tests {
     use super::*;
 
