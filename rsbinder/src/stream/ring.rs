@@ -1339,8 +1339,11 @@ impl<T> Drop for Consumer<T> {
     }
 }
 
-// `MessageQueue::create` is `Unsupported` off Linux/Android.
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+// `MessageQueue::create` is `Unsupported` off Linux, Android and FreeBSD.
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
 mod tests {
     use super::*;
     use rsbinder_fmq::shm::spin::SPIN;

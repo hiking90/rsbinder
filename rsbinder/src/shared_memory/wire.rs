@@ -478,7 +478,12 @@ impl IMemoryHeap for UnresolvedHeap {
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )
 ))]
 mod tests {
     use super::*;

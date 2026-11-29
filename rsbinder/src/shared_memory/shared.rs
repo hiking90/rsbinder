@@ -202,39 +202,21 @@ pub(crate) fn is_ashmem_fd(fd: std::os::fd::BorrowedFd<'_>) -> bool {
     rsbinder_fmq::shm::is_ashmem_fd(fd)
 }
 
-/// Whether the kernel refuses `fd` a writable mapping, by what the fd itself reports.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Whether the kernel refuses `fd` a writable mapping, by what the fd itself reports:
+/// `rsbinder_fmq::shm::write_refused` (access mode, ashmem prot mask, write seals, and on
+/// FreeBSD the fd's capsicum rights).
 pub(crate) fn write_sealed<F: AsFd>(fd: F) -> bool {
-    use rustix::fs::OFlags;
-    // `mmap` gives `PROT_WRITE` `MAP_SHARED` only to an fd open `O_RDWR`, whatever its seals.
-    if rustix::fs::fcntl_getfl(fd.as_fd()).is_ok_and(|fl| fl & OFlags::ACCMODE != OFlags::RDWR) {
-        return true;
-    }
-    // ashmem answers `F_GET_SEALS` with `EINVAL`; its read-only state is the prot mask.
-    if is_ashmem_fd(fd.as_fd()) {
-        // `false` when the ioctl fails: the region is then offered as writable.
-        return rsbinder_fmq::shm::ashmem_write_protected(fd.as_fd()).unwrap_or(false);
-    }
-    rsbinder_fmq::shm::seals(fd.as_fd())
-        .map(|s| super::heap::seals_forbid_writing(s.bits()))
-        .unwrap_or(false)
-}
-
-/// Whether the kernel refuses `fd` a writable mapping, by what the fd itself reports.
-#[cfg(target_os = "macos")]
-pub(crate) fn write_sealed<F: AsFd>(fd: F) -> bool {
-    super::heap::is_read_only_fd(fd)
-}
-
-/// Whether the kernel refuses `fd` a writable mapping; nothing reports it on this target.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-pub(crate) fn write_sealed<F: AsFd>(_fd: F) -> bool {
-    false
+    rsbinder_fmq::shm::write_refused(fd.as_fd())
 }
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )
 ))]
 mod tests {
     use super::*;
@@ -326,12 +308,14 @@ mod tests {
         assert_eq!(&b, b"ok");
     }
 
+    /// Linux seals the file, which any holder may; macOS and FreeBSD limit the exported fd,
+    /// which only its owner makes.
     #[test]
-    fn received_region_cannot_be_sealed_on_macos_but_can_on_linux() {
+    fn a_received_region_can_be_sealed_only_where_the_seal_is_the_files() {
         let owner = SharedMemory::create(page()).unwrap();
         let rx = SharedMemory::from_fd(OwnedFd::from(owner.to_parcel_fd().unwrap())).unwrap();
         let r = rx.seal_read_only();
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "freebsd")) {
             assert_eq!(r.unwrap_err(), StatusCode::InvalidOperation);
         } else {
             r.unwrap();

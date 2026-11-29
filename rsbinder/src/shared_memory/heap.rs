@@ -51,7 +51,7 @@ fn page_size() -> usize {
 }
 
 /// Region for `size` data bytes and whether huge pages fill it: whole huge pages from half of one.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn contents_region(size: usize, huge_page: Option<usize>) -> (usize, bool) {
     let whole = huge_page
         .filter(|huge| *huge > 0 && size >= huge / 2)
@@ -87,7 +87,7 @@ impl Mapping {
     }
 
     /// Writable mapping of an empty region's first `len` bytes, every page backed, huge if granted.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn map_huge(fd: &OwnedFd, len: usize) -> Result<Self> {
         let mapping = shm::Mapping::map(fd.as_fd(), 0, len as u64)?;
         mapping.populate_huge_pages();
@@ -232,6 +232,44 @@ mod backend {
         matches!(chosen, Some(choice) if choice != "never" && choice != "deny")
     }
 
+    pub(super) use super::memfd_io::{read_exact_at, write_all};
+
+    /// AOSP `MemoryHeapBase` seal set; run *after* the owner mapping, which FUTURE_WRITE blocks.
+    pub(super) fn seal(fd: &OwnedFd, flags: u32) -> Result<()> {
+        let mut seals = Seals::GROW | Seals::SHRINK;
+        if flags & FLAG_READ_ONLY != 0 {
+            seals |= Seals::FUTURE_WRITE;
+        }
+        if flags & FLAG_MEMFD_ALLOW_SEALING == 0 {
+            seals |= Seals::SEAL;
+        }
+        match shm::add_seals(fd.as_fd(), seals) {
+            Ok(()) => Ok(()),
+            // Pre-5.1 kernel lacks FUTURE_WRITE: apply the rest; `seals()` shows the gap.
+            Err(e) if shm::seal_unsupported(seals, &e) => {
+                log::warn!("memfd F_SEAL_FUTURE_WRITE unsupported by this kernel; read-only heap is not write-sealed");
+                shm::add_seals(fd.as_fd(), seals.difference(Seals::FUTURE_WRITE))?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`seal`] for a region `with_contents` filled through `pwrite(2)`, which no mapping holds.
+    pub(super) fn seal_contents(fd: &OwnedFd, flags: u32) -> Result<()> {
+        seal(fd, flags)
+    }
+
+    pub(super) fn get_seals(fd: &OwnedFd) -> Option<u32> {
+        shm::seals(fd.as_fd()).ok().map(Seals::bits)
+    }
+}
+
+/// `pwrite(2)` and `pread(2)` of a whole buffer, for the memfd backends.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+mod memfd_io {
+    use super::*;
+
     /// `pwrite(2)` of all of `data` from offset 0, the fd position unmoved; runs before the seals.
     pub(super) fn write_all(fd: &OwnedFd, mut data: &[u8]) -> Result<()> {
         use rustix::io::Errno;
@@ -266,30 +304,66 @@ mod backend {
         }
         Ok(())
     }
+}
 
-    /// AOSP `MemoryHeapBase` seal set; run *after* the owner mapping, which FUTURE_WRITE blocks.
+/// FreeBSD: a memfd, and for read-only peers a capsicum-limited duplicate (macOS: `O_RDONLY`).
+#[cfg(target_os = "freebsd")]
+mod backend {
+    use super::*;
+    use shm::Seals;
+
+    pub(super) use super::memfd_io::{read_exact_at, write_all};
+
+    /// The owner's fd and the read-only duplicate made at once, before any mapping or seal.
+    pub(super) fn create(name: &str, size: usize) -> Result<Created> {
+        let fd = shm::create(size as u64, &shm::CreateOptions::new(name))?;
+        // A kernel without capsicum has no read-only fd to give: refuse, never export `fd` instead.
+        let ro = shm::share_read_only(fd.try_clone()?, Seals::empty())?;
+        Ok(Created {
+            fd,
+            ro_fd: Some(ro),
+        })
+    }
+
+    /// No shared memory huge pages are asked for on this target.
+    pub(super) fn huge_page_size() -> Option<usize> {
+        None
+    }
+
+    /// `GROW | SHRINK`, `SEAL` unless [`FLAG_MEMFD_ALLOW_SEALING`]; read-only is the exported fd.
     pub(super) fn seal(fd: &OwnedFd, flags: u32) -> Result<()> {
         let mut seals = Seals::GROW | Seals::SHRINK;
-        if flags & FLAG_READ_ONLY != 0 {
-            seals |= Seals::FUTURE_WRITE;
-        }
         if flags & FLAG_MEMFD_ALLOW_SEALING == 0 {
             seals |= Seals::SEAL;
         }
-        match shm::add_seals(fd.as_fd(), seals) {
-            Ok(()) => Ok(()),
-            // Pre-5.1 kernel lacks FUTURE_WRITE: apply the rest; `seals()` shows the gap.
-            Err(e) if shm::seal_unsupported(seals, &e) => {
-                log::warn!("memfd F_SEAL_FUTURE_WRITE unsupported by this kernel; read-only heap is not write-sealed");
-                shm::add_seals(fd.as_fd(), seals.difference(Seals::FUTURE_WRITE))?;
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
+        shm::add_seals(fd.as_fd(), seals)?;
+        Ok(())
+    }
+
+    /// [`seal`], plus `F_SEAL_WRITE` for a read-only region, which no mapping holds yet.
+    pub(super) fn seal_contents(fd: &OwnedFd, flags: u32) -> Result<()> {
+        if flags & FLAG_READ_ONLY != 0 {
+            shm::add_seals(fd.as_fd(), Seals::WRITE)?;
+        }
+        seal(fd, flags)
+    }
+
+    /// Owner switches export to the read-only fd; a received fd passes only if already refused.
+    pub(super) fn seal_future_write(fd: &OwnedFd, ro: Option<&OwnedFd>) -> Result<()> {
+        if ro.is_some() || shm::write_refused(fd.as_fd()) {
+            Ok(())
+        } else {
+            Err(StatusCode::InvalidOperation)
         }
     }
 
+    /// `F_GET_SEALS`, plus `SEAL_FUTURE_WRITE` for an fd whose rights refuse a writable mapping.
     pub(super) fn get_seals(fd: &OwnedFd) -> Option<u32> {
-        shm::seals(fd.as_fd()).ok().map(Seals::bits)
+        let mut seals = shm::seals(fd.as_fd()).ok()?.bits();
+        if !seals_forbid_writing(seals) && shm::write_refused(fd.as_fd()) {
+            seals |= SEAL_FUTURE_WRITE;
+        }
+        Some(seals)
     }
 }
 
@@ -371,7 +445,12 @@ mod backend {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "macos"
+)))]
 mod backend {
     use super::*;
 
@@ -387,12 +466,6 @@ mod backend {
     pub(super) fn get_seals(_fd: &OwnedFd) -> Option<u32> {
         None
     }
-}
-
-/// macOS: whether `fd` is an `O_RDONLY` handle (the darwin write seal).
-#[cfg(target_os = "macos")]
-pub(super) fn is_read_only_fd<F: AsFd>(fd: F) -> bool {
-    backend::is_read_only_fd(fd)
 }
 
 /// What [`MappedHeap::from_fd`] requires of a received fd before it maps `size` bytes at `offset`.
@@ -421,14 +494,15 @@ pub(crate) fn check_extent(fd: &OwnedFd, size: usize, offset: usize) -> Result<(
 
 /// Copies a memfd's first `dst.len()` bytes out with `pread(2)`, which takes none of the page
 /// faults a copy through a mapping does. `Ok(false)`, with `dst` as it was, where that is not
-/// available: an fd that is not a memfd (ashmem), and every target but Linux and Android.
+/// available: an fd that is not a memfd (ashmem), and every target but Linux, Android and
+/// FreeBSD.
 pub(crate) fn read_memfd(fd: &OwnedFd, dst: &mut [u8]) -> Result<bool> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     if backend::get_seals(fd).is_some() {
         backend::read_exact_at(fd, 0, dst)?;
         return Ok(true);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let _ = (fd, dst);
     Ok(false)
 }
@@ -443,6 +517,7 @@ pub const fn is_supported() -> bool {
     cfg!(any(
         target_os = "linux",
         target_os = "android",
+        target_os = "freebsd",
         target_os = "macos"
     ))
 }
@@ -521,7 +596,12 @@ impl MemoryHeapBase {
     /// where its small pages are 512 of each. That mapping takes the `SIGBUS`, and the region
     /// is up to twice the data. Whole huge pages that pass `i32::MAX` bytes are not used: AOSP
     /// `readBlob` takes the region's size as an `int`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    ///
+    /// FreeBSD takes the `pwrite(2)` path always (no huge pages are asked for), and a
+    /// [`FLAG_READ_ONLY`] region gets `F_SEAL_WRITE`, which the kernel takes because no mapping
+    /// holds the region yet: there the file refuses a writable mapping to every fd, as
+    /// `F_SEAL_FUTURE_WRITE` does on Linux.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub(crate) fn with_contents(data: &[u8], flags: u32, name: &str) -> Result<Self> {
         if data.is_empty() {
             return Err(StatusCode::BadValue);
@@ -539,7 +619,11 @@ impl MemoryHeapBase {
             backend::write_all(&fd, data)?;
             None
         };
-        backend::seal(&fd, flags)?;
+        if huge {
+            backend::seal(&fd, flags)?;
+        } else {
+            backend::seal_contents(&fd, flags)?;
+        }
         Ok(Self(HeapInner {
             fd,
             ro_fd,
@@ -557,7 +641,7 @@ impl MemoryHeapBase {
     }
 
     /// A region that holds `data`, sealed per `flags`: what `Parcel::write_blob` sends.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     pub(crate) fn with_contents(data: &[u8], flags: u32, name: &str) -> Result<Self> {
         let heap = Self::new_named(data.len(), flags, name)?;
         heap.write_at(0, data)?;
@@ -818,7 +902,12 @@ impl IMemoryHeap for MappedHeap {
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )
 ))]
 mod tests {
     use super::*;
@@ -1027,7 +1116,7 @@ mod tests {
 
     /// Data from half a huge page on holds whichever way this system fills its region.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn with_contents_holds_a_region_past_a_huge_page() {
         let system = backend::huge_page_size();
         // The lengths below scale with the huge page: 512 MiB on arm64 with 64 KiB pages.
@@ -1048,7 +1137,13 @@ mod tests {
             assert_eq!(owner.size(), region);
             let fd = OwnedFd::from(owner.to_parcel_fd().unwrap());
             // Every page is backed when the fd leaves: the peer's first read allocates nothing.
-            let backed = rustix::fs::fstat(&fd).unwrap().st_blocks as usize * 512;
+            // FreeBSD counts a memfd's `st_blocks` in pages, not in 512-byte units.
+            let unit = if cfg!(target_os = "freebsd") {
+                page_size()
+            } else {
+                512
+            };
+            let backed = rustix::fs::fstat(&fd).unwrap().st_blocks as usize * unit;
             assert!(backed >= owner.size(), "len {len}: {backed} backed");
             assert_eq!(rustix::fs::tell(&fd).unwrap(), 0);
             let mut got = vec![0u8; len];
@@ -1060,7 +1155,7 @@ mod tests {
 
     /// `read_memfd` reads what a mapping reads, a later write included, and no fd but a memfd.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn read_memfd_reads_the_region_and_only_a_memfd() {
         let ps = page_size();
         let data: Vec<u8> = (0..ps * 3).map(|i| (i % 249) as u8).collect();
@@ -1262,6 +1357,77 @@ mod tests {
                     StatusCode::BadValue
                 );
             }
+        }
+    }
+
+    /// FreeBSD: kernel seals, and a read-only export that is an fd limited by capsicum rights.
+    #[cfg(target_os = "freebsd")]
+    mod freebsd {
+        use super::*;
+
+        #[test]
+        fn default_seals_are_grow_shrink_seal() {
+            let h = MemoryHeapBase::new(4096, 0).unwrap();
+            assert_eq!(h.seals(), Some(SEAL_GROW | SEAL_SHRINK | SEAL_SEAL));
+        }
+
+        #[test]
+        fn a_read_only_heap_exports_an_fd_that_maps_for_reading_only() {
+            let h = MemoryHeapBase::new(4096, FLAG_READ_ONLY).unwrap();
+            assert_ne!(h.seals().unwrap() & SEAL_FUTURE_WRITE, 0);
+            h.write_at(0, b"ok").unwrap();
+            let fd = OwnedFd::from(h.to_parcel_fd().unwrap());
+            // A receiver that lies about the flag is stopped by the fd's rights.
+            assert!(MappedHeap::from_fd(fd.try_clone().unwrap(), h.size(), 0, 0).is_err());
+            assert!(rustix::io::pwrite(&fd, b"x", 0).is_err());
+            let rx = MappedHeap::from_fd_strict(fd, h.size(), 0, FLAG_READ_ONLY).unwrap();
+            let mut b = [0u8; 2];
+            rx.read_at(0, &mut b).unwrap();
+            assert_eq!(&b, b"ok");
+        }
+
+        #[test]
+        fn seal_future_write_switches_the_export_and_a_receiver_cannot() {
+            let h = MemoryHeapBase::new(4096, 0).unwrap();
+            assert_eq!(h.seals().unwrap() & SEAL_FUTURE_WRITE, 0);
+            h.seal_future_write().unwrap();
+            assert_ne!(h.seals().unwrap() & SEAL_FUTURE_WRITE, 0);
+            let rw = MemoryHeapBase::new(4096, 0).unwrap();
+            let rx =
+                MappedHeap::from_parcel_fd(rw.to_parcel_fd().unwrap(), rw.size(), 0, 0).unwrap();
+            assert_eq!(
+                rx.seal_future_write().unwrap_err(),
+                StatusCode::InvalidOperation
+            );
+        }
+
+        #[test]
+        fn a_read_only_blob_is_write_sealed_on_the_file() {
+            let data = vec![7u8; page_size() * 2];
+            let h = MemoryHeapBase::with_contents(&data, FLAG_READ_ONLY, "blob").unwrap();
+            let s = h.seals().unwrap();
+            assert_ne!(s & SEAL_WRITE, 0, "{s:#x}");
+            // The file's seal refuses the owner's own fd too.
+            assert!(Mapping::map(&h.0.fd, h.size(), 0, true).is_err());
+        }
+
+        #[test]
+        fn strict_rejects_an_fd_that_is_not_shrink_sealed() {
+            let ps = page_size();
+            let raw =
+                rustix::fs::memfd_create("unsealed", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+            rustix::fs::ftruncate(&raw, ps as u64).unwrap();
+            assert_eq!(
+                MappedHeap::from_fd_strict(raw, ps, 0, 0).unwrap_err(),
+                StatusCode::BadValue
+            );
+            let rw = MemoryHeapBase::new(4096, 0).unwrap();
+            let fd = || OwnedFd::from(rw.to_parcel_fd().unwrap());
+            MappedHeap::from_fd_strict(fd(), ps, 0, 0).unwrap();
+            assert_eq!(
+                MappedHeap::from_fd_strict(fd(), ps, 0, FLAG_READ_ONLY).unwrap_err(),
+                StatusCode::BadValue
+            );
         }
     }
 
