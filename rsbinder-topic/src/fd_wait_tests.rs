@@ -8,7 +8,6 @@
 //!
 //! "Bytes" here are the publisher's sends on the sockets, which it counts.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1081,47 +1080,55 @@ mod reactor {
     }
 
     /// The caller's fd, as the reactor takes it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     struct Theirs(std::os::fd::RawFd);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl AsRawFd for Theirs {
         fn as_raw_fd(&self) -> std::os::fd::RawFd {
             self.0
         }
     }
 
-    /// The caller registered the fd already; each refusal errs until the reactor takes the fd.
-    /// epoll refuses a second registration of an fd (`EEXIST`); a kqueue takes it as a change of
-    /// the first, so FreeBSD has no refusal to see.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// The caller's registration of `wait_fd()` with the runtime `recv_async` waits on is its
+    /// own, made before the subscriber's or after: a publish wakes the receive while it lives and
+    /// once it is dropped. epoll would refuse a second registration of one fd number (`EEXIST`),
+    /// and a kqueue keeps one for both, which the caller's change or drop takes from the
+    /// subscriber.
     #[test]
-    fn a_reactor_that_refuses_the_fd_is_a_runtime_error_and_not_a_cancel() {
+    fn a_callers_registration_of_the_fd_on_the_same_runtime_is_its_own() {
         use tokio::io::{unix::AsyncFd, Interest};
         let runtime = runtime();
-        let publisher = topic(64 << 10);
-        let mut subscriber = fd_subscriber(&publisher);
-        let fd = Theirs(subscriber.wait_fd().unwrap().as_raw_fd());
-        let refused = Err(RecvError::Runtime(std::io::ErrorKind::AlreadyExists));
-        let theirs = runtime.block_on(async {
+        let publisher = Arc::new(topic(64 << 10));
+        // `recv_async` of record `n`, published once the receive sleeps.
+        let receive = |subscriber: &mut Subscriber<Bytes>, n: u32| {
+            let local = subscriber.local().clone();
+            let publisher = Arc::clone(&publisher);
+            let publishing = thread::spawn(move || {
+                eventually("the receive sleeps", || local.is_parked());
+                publisher.publish(&num(n)).unwrap();
+            });
+            let got = runtime.block_on(async {
+                let waited = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
+                waited.map(|got| got.map(|bytes| value(&bytes)))
+            });
+            assert_eq!(got.ok(), Some(Ok(n)));
+            publishing.join().unwrap();
+        };
+        for theirs_first in [true, false] {
+            let mut subscriber = fd_subscriber(&publisher);
+            if !theirs_first {
+                receive(&mut subscriber, 1);
+            }
+            let fd = Theirs(subscriber.wait_fd().unwrap().as_raw_fd());
+            let _enter = runtime.enter();
             // SAFETY: the subscriber, which owns the fd, outlives this registration.
             let theirs = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
             let theirs = theirs.unwrap();
-            for _ in 0..2 {
-                let refused_now = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
-                let refused_now = refused_now.expect("a refusal that did not return");
-                assert_eq!(refused_now.map(drop), refused);
-            }
-            theirs
-        });
-        drop(theirs);
-        publisher.publish(&num(4)).unwrap();
-        let got = runtime.block_on(async {
-            let waited = tokio::time::timeout(WAIT, subscriber.recv_async()).await;
-            waited.map(|got| got.map(|bytes| value(&bytes)))
-        });
-        assert_eq!(got.ok(), Some(Ok(4)));
+            receive(&mut subscriber, 2);
+            drop(theirs);
+            receive(&mut subscriber, 3);
+        }
         // With no record, the wait registers the fd now and an interrupt ends it as `Cancelled`.
+        let mut subscriber = fd_subscriber(&publisher);
         let interrupter = subscriber.interrupter();
         let local = subscriber.local().clone();
         let receiving = runtime.spawn(async move {

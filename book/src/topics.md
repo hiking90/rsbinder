@@ -320,8 +320,8 @@ A topic for each key:
 - One thread waits for many subscriptions with `Wake::Fd` and `wait_any`. A
   `Wake::Futex` wait holds a thread for each subscription.
 - Each `Wake::Fd` subscription holds two file descriptors in the subscriber's
-  process and one in the publisher's, so the publisher holds one for each key
-  and subscriber.
+  process, three once it has called `recv_async`, and one in the publisher's,
+  so the publisher holds one for each key and subscriber.
 - A name in the registry is 1 to 127 bytes of `[A-Za-z0-9._/-]`, and the
   registry holds at most `registry::MAX_NAMES` (10,000). There is no watch of
   a prefix: a subscriber finds keys added later by calling `list(prefix)`

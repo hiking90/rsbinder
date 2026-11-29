@@ -491,6 +491,14 @@ peers; peers of either release still subscribe to each other.
 
 ### Fixed
 
+- A topic `Wake::Fd` subscriber's `recv_async` registers a duplicate of the
+  fd `Wait::wait_fd` returns with the runtime's reactor, so an event loop may
+  register `wait_fd` with that same runtime. On Linux that registration, or
+  `recv_async` after it, failed with `EEXIST`
+  (`RecvError::Runtime(AlreadyExists)`); on FreeBSD the two shared one
+  kqueue registration, and `recv_async` slept through commits while the
+  caller's lived or after it was dropped. The subscriber holds one more file
+  descriptor from its first `recv_async` on.
 - A stream or topic `*_async` wait made as soon as the last one ended takes the
   thread that ran that wait. The thread was not counted as free until it had
   told its caller, so waits made one after another could hold two or three

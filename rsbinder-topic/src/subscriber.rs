@@ -16,9 +16,9 @@
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
-use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(feature = "tokio")]
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -118,7 +118,10 @@ pub enum Wake {
     /// for several with [`wait_any`](crate::wait_any) or an event loop of its own, and
     /// `recv_async` waits on the runtime's reactor without holding a thread. One file descriptor
     /// to poll; the subscription holds two in this process (both ends of a socket pair it makes,
-    /// one to poll and one to wake its own waits with) and the publisher one.
+    /// one to poll and one to wake its own waits with) and the publisher one. From its first
+    /// `recv_async` on it holds a third: a duplicate of the one to poll, which the runtime's
+    /// reactor watches, so that an event loop of the caller's may register the one to poll with
+    /// that same runtime.
     Fd,
 }
 
@@ -610,8 +613,9 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// before it waits itself. The join lasts until that wait ends, as any wait does, at a
     /// commit, an interrupt or a death. A [`recv_timeout`](Self::recv_timeout) whose
     /// `timeout` passes first looks at the ring once more and does not wait. Besides `recv`'s
-    /// results, [`RecvError::Runtime`] when no thread can be started for the wait, or the reactor
-    /// cannot take the subscription's file descriptor.
+    /// results, [`RecvError::Runtime`] when no thread can be started for the wait, or the
+    /// subscription's file descriptor cannot be duplicated for the reactor (`EMFILE`) or the
+    /// reactor cannot take it.
     ///
     /// # Panics
     ///
@@ -1264,35 +1268,22 @@ impl Drop for Abandon {
     }
 }
 
-/// A [`Wake::Fd`] subscription's fd, registered with the runtime's reactor.
+/// A [`Wake::Fd`] subscription's fd, registered with the runtime's reactor under a number of its
+/// own: a duplicate, so that the caller's registration of [`crate::Wait::wait_fd`] with the same runtime
+/// is another one. epoll refuses a second registration of one fd number (`EEXIST`); a kqueue
+/// keeps one for both, and the later `EV_ADD` or the caller's `EV_DELETE` would take it from this
+/// one.
 #[cfg(feature = "tokio")]
-struct Reactor(AsyncFd<Unowned>);
-
-/// The fd of a subscription's [`FdWake`], with the `Local` whose words own it.
-#[cfg(feature = "tokio")]
-struct Unowned {
-    fd: RawFd,
-    _local: Arc<Local<Parts>>,
-}
-
-#[cfg(feature = "tokio")]
-impl AsRawFd for Unowned {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
+struct Reactor(AsyncFd<OwnedFd>);
 
 #[cfg(feature = "tokio")]
 impl Reactor {
-    fn new(local: &Arc<Local<Parts>>) -> std::io::Result<Self> {
+    fn new(local: &Local<Parts>) -> std::io::Result<Self> {
         let fd = local.words().fd.as_ref().map(FdWake::fd);
         let fd = fd.expect("a `Wake::Fd` subscription waits on the reactor");
-        let unowned = Unowned {
-            fd: fd.as_raw_fd(),
-            _local: Arc::clone(local),
-        };
-        // SAFETY: `unowned` keeps `local` alive, whose words, set once, own the fd as an `OwnedFd`.
-        let registered = unsafe { AsyncFd::register_with_interest(unowned, Interest::READABLE) };
+        let fd = fd.try_clone_to_owned()?;
+        // SAFETY: the `AsyncFd` owns `fd` and closes it only when dropped, after deregistering it.
+        let registered = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
         Ok(Self(registered?))
     }
 
