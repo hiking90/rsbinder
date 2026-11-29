@@ -599,7 +599,14 @@ impl<D> Broker<D> {
                 }
                 Ok(())
             }
-            ToBroker::ExitLooper => Ok(()),
+            ToBroker::ExitLooper => {
+                // It reads no more for its process, though it said it would with its last reply.
+                state.reading = false;
+                if let Some(process) = self.processes.get_mut(&process) {
+                    process.waiting.retain(|other| *other != thread);
+                }
+                Ok(())
+            }
             ToBroker::Wait { consumed } => {
                 if consumed > state.sent {
                     return Err(Violation::WaitAhead {
@@ -1970,6 +1977,23 @@ mod tests {
         println!("a sync call of 64 bytes each way, state machine alone: {each:?}");
         assert!(broker.processes[&manager].buffers.is_empty());
         assert!(broker.processes[&client].buffers.is_empty());
+    }
+
+    /// A thread says it waits with its reply; one that then leaves its loop is given nothing.
+    #[test]
+    fn a_thread_that_left_its_loop_is_given_no_call() {
+        let mut net = Net::default();
+        let (_manager, serving) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        assert_eq!(net.wait(serving), []);
+        assert_eq!(net.send(serving, ToBroker::ExitLooper), []);
+        assert_eq!(net.call(caller, 0, 1, b"kept"), [], "queued, not delivered");
+        // The next thread of the process that waits takes it.
+        let other = net.thread(_manager);
+        let delivered = net.wait(other);
+        assert_eq!(delivered[0].0, To::Thread(other));
+        assert!(matches!(delivered[0].1[..], [Got::Call { code: 1, .. }]));
     }
 
     #[test]

@@ -27,6 +27,14 @@
 //!   (`REPLY_WANTS_COMPLETE`) and waits for it: the `BR_INCREFS` and
 //!   `BR_ACQUIRE` for a binder it carries come before, as the driver sends
 //!   them, while the reply's parcel still holds that binder.
+//! * A `Wait` tells the broker this thread reads with nothing in hand, so that
+//!   work for its process may come to it. It goes with a reply whose
+//!   completion is made here: the thread reads next with nothing between but
+//!   the read that takes that completion, and need not write again to say
+//!   so. It does not go with a call that waits for its reply: until the reply
+//!   the broker gives the thread nothing but what is that call's. Otherwise
+//!   it goes when the read will wait and the broker has not been told since
+//!   the last frame was taken, for nothing the broker knows has changed.
 //! * A transaction's data travels in its frame. Its address in the sender
 //!   is read here, as the driver reads it; in the receiver the data is put
 //!   in memory of this module's and that address goes into the
@@ -125,6 +133,17 @@ struct Link {
     taken: u64,
     /// `BR_*` bytes made here and not yet given to a read.
     pending: Vec<u8>,
+    /// What `taken` was at the last `Wait` sent: none follows until a frame is taken.
+    waited: Option<u64>,
+}
+
+/// Whether the read after `batch` sends a `Wait`: the module's rule for it.
+fn wait_is_due(link: &Link, batch: &Batch<'_>) -> bool {
+    if batch.replied {
+        return true;
+    }
+    let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
+    !in_hand && !batch.called && link.waited != Some(link.taken)
 }
 
 /// Frames back to back for one `sendmsg`, and the descriptors that go with the first of them.
@@ -132,6 +151,10 @@ struct Link {
 struct Batch<'a> {
     frames: Vec<u8>,
     descriptors: Vec<BorrowedFd<'a>>,
+    /// A call that waits for its reply is among the frames made.
+    called: bool,
+    /// A reply whose `BR_TRANSACTION_COMPLETE` was made here is among them.
+    replied: bool,
 }
 
 thread_local! {
@@ -344,6 +367,7 @@ impl BrokerProcess {
             channel,
             taken: 1,
             pending: Vec::new(),
+            waited: None,
         })
     }
 
@@ -416,14 +440,13 @@ impl BrokerProcess {
         let mut batch = Batch::default();
         // SAFETY: the caller's contract.
         let mut done = unsafe { self.frames_of(&mut link, write, consumed, &mut batch) };
-        if let (Ok(()), Some(link)) = (&done, &link) {
-            // With nothing in hand the read will wait: the broker is to know it does.
-            let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
-            if reads && !in_hand {
+        if let (Ok(()), true, Some(link)) = (&done, reads, &mut link) {
+            if wait_is_due(link, &batch) {
                 let wait = ToBroker::Wait {
                     consumed: link.taken,
                 };
                 done = wait.encode(&mut batch.frames).map_err(|_| Errno::INVAL);
+                link.waited = Some(link.taken);
             }
         }
         // The frames before a command that failed go all the same: the driver has done those.
@@ -487,7 +510,9 @@ impl BrokerProcess {
                     let mut frame = Vec::new();
                     // SAFETY: the caller's contract.
                     match unsafe { transaction(argument, reply, &mut frame) } {
-                        Ok((descriptors, completes)) => {
+                        Ok((descriptors, completes, waits)) => {
+                            batch.called |= waits;
+                            batch.replied |= completes;
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
                                 self.write_batch(link.as_deref(), batch)?;
@@ -741,7 +766,7 @@ unsafe fn transaction<'a>(
     argument: &[u8],
     reply: bool,
     out: &mut Vec<u8>,
-) -> Result<(Vec<BorrowedFd<'a>>, bool), Errno> {
+) -> Result<(Vec<BorrowedFd<'a>>, bool, bool), Errno> {
     let size = std::mem::size_of::<binder::binder_transaction_data>();
     if argument.len() < size {
         return Err(Errno::INVAL);
@@ -793,5 +818,6 @@ unsafe fn transaction<'a>(
         out.truncate(before);
         return Err(Errno::MSGSIZE);
     }
-    Ok((descriptors, reply && !asks))
+    let waits = !reply && described.flags & binder::TF_ONE_WAY == 0;
+    Ok((descriptors, reply && !asks, waits))
 }
