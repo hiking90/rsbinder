@@ -34,6 +34,10 @@ count=${COUNT:-100000}
 # The broker's I/O threads (`rsb_hub --socket-threads`). The share printed is the sum over
 # them: N threads can reach N times 100%.
 threads=${BROKER_THREADS:-1}
+# The bytes of each call and its reply, and how many threads of another process have used
+# binder once and sleep (IDLE: on a broker, connections it waits on beside the callers').
+size=${SIZE:-64}
+idle=${IDLE:-0}
 
 # thread_ticks PID NAME: user and system ticks of the threads called NAME, summed.
 thread_ticks() {
@@ -56,7 +60,8 @@ rows() {
         local b0 m0 b1 m1 line
         read -r -a b0 <<< "$(thread_ticks "$hub_pid" rsb_hub:broker)"
         read -r -a m0 <<< "$(thread_ticks "$hub_pid" rsb_hub)"
-        line=$("$bin" b7 --impl rsb --n "$n" --size 64 --server-pin no --count "$count")
+        line=$("$bin" b7 --impl rsb --n "$n" --size "$size" --idle "$idle" --server-pin no \
+            --count "$count")
         read -r -a b1 <<< "$(thread_ticks "$hub_pid" rsb_hub:broker)"
         read -r -a m1 <<< "$(thread_ticks "$hub_pid" rsb_hub)"
         # The path goes where the row has its impl: `rsb` is both otherwise.

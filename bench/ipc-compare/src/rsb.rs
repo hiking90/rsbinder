@@ -547,6 +547,35 @@ fn connect(name: &str) -> Result<Strong<dyn IBench>> {
     rsbinder::connect(Uri::kernel().with_service(name))
 }
 
+/// Child role `rsb-idle`: `--threads` threads that each look `--name` up once, which gives each
+/// its own connection on a broker, and then sleep, until killed. `CONNECTED` once all have.
+pub fn idle_client(a: &Args) -> Result<()> {
+    let name = a.str("name", "");
+    let threads = a.num("threads", 100) as usize;
+    ProcessState::init_default()?;
+    let linked = Arc::new(AtomicI32::new(0));
+    for _ in 0..threads {
+        let (name, linked) = (name.clone(), Arc::clone(&linked));
+        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        let spawned = thread.spawn(move || {
+            let held = connect(&name);
+            linked.fetch_add(1, Ordering::SeqCst);
+            loop {
+                std::thread::park();
+                std::hint::black_box(&held);
+            }
+        });
+        spawned.map_err(|_| StatusCode::NoMemory)?;
+    }
+    while (linked.load(Ordering::SeqCst) as usize) < threads {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ready("CONNECTED");
+    loop {
+        std::thread::park();
+    }
+}
+
 /// Child role `rsb-producer`: serves `IBench` under `--name` until killed.
 pub fn producer(a: &Args) -> Result<()> {
     pin_server(a);

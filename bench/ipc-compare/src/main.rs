@@ -113,6 +113,7 @@ fn child(words: &[String]) {
         "rsb-topic-loan" => rsb::topic_loan_consumer(&a).err().map(|e| format!("{e:?}")),
         "rsb-echo" => rsb::echo_client(&a).err().map(|e| format!("{e:?}")),
         "rsb-call" => rsb::call_client(&a).err().map(|e| format!("{e:?}")),
+        "rsb-idle" => rsb::idle_client(&a).err().map(|e| format!("{e:?}")),
         "rsb-soak-pub" => soak::publisher(&a).err().map(|e| format!("{e:?}")),
         "rsb-soak-sub" => soak::subscriber(&a).err().map(|e| format!("{e:?}")),
         "rsb-load-server" => load::server(&a).err().map(|e| format!("{e:?}")),
@@ -512,6 +513,18 @@ fn b7(a: &Args) {
     if server.wait_for("READY", START).is_none() {
         return row(None, 0.0, "server did not start".into());
     }
+    // `--idle T` (rsb): T threads of one more process that used binder once and sleep. On a
+    // broker each is a connection the broker waits on; on the driver each is a thread it knows.
+    let idle = a.num("idle", 0);
+    let _idle = (idle > 0 && imp == "rsb").then(|| {
+        let pairs = [("name", name.clone()), ("threads", idle.to_string())];
+        let peer = spawn("rsb-idle", &pairs);
+        let connected = peer.wait_for("CONNECTED", Duration::from_secs(120)).is_some();
+        (peer, connected)
+    });
+    if matches!(&_idle, Some((_, false))) {
+        return row(None, 0.0, format!("{idle} idle threads did not connect"));
+    }
     // Long enough for every caller to connect before the first call.
     let start_at = now_ns() + 2_000_000_000 + n as u64 * 100_000_000;
     let mut clients = Vec::new();
@@ -528,6 +541,9 @@ fn b7(a: &Args) {
     }
     let server_where = if server_free { "server not pinned" } else { "server on one cpu" };
     let mut note = vec![format!("{server_where}; {n} callers on {} cpus", client_cpus.len().min(n))];
+    if idle > 0 {
+        note.push(format!("{idle} idle threads"));
+    }
     if now_ns() > start_at {
         note.push("callers connected after the start time".to_string());
     }
