@@ -261,6 +261,11 @@ peers; peers of either release still subscribe to each other.
   - A stream's ring and a topic are set up on a broker as on the kernel
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
+  - A thread that has no file descriptor numbers for a frame's descriptors
+    loses its connection: the call fails with `EMFILE`, the broker takes it
+    as the thread's end, and the thread's next call connects anew, where the
+    driver fails only that delivery. The hub logs at `warn` why the broker
+    closed a connection when the process or thread did not end it.
   - `ProcessState::broker_state` is what the broker holds, as text: its
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this

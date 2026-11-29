@@ -99,6 +99,18 @@ as it does when a device is missing.
   through the sockets.
 - **A process that does not read is cut off** once about 4 MB of frames wait
   for it, where the driver would fail the calls and leave the process be.
+- **A thread with no file descriptor numbers to take a call's or a reply's
+  descriptors loses its connection.** The system drops the descriptors
+  (FreeBSD's `recvmsg` fails with `EMFILE`, Linux truncates them), and the
+  stream cannot be read on past them: the call fails with `Errno(-24)`
+  (`EMFILE`), the broker sees the thread end, and its next call connects
+  anew. A thread of the pool leaves it. The driver fails that one delivery
+  (`BR_FAILED_REPLY`) and the thread goes on as it was.
+- **The hub logs why the broker closed a connection**, at `warn` (the hub's
+  default), when the reason is not that the process or thread ended: a read
+  or write that failed, descriptors lost, a frame it could not read, a frame
+  the protocol does not allow, more than about 4 MB waiting. A process or
+  thread that ended is logged at `debug`.
 
 A [stream](./streaming.md)'s shared-memory ring, FMQ (`rsbinder::fmq`),
 [shared memory](./shared-memory.md) and [topics](./topics.md) work on a broker

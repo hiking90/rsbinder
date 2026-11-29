@@ -88,6 +88,8 @@ pub(super) struct Flushed {
     pub(super) alive: bool,
     /// This flush found no room where the one before had: the queue's reader is to be told.
     pub(super) stalled: bool,
+    /// The write that failed, when one did; with `alive` false and none, too much is queued.
+    pub(super) failed: Option<io::Error>,
 }
 
 /// A connection's frames to write. Queued under the broker's lock, written by any thread.
@@ -124,11 +126,16 @@ impl SendQueue {
         let mut out = self.lock();
         // The thread that writes takes what was queued since, in order, before it stops.
         if out.writing {
-            let (alive, stalled) = (true, false);
-            return Flushed { alive, stalled };
+            let (alive, stalled, failed) = (true, false, None);
+            return Flushed {
+                alive,
+                stalled,
+                failed,
+            };
         }
         out.writing = true;
         let mut alive = true;
+        let mut failed = None;
         let blocked = loop {
             let Some(mut chunk) = out.chunks.pop_front() else {
                 break false;
@@ -138,9 +145,13 @@ impl SendQueue {
             let sent = write(&chunk.bytes[chunk.written..], &with);
             drop(with);
             out = self.lock();
-            let Ok(sent) = sent else {
-                alive = false;
-                break false;
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(error) => {
+                    failed = Some(error);
+                    alive = false;
+                    break false;
+                }
             };
             if sent > 0 {
                 // They went with the first byte, and are the peer's now.
@@ -162,7 +173,11 @@ impl SendQueue {
         let was = self.blocked.swap(blocked, Ordering::SeqCst);
         drop(out);
         let stalled = alive && blocked && !was;
-        Flushed { alive, stalled }
+        Flushed {
+            alive,
+            stalled,
+            failed,
+        }
     }
 }
 

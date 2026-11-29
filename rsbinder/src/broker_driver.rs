@@ -59,6 +59,13 @@
 //! its target. A reply too large costs the thread its connection, which the
 //! broker reports to the caller as `BR_DEAD_REPLY`: there is no frame that
 //! says a reply failed.
+//!
+//! A frame whose descriptors this process has no numbers for (FreeBSD's
+//! `recvmsg` fails with `EMFILE` and drops them; Linux sets `MSG_CTRUNC`)
+//! costs the thread its connection too, and the read fails with `EMFILE`:
+//! the stream cannot be read on past it. The thread's next call makes a new
+//! one; a looper leaves the pool. The driver fails such a delivery instead
+//! (`BR_FAILED_REPLY`) and the thread keeps its place.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,6 +182,8 @@ pub(crate) fn is_socket(path: &Path) -> bool {
 fn broken(error: StreamError) -> io::Error {
     match error {
         StreamError::Io(error) => error,
+        // Descriptors the system had no numbers for went with the frame (`EMFILE`, `MSG_CTRUNC`).
+        StreamError::Descriptors => io::Error::from_raw_os_error(Errno::MFILE.raw_os_error()),
         // The broker is gone or does not speak the protocol: the driver's `EPIPE`, `DeadObject`.
         _ => io::ErrorKind::BrokenPipe.into(),
     }
@@ -349,6 +358,8 @@ impl BrokerProcess {
         self.control()
             .write(&bytes, &[theirs.as_fd()])
             .map_err(errno)?;
+        // The broker's copy alone: one it drops unattached ends the wait below with EOF.
+        drop(theirs);
         let mut channel = Channel::new(mine);
         let accepted = channel
             .next(|frame, _| frame == FromBroker::ThreadOk)
@@ -400,7 +411,12 @@ impl BrokerProcess {
                 return Err(error);
             }
             if !read.is_empty() {
-                bwr.read_consumed = self.receive(link, read)? as _;
+                let received = self.receive(link, read);
+                // A stream that lost a frame cannot be read on: the broker sees the thread end.
+                if received.is_err() {
+                    *slot = None;
+                }
+                bwr.read_consumed = received? as _;
             }
             Ok(())
         });
@@ -812,4 +828,49 @@ unsafe fn transaction<'a>(
     }
     let waits = !reply && described.flags & binder::TF_ONE_WAY == 0;
     Ok((descriptors, reply && !asks, waits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A process on one end of `ours`, with no broker behind the other.
+    fn process(ours: UnixStream) -> BrokerProcess {
+        BrokerProcess {
+            control: Mutex::new(Channel::new(ours)),
+            lent: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The broker takes a thread's `AddThread` and drops its socket unattached, keeping the
+    /// process's connection open: the thread's wait for `ThreadOk` ends at once with an error.
+    #[test]
+    fn a_thread_connection_the_broker_drops_ends_the_wait_for_it() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        let process = process(ours);
+        let (linked, done) = mpsc::channel();
+        let linking = std::thread::spawn(move || {
+            let _ = linked.send(process.link().map(|_| ()));
+            process
+        });
+        let mut inbox = Inbox::new();
+        let descriptors = loop {
+            if let Some((_, _, descriptors)) = inbox.frame().unwrap() {
+                break descriptors;
+            }
+            inbox.fill(&broker, true).unwrap();
+        };
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "AddThread carries the thread's socket"
+        );
+        drop(descriptors);
+        let ended = done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ended, Ok(Err(Errno::PIPE)), "the wait for ThreadOk ends");
+        drop(linking.join().unwrap());
+        drop(broker);
+    }
 }

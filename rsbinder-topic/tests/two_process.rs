@@ -303,15 +303,23 @@ fn a_reply_the_subscriber_refuses_leaves_its_page_closed() {
     assert_eq!(publisher.subscriber_count(), 0);
 }
 
-/// Whether the binder driver is the Rust one: its module is loaded.
+/// Whether this process speaks binder through the user-space broker: its driver is a socket.
+fn on_broker() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let driver = rsbinder::ProcessState::as_self().driver_name().to_owned();
+    std::fs::metadata(driver).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+/// Whether the binder driver is the Rust one: its module is loaded, and this process is on it.
 fn rust_binder() -> bool {
-    std::path::Path::new("/sys/module/rust_binder").exists()
+    std::path::Path::new("/sys/module/rust_binder").exists() && !on_broker()
 }
 
 /// A reply with fds the subscriber has no numbers for: the C driver fails it; the Rust one hangs.
 #[test]
 #[ignore = "needs a binder device and rsb_hub"]
 fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
+    init();
     if rust_binder() {
         // The Rust driver drops a reply whose fds cannot be installed; the caller never returns.
         eprintln!("skipped: the Rust binder driver leaves the caller of a failed reply waiting");
@@ -320,14 +328,15 @@ fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
     let (name, publisher) = publish("nofile");
     let before = memfds();
     let peer = Peer::spawn("nofile", &name);
-    // The C driver's `BR_FAILED_REPLY`; a FreeBSD broker's `EMFILE` of the parcel's fd copy.
+    // The C driver's `BR_FAILED_REPLY`; on a broker the read of the reply's descriptors, `EMFILE`.
     let failed = peer.says();
-    let expected: &[&str] = if cfg!(target_os = "freebsd") {
-        &["failed: FailedTransaction", "failed: Errno(-24)"]
+    let expected = if on_broker() {
+        "failed: Errno(-24)"
     } else {
-        &["failed: FailedTransaction"]
+        "failed: FailedTransaction"
     };
-    assert!(expected.contains(&failed.as_str()), "{failed}");
+    assert_eq!(failed, expected);
+    assert_eq!(peer.says(), "next call: answered");
     // The subscriber closed the page and told the publisher, which takes it out with no commit.
     eventually("the notice to unmap the page", || memfds() == before);
     assert_eq!(publisher.subscriber_count(), 0);
@@ -753,7 +762,12 @@ fn child() {
     let Some(role) = std::env::var_os(ROLE) else {
         return;
     };
-    init();
+    // `nofile` counts its fds: no pool thread, which on a broker holds a connection of its own.
+    if role == "nofile" {
+        rsbinder::ProcessState::init_default().expect("a binder device");
+    } else {
+        init();
+    }
     let name = std::env::var(NAME).unwrap();
     match role.to_str().unwrap() {
         "subscribe" => {
@@ -885,6 +899,16 @@ fn child() {
             rustix::process::setrlimit(rustix::process::Resource::Nofile, lowered).unwrap();
             let refused = Subscriber::<Bytes>::builder().subscribe(&topic);
             say(&format!("failed: {}", verdict(refused)));
+            // The thread that could not take the reply goes on calling (a broker's links anew).
+            let again = hub::check_service(&name);
+            say(&format!(
+                "next call: {}",
+                if again.is_some() {
+                    "answered"
+                } else {
+                    "failed"
+                }
+            ));
             wait_for_eof();
         }
         "small-ring" => {

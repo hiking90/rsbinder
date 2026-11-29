@@ -21,12 +21,14 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 [features]
 # The broker itself. Off by default: a process that only connects to one
 # needs the frames (`wire`), not the state that routes them.
-broker = ["dep:libc"]
+broker = ["dep:libc", "dep:log"]
 
 [dependencies]
 rustix = { workspace = true, features = ["net", "event", "process"] }
 # The peer of an accepted connection: `getpeereid` and the socket options rustix has no safe form of.
 libc = { workspace = true, optional = true }
+# Why the broker closed a connection, or could not take one.
+log = { workspace = true, optional = true }
 
 # loom is only used by the unit tests gated on `--cfg loom` (`src/server/outbox.rs`).
 # Run with (a target dir of its own: the cfg rebuilds every dependency):
