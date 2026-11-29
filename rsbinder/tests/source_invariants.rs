@@ -530,7 +530,7 @@ fn raw_fd_numbers_become_fds_only_at_the_pinned_sites() {
         // A test taking back the fd `into_raw_fd` released.
         ("file_descriptor.rs", "fn test_parcel_file_descriptor("),
         // The broker in the driver's place borrows a `BC_TRANSACTION`'s fds for its `sendmsg`.
-        ("broker_driver.rs", "unsafe fn transaction("),
+        ("broker_driver.rs", "unsafe fn transaction<'a>("),
     ];
     let mut found: Vec<(String, String)> = Vec::new();
     visit(&src_root, &mut |path, content| {
