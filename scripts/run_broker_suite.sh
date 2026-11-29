@@ -176,5 +176,25 @@ if $LINUX; then
     done
 fi
 
+# The topic AC scripts start each hub with --config: on a system without a driver alone, where
+# they find no device and use the socket themselves (tests/scripts/portable.sh).
+if ! $LINUX; then
+    stop
+    SVC_PID=
+    HUB_PID=
+    for ac in topic_registry topic_tool; do
+        log="$LOG_DIR/ac_$ac.log"
+        if bash "tests/scripts/run_${ac}_ac.sh" > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then
+            PASS=$((PASS + 1))
+            printf '  PASS  run_%s_ac.sh (%s checks)\n' "$ac" "$(grep -c '^  PASS' "$log")"
+        else
+            FAIL=$((FAIL + 1))
+            FAILED+=("run_${ac}_ac.sh")
+            printf '  FAIL  run_%s_ac.sh — %s\n' "$ac" "$log"
+            grep -E 'FAIL|panicked' "$log" | head -10
+        fi
+    done
+fi
+
 printf '\nbroker suite: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || { printf '  failed: %s\n' "${FAILED[@]}"; exit 1; }

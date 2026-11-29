@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # `rsb_service topic` against a real hub and a publisher of another process
 # (plans/15-pubsub-gaps.md §5.3): `stat`, `hz`, `echo` and `record` through the
-# hub's topic registry, and `stat` of a stopped publisher. Needs a Linux host
-# with a writable /dev/binderfs/binder and no rsb_hub running: the script
-# starts its own.
+# hub's topic registry, and `stat` of a stopped publisher. Needs a writable
+# /dev/binderfs/binder, or where there is no binder device (FreeBSD) a writable
+# /var/run/rsbinder for the broker's socket, and no rsb_hub running: the
+# script starts its own. Without a binder device the builds add the `broker`
+# feature and the tools use the socket (tests/scripts/portable.sh).
 #
 #   ./tests/scripts/run_topic_tool_ac.sh
 #
@@ -15,6 +17,7 @@
 set -u
 
 cd "$(dirname "$0")/../.." || exit 1
+. tests/scripts/portable.sh
 
 HUB_TOOL=./target/debug/rsb_hub_tool
 SVC_TOOL=./target/debug/rsb_service_tool
@@ -32,19 +35,19 @@ if [ -n "$running" ]; then
 fi
 
 PLAIN=0
-built() { stat -c '%i %z' "target/debug/$1" 2>/dev/null; }
+built() { file_id "target/debug/$1"; }
 PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb_service)
 trap '[ "$PLAIN" -eq 1 ] || { [ "$(built rsb_hub)" = "$PRE_HUB" ] || rm -f target/debug/rsb_hub
       [ "$(built rsb_service)" = "$PRE_SVC" ] || rm -f target/debug/rsb_service; }
       rm -f "$HUB_TOOL" "$SVC_TOOL"' EXIT
-cargo build -q -p rsbinder-tools --features topic --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb_service || exit 1
 cp -f target/debug/rsb_hub "$HUB_TOOL" && cp -f target/debug/rsb_service "$SVC_TOOL" || exit 1
-cargo build -q -p rsbinder-tools --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb_service || exit 1
 PLAIN=1
-cargo build -q -p tests --bin topic_probe || exit 1
+cargo build -q -p tests $(features) --bin topic_probe || exit 1
 
 # Not under /tmp: rsb_hub refuses a configuration a world-writable directory holds.
-WORK=$(mktemp -d -p "${XDG_RUNTIME_DIR:-${HOME:?}}" rsb-topic-tool-ac.XXXXXX) || exit 1
+WORK=$(mktemp -d "${XDG_RUNTIME_DIR:-${HOME:?}}/rsb-topic-tool-ac.XXXXXX") || exit 1
 CFG=$WORK/cfg
 LOG=
 SECTION=
@@ -77,7 +80,7 @@ start_hub() {
     LOG=$WORK/hub.log
     for try in $(seq 5); do
         : > "$LOG"
-        RUST_LOG=info "$HUB_TOOL" "$@" >"$LOG" 2>&1 &
+        RUST_LOG=info "$HUB_TOOL" "${HUB_SOCKET[@]}" "$@" >"$LOG" 2>&1 &
         HUB_PID=$!
         for i in $(seq 100); do
             # `serving on` the binder device, or `serving topics on` the socket.
@@ -119,7 +122,7 @@ wait_line() {
 RC=
 tool() {
     local out=$1; shift
-    timeout 20 "$SVC_TOOL" "$@" >"$out" 2>"$out.err"; RC=$?
+    timeout 20 "$SVC_TOOL" "${SVC_SOCKET[@]}" "$@" >"$out" 2>"$out.err"; RC=$?
 }
 
 ######################################################################
@@ -160,8 +163,8 @@ if start_hub --config "$CFG"; then
     head=$(od -An -tx1 -N21 "$WORK/rec" | tr -d ' \n')
     [ "$head" = "52535452010000000000000005000000""6279746573" ] && ok "record: the header" \
         || bad "record header: $head"
-    [ "$(stat -c %s "$WORK/rec")" -eq $((21 + 5 * 13)) ] && ok "record: five entries" \
-        || bad "record: $(stat -c %s "$WORK/rec") bytes"
+    size=$(wc -c < "$WORK/rec")
+    [ "$size" -eq $((21 + 5 * 13)) ] && ok "record: five entries" || bad "record: $size bytes"
 
     tool "$WORK/svc" topic stat tool.a --service
     [ "$RC" -eq 1 ] && ok "--service: a registry name is no service (exit 1)" || bad "--service exit $RC"
