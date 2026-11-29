@@ -12,7 +12,11 @@ use crate::error::{Error, Result};
 /// The constants carry the kernel's bit values (`include/uapi/linux/fcntl.h`),
 /// which are the same on every architecture, so [`bits`](Self::bits) can go
 /// on the wire or into a log as is. A bit this type has no name for is kept:
-/// [`seals`] reports whatever the kernel reports.
+/// [`seals`] reports whatever the kernel reports — on Linux and Android. FreeBSD
+/// gives the first four the same values and enforces nothing else: its kernel
+/// records any other bit it is given, [`Seals::FUTURE_WRITE`] included, and
+/// then lets the file be written. There [`add_seals`] refuses those bits and
+/// [`seals`] does not report them ([`KERNEL_SEALS`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Seals(u32);
 
@@ -31,7 +35,9 @@ impl Seals {
     /// `F_SEAL_FUTURE_WRITE`: no new write and no new writable mapping;
     /// writable mappings made before the seal keep working. Linux 5.1, and
     /// the Android common kernels from 4.14 on. An older kernel answers
-    /// `EINVAL` to [`add_seals`].
+    /// `EINVAL` to [`add_seals`], and so does FreeBSD, which has no such
+    /// seal; [`share_read_only`](super::share_read_only) is how a memory the
+    /// owner keeps writing reaches a peer read-only on every target.
     pub const FUTURE_WRITE: Seals = Seals(0x0010);
 
     /// No seal.
@@ -125,6 +131,10 @@ pub struct CreateOptions<'a> {
     /// time cannot be the one that runs out of memory — or the one a memory
     /// cgroup kills. Without it the file is sparse and pages appear on
     /// first touch.
+    ///
+    /// On FreeBSD this writes zeros, as [`populate`](field@Self::populate)
+    /// does: `posix_fallocate` on a memfd succeeds there and allocates no
+    /// page (`st_blocks` stays 0 until the pages are written).
     pub allocate: bool,
     /// Write zeros over the whole file now, so that every page is allocated
     /// and holds data. This is what [`verify_received`] asks of a peer's
@@ -177,8 +187,10 @@ impl<'a> CreateOptions<'a> {
 /// [`allocate`](field@CreateOptions::allocate) `fallocate` (`ENOMEM`/`ENOSPC` when
 /// the pages cannot be had, `EINVAL` for a `size` of zero), or with
 /// [`populate`](field@CreateOptions::populate) `pwrite` (`ENOSPC`, `ENOMEM`).
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux and Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// On FreeBSD `allocate` is the `pwrite` of `populate`.
+/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// FreeBSD.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn create(size: u64, options: &CreateOptions<'_>) -> Result<OwnedFd> {
     use crate::error::os;
     use rustix::fs::{FallocateFlags, MemfdFlags};
@@ -188,10 +200,12 @@ pub fn create(size: u64, options: &CreateOptions<'_>) -> Result<OwnedFd> {
     )
     .map_err(os)?;
     rustix::fs::ftruncate(&fd, size).map_err(os)?;
-    if options.allocate {
+    // FreeBSD's `posix_fallocate` of a memfd allocates nothing; the writes below do.
+    let write_zeros = options.populate || (options.allocate && cfg!(target_os = "freebsd"));
+    if options.allocate && !cfg!(target_os = "freebsd") {
         rustix::fs::fallocate(&fd, FallocateFlags::empty(), 0, size).map_err(os)?;
     }
-    if options.populate {
+    if write_zeros {
         // 64 KiB a call: zeros the kernel copies into each page, which marks the page as data.
         let zeros = vec![0u8; size.min(1 << 16) as usize];
         let mut at = 0;
@@ -207,8 +221,8 @@ pub fn create(size: u64, options: &CreateOptions<'_>) -> Result<OwnedFd> {
 }
 
 /// A new memfd. [`Error::Unsupported`](crate::Error::Unsupported) on this
-/// target: memfd is a Linux facility.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// target, which has no memfd.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn create(_size: u64, _options: &CreateOptions<'_>) -> Result<OwnedFd> {
     Err(crate::Error::Unsupported)
 }
@@ -243,10 +257,18 @@ pub fn create(_size: u64, _options: &CreateOptions<'_>) -> Result<OwnedFd> {
 ///   counts every mapping `mprotect` could still make writable. Add the
 ///   seal before mapping, or unmap first.
 ///
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux and Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// On FreeBSD a mask with a bit outside [`KERNEL_SEALS`] is `EINVAL` before
+/// any system call, as a Linux kernel that lacks the seal answers: the
+/// FreeBSD kernel would record the bit and enforce nothing.
+///
+/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// FreeBSD.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn add_seals(fd: BorrowedFd<'_>, seals: Seals) -> Result<()> {
     use rustix::fs::SealFlags;
+    if !KERNEL_SEALS.contains(seals) {
+        return Err(Error::Os(crate::error::EINVAL));
+    }
     rustix::fs::fcntl_add_seals(fd, SealFlags::from_bits_retain(seals.bits()))
         .map_err(crate::error::os)?;
     Ok(())
@@ -254,7 +276,7 @@ pub fn add_seals(fd: BorrowedFd<'_>, seals: Seals) -> Result<()> {
 
 /// Add seals to a memfd. [`Error::Unsupported`](crate::Error::Unsupported)
 /// on this target.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn add_seals(_fd: BorrowedFd<'_>, _seals: Seals) -> Result<()> {
     Err(crate::Error::Unsupported)
 }
@@ -267,10 +289,28 @@ pub fn add_seals(_fd: BorrowedFd<'_>, _seals: Seals) -> Result<()> {
 /// A file that takes no seals answers `EINVAL` too, so this reads the answer
 /// right only for a memfd the caller created. What follows is the caller's:
 /// refuse, or call [`add_seals`] again with
-/// `seals.difference(Seals::FUTURE_WRITE)`.
+/// `seals.difference(Seals::FUTURE_WRITE)`. On FreeBSD, which has no
+/// `FUTURE_WRITE`, it is always so.
 pub fn seal_unsupported(seals: Seals, error: &Error) -> bool {
     seals.contains(Seals::FUTURE_WRITE) && *error == Error::Os(crate::error::EINVAL)
 }
+
+/// The seals the kernel of this target enforces: [`add_seals`] takes no
+/// other bit and [`seals`] reports no other bit.
+///
+/// Every bit on Linux and Android, whose kernel refuses a seal it does not
+/// know (`EINVAL`). On FreeBSD the four of `<fcntl.h>`: [`Seals::SEAL`],
+/// [`Seals::SHRINK`], [`Seals::GROW`] and [`Seals::WRITE`]. Its kernel keeps
+/// any other bit it is given in the set `F_GET_SEALS` reports and enforces
+/// none of them, so a peer could hand over a memfd that reports
+/// [`Seals::FUTURE_WRITE`] and is writable. Empty on the other targets.
+pub const KERNEL_SEALS: Seals = if cfg!(any(target_os = "linux", target_os = "android")) {
+    Seals(u32::MAX)
+} else if cfg!(target_os = "freebsd") {
+    Seals(0x000f)
+} else {
+    Seals(0)
+};
 
 /// The seals `fd` carries (`fcntl(F_GET_SEALS)`).
 ///
@@ -284,19 +324,23 @@ pub fn seal_unsupported(seals: Seals, error: &Error) -> bool {
 /// created `MFD_NOEXEC_SEAL`, which a kernel run with `vm.memfd_noexec` set
 /// makes the default: it answers `F_SEAL_EXEC` (`0x20`) in place of `SEAL`
 /// and accepts further seals.
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux and Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+///
+/// FreeBSD answers for a memfd only (a regular file is `EINVAL`), and the
+/// set is cut to [`KERNEL_SEALS`]: a bit its kernel recorded and does not
+/// enforce is not reported.
+/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// FreeBSD.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn seals(fd: BorrowedFd<'_>) -> Result<Seals> {
-    Ok(Seals(
-        rustix::fs::fcntl_get_seals(fd)
-            .map_err(crate::error::os)?
-            .bits(),
-    ))
+    let bits = rustix::fs::fcntl_get_seals(fd)
+        .map_err(crate::error::os)?
+        .bits();
+    Ok(Seals(bits & KERNEL_SEALS.0))
 }
 
 /// The seals `fd` carries. [`Error::Unsupported`](crate::Error::Unsupported)
 /// on this target.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn seals(_fd: BorrowedFd<'_>) -> Result<Seals> {
     Err(crate::Error::Unsupported)
 }
@@ -367,7 +411,28 @@ const TMPFS_MAGIC: i128 = 0x0102_1994;
 /// that fails one. Any other failure of a system call as
 /// [`Error::Os`](crate::Error::Os): the fd is not verified, and that
 /// includes an `fstatfs` the kernel denies (SELinux, a seccomp filter).
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux and Android.
+/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// FreeBSD.
+///
+/// # FreeBSD
+///
+/// Two of the four checks have nothing to ask there: a memfd answers
+/// `fstatfs` and `lseek(SEEK_HOLE)` with `EINVAL`. What is checked is the
+/// first (only a memfd answers `F_GET_SEALS`; a regular file is `EINVAL`),
+/// [`Seals::SHRINK`] and a size above zero. A write seal is not asked for,
+/// since FreeBSD has no seal a writing owner can add ([`Seals::WRITE`] is
+/// `EBUSY` while the owner's writable mapping lives); a memfd that reaches a
+/// peer read-only does so through
+/// [`share_read_only`](super::share_read_only), whose limit is on the fd,
+/// and [`write_refused`](super::write_refused) tells it.
+///
+/// What that leaves the peer: it can give a page back to the system
+/// (`fspacectl(SPACECTL_DEALLOC)`, which FreeBSD does not count as a write).
+/// A later read of the page then finds zeros, and no signal is raised: the
+/// page is the peer's content changing, which an untrusted peer may do
+/// anyway. Whether a read of such a page can fail when the system is out of
+/// memory is not settled. FreeBSD's large-page shared memory
+/// (`shm_create_largepage`) is not told apart either; that is to check.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
     use crate::error::{os, EINVAL};
@@ -403,9 +468,34 @@ pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
     Ok(size)
 }
 
+/// Check an fd that came from a peer (the FreeBSD checks; see the Linux documentation).
+#[cfg(target_os = "freebsd")]
+pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
+    use crate::error::{os, EINVAL};
+    use crate::Error;
+    let seals = match seals(fd) {
+        Ok(seals) => seals,
+        Err(Error::Os(EINVAL)) => {
+            return Err(Error::BadValue("received fd is not a sealable file"));
+        }
+        Err(e) => return Err(e),
+    };
+    if !seals.contains(Seals::SHRINK) {
+        return Err(Error::BadValue(
+            "received memfd is not sealed against shrinking",
+        ));
+    }
+    let size = u64::try_from(rustix::fs::fstat(fd).map_err(os)?.st_size)
+        .map_err(|_| Error::BadValue("received memfd has a negative size"))?;
+    if size == 0 {
+        return Err(Error::BadValue("received memfd is empty"));
+    }
+    Ok(size)
+}
+
 /// Check an fd that came from a peer.
 /// [`Error::Unsupported`](crate::Error::Unsupported) on this target.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn verify_received(_fd: BorrowedFd<'_>) -> Result<u64> {
     Err(crate::Error::Unsupported)
 }

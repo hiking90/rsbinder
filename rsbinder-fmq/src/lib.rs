@@ -67,8 +67,11 @@
 //!
 //! # Platforms
 //!
-//! The queue works on Linux and Android targets that have 64-bit atomics.
-//! The crate also compiles for macOS, for a Linux target without 64-bit
+//! The queue works on Linux, Android and FreeBSD targets that have 64-bit
+//! atomics; on FreeBSD the wake ignores the EventFlag bits and every waiter
+//! on the word looks again (see [`shm`]), which costs a waiter that was not
+//! meant a second sleep and changes no result. The crate also compiles for
+//! macOS, for a Linux target without 64-bit
 //! atomics (`armv5te-unknown-linux-gnueabi`) and for WASI
 //! (`wasm32-wasip1`); there [`MessageQueue::create`],
 //! [`MessageQueue::attach`], [`UnsyncWriter::create`] and
@@ -124,7 +127,7 @@ pub use unsync::{
 #[cfg(all(
     test,
     not(loom),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     target_has_atomic = "64"
 ))]
 mod reader_target_tests {
@@ -145,7 +148,10 @@ mod reader_target_tests {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+))]
 mod unsupported_tests {
     use super::*;
 

@@ -5,7 +5,7 @@
 //! Plan 12-fmq AC-12.1 (same process), 12.2, 12.3, 12.4, 12.5, 12.6.
 
 #![cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     target_has_atomic = "64"
 ))]
 
@@ -987,15 +987,22 @@ fn create_allocates_every_page_up_front_and_seals_the_fd() {
     assert!(size >= 16 + 3 * 4096 + 100 + 4);
     assert_eq!(size % 4096, 0, "page-rounded like libfmq's ashmem region");
     // `fallocate` backs every page up front, charging the memory to the creating process.
+    // FreeBSD counts a memfd's `st_blocks` in pages, not in 512-byte units.
+    let unit = if cfg!(target_os = "freebsd") {
+        4096
+    } else {
+        512
+    };
     assert!(
-        st.st_blocks as u64 * 512 >= size,
-        "st_blocks {} × 512 < size {size}",
+        st.st_blocks as u64 * unit >= size,
+        "st_blocks {} × {unit} < size {size}",
         st.st_blocks
     );
     let seals = rustix::fs::fcntl_get_seals(&d.fds[0]).unwrap();
     use rustix::fs::SealFlags;
     assert!(seals.contains(SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL));
-    assert!(!seals.intersects(SealFlags::WRITE | SealFlags::FUTURE_WRITE));
+    // `F_SEAL_FUTURE_WRITE`'s bit, which rustix names on Linux only.
+    assert!(!seals.intersects(SealFlags::WRITE | SealFlags::from_bits_retain(0x10)));
     // `F_SEAL_SEAL`: a receiver cannot add a seal that blocks the creator's writes.
     assert_eq!(
         rustix::fs::fcntl_add_seals(&d.fds[0], SealFlags::WRITE).unwrap_err(),

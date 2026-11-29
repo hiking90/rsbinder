@@ -17,7 +17,7 @@
 //! The `cfg` is that of `tests/unsync.rs`: the targets on which `UnsyncReader` exists.
 
 #![cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     target_has_atomic = "64",
     any(
         target_pointer_width = "64",
@@ -258,12 +258,17 @@ fn a_reader_process_cannot_map_the_queue_writable() {
         let mut sock = child_sock();
         let desc = common::recv_descriptor(&sock);
         let fd = desc.fds[0].as_fd();
+        // A write seal answers `EPERM`; FreeBSD's capsicum rights answer `ENOTCAPABLE`.
+        #[cfg(target_os = "freebsd")]
+        let refused = rustix::io::Errno::NOTCAPABLE;
+        #[cfg(not(target_os = "freebsd"))]
+        let refused = rustix::io::Errno::PERM;
         for grantor in &desc.grantors {
             let offset = u64::from(grantor.offset);
             assert_eq!(
                 Mapping::map(fd, offset, grantor.extent).err(),
                 Some(Error::Os(rsbinder_fmq::Errno::from_raw(
-                    rustix::io::Errno::PERM.raw_os_error()
+                    refused.raw_os_error()
                 ))),
                 "grantor at {offset}"
             );

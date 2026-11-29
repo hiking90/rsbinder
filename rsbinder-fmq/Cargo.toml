@@ -31,6 +31,12 @@ log = { workspace = true }
 # `thread` carries the futex calls; rustix has them only for Linux.
 rustix = { workspace = true, features = ["thread"] }
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+# `_umtx_op`, the futex of FreeBSD, and the capsicum rights that make a
+# read-only fd of a memfd (`src/shm/futex.rs`, `src/shm/read_only.rs`);
+# rustix has neither.
+libc = { workspace = true }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # `ASHMEM_GET_SIZE`: rustix's ioctl patterns carry no "the return value is
 # the result" shape, and libcutils reads the size exactly that way. Also the

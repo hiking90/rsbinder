@@ -55,10 +55,17 @@ impl RoWord32 {
 
     /// Sleep until a wake on this word whose mask intersects `bits`:
     /// [`futex_wait`](super::futex_wait) on the word, with its arguments,
-    /// return value and errors. The kernel reads the word to compare it with
-    /// `expected` and never writes it, so a read-only mapping is enough.
+    /// return value and errors. On Linux and Android the kernel reads the
+    /// word to compare it with `expected` and never writes it, so a
+    /// read-only mapping is enough. Where it is not
+    /// ([`RO_WAIT`](super::RO_WAIT) is `false`: FreeBSD, whose kernel
+    /// answers `EFAULT`) this is
+    /// [`Error::Unsupported`](crate::Error::Unsupported), with no system call.
     #[inline]
     pub fn wait(&self, expected: u32, bits: NonZeroU32, deadline: Option<&Deadline>) -> Result<()> {
+        if !super::RO_WAIT {
+            return Err(crate::Error::Unsupported);
+        }
         super::futex_wait(&self.0, expected, bits, deadline)
     }
 
@@ -67,8 +74,13 @@ impl RoWord32 {
     /// process that can only read the word can still wake those who sleep on
     /// it — the kernel asks for nothing more than a readable address — so a
     /// protocol must not take a wake as proof that the word changed.
+    /// [`Error::Unsupported`](crate::Error::Unsupported), with no system
+    /// call, where [`RO_WAIT`](super::RO_WAIT) is `false`.
     #[inline]
     pub fn wake(&self, bits: NonZeroU32) -> Result<()> {
+        if !super::RO_WAIT {
+            return Err(crate::Error::Unsupported);
+        }
         super::futex_wake(&self.0, bits)
     }
 }
@@ -297,6 +309,18 @@ mod tests {
     #[test]
     fn the_stand_in_for_an_absent_wide_word_says_so() {
         const { assert!(!absent::RoWord64::PRESENT) };
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn a_read_only_word_has_no_wait_where_the_kernel_has_none() {
+        let owner = Mapping::heap(4).unwrap().carve().word32(0).unwrap();
+        let word = owner.as_ro();
+        assert_eq!(
+            word.wait(0, NonZeroU32::MAX, None),
+            Err(crate::Error::Unsupported)
+        );
+        assert_eq!(word.wake(NonZeroU32::MAX), Err(crate::Error::Unsupported));
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
