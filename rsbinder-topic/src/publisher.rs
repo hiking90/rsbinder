@@ -596,7 +596,7 @@ impl<T: Payload> fmt::Debug for Publisher<T> {
 ///
 /// A check of the caller alone needs none of this:
 /// [`PublisherBuilder::authorize`](crate::PublisherBuilder::authorize) runs it in the publisher's
-/// own binder. Implement [`ITopic`](crate::aidl::ITopic::ITopic) only for work of the
+/// own binder. Implement [`ITopic`] only for work of the
 /// application's own around a subscription. Its `subscribe` may check the caller with
 /// `rsbinder::CallingContext` (uid, pid, SELinux context), return an `EX_SECURITY` status to
 /// refuse, and call [`accept`](Self::accept) to admit; every other method hands over to the

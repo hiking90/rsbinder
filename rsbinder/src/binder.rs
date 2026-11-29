@@ -652,8 +652,8 @@ pub trait RemoteProxy {
     /// into `fd`: AOSP `BpBinder::dump`, over the kernel and the RPC stack
     /// alike. It is the transport under Android's `dumpsys <service>` and
     /// `rsb_service dump <name>`. The remote's handler is
-    /// [`Remotable::on_dump`](crate::Remotable::on_dump), which the AIDL
-    /// backend routes to [`Interface::dump`](crate::Interface::dump); the
+    /// [`Remotable::on_dump`], which the AIDL
+    /// backend routes to [`Interface::dump`]; the
     /// default implementation writes nothing and succeeds.
     ///
     /// `fd` is **consumed**: the request takes ownership of the descriptor
@@ -666,7 +666,7 @@ pub trait RemoteProxy {
     /// the session must have negotiated `FileDescriptorTransportMode::Unix`.
     /// On any other session, such as one over TCP, vsock or TLS, or an
     /// android-13+ session at wire v0, which has no fd mode, the call fails with
-    /// [`StatusCode::FdsNotAllowed`](crate::StatusCode::FdsNotAllowed) before
+    /// [`StatusCode::FdsNotAllowed`] before
     /// anything is sent.
     ///
     /// The transaction carries `FLAG_CLEAR_BUF` where AOSP passes `0`: on

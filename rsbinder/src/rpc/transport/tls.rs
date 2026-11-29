@@ -397,7 +397,7 @@ impl Write for IoAdapter<'_> {
 /// from the socket kind and from the wire profile.
 ///
 /// A rustls failure, in the handshake or after it, is
-/// [`RpcError::Io`](crate::rpc::RpcError::Io) of kind `InvalidData` with
+/// [`RpcError::Io`] of kind `InvalidData` with
 /// the `rustls::Error` as its payload. A refused certificate projects to
 /// `StatusCode::Errno(-EKEYREJECTED)`, `-EKEYREVOKED` or `-EKEYEXPIRED`
 /// on Linux and Android; `From<RpcError> for StatusCode` has the table and

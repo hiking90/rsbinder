@@ -226,7 +226,7 @@ impl<T: Payload + 'static, K> PublisherBuilder<T, K> {
     ///
     /// A record is at most half the ring, its payload at most `ring_bytes / 2`, rounded down to a
     /// multiple of 8, less 8 bytes; a value encoded past that fails to publish with
-    /// [`PublishError::TooLarge`](crate::PublishError::TooLarge). The ring is one memfd the
+    /// [`PublishError::TooLarge`]. The ring is one memfd the
     /// publisher allocates up front and every subscriber maps, so it is charged once, to the
     /// publisher, however many subscribers there are. A value lent from the pool
     /// ([`lend`](Self::lend)) goes into a slot, and its ring record is 24 bytes whatever its size,
@@ -335,7 +335,7 @@ impl<T: Payload + 'static, K> PublisherBuilder<T, K> {
     }
 
     /// Loans held at once and not yet published, past which a loan is refused with
-    /// [`PublishError::TooManyLoans`](crate::PublishError::TooManyLoans). Default 1; 0 counts as
+    /// [`PublishError::TooManyLoans`]. Default 1; 0 counts as
     /// 1. Only with [`lend`](Self::lend): without it the last call refuses the topic.
     pub fn max_loans(mut self, max: usize) -> Self {
         self.max_loans = Some(max);

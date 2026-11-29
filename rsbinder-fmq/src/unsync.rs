@@ -661,7 +661,7 @@ fn map_counter_ro(desc: &Descriptor, g: Grantor) -> Result<Word<RoWord64>> {
 ///
 /// The reader maps both counters and the ring `PROT_READ`, whether or not
 /// the fd would allow more, and reaches them through
-/// `shm::RoWord64` and [`RoBytes`](shm::RoBytes), which have no method that
+/// `shm::RoWord64` and [`RoBytes`], which have no method that
 /// stores. A reader cannot disturb the queue.
 /// [`attach`](Self::attach) stores nothing either, where libfmq's
 /// constructor resets the shared counters by default.

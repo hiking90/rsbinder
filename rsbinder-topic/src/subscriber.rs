@@ -215,7 +215,7 @@ impl Settings {
 /// `M` says whether this subscriber vouches for its publisher, which decides how a value the
 /// publisher lent is read ([`Sample`]). A builder makes an [`Untrusted`] subscriber; on a topic of
 /// [`Bytes`], `unsafe` [`trust_publisher`](Subscriber::trust_publisher) makes it
-/// [`Trusted`](crate::Trusted).
+/// [`Trusted`].
 #[must_use = "dropping the subscriber at once ends the subscription at once"]
 pub struct Subscriber<T: Payload, M: Trust = Untrusted> {
     /// Raises `ABANDON` on drop, first of the fields: a pool wait lets go of the memory now.
@@ -522,7 +522,7 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     ///
     /// [`RecvError::Empty`] when no record is unread. After the publisher's process died, every
     /// record it committed is still returned, and then
-    /// [`Closed::PublisherDied`](crate::Closed::PublisherDied).
+    /// [`Closed::PublisherDied`].
     ///
     /// On a [`TopicKind::State`] topic every receive returns the newest value, as
     /// [`try_latest`](Self::try_latest) does: the values before it are past values, skipped and
@@ -553,7 +553,7 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// Returns what [`try_recv`](Self::try_recv) does once a record is unread, or
     /// [`RecvError::Cancelled`] when an [`Interrupter`] ends the wait. After the publisher's
     /// process died, it returns the records committed before the death and then
-    /// [`Closed::PublisherDied`](crate::Closed::PublisherDied) without waiting.
+    /// [`Closed::PublisherDied`] without waiting.
     ///
     /// Before it sleeps the wait looks at the ring, and for a while watches the publisher's
     /// committed position, so a record committed meanwhile is returned without a sleep. A sleep

@@ -159,7 +159,7 @@ impl Sample<'_, Untrusted> {
     /// The slice borrows the sample mutably, so [`copy_to`](Self::copy_to) and
     /// [`to_owned`](Self::to_owned), which read the slot another way, wait until it is gone. A
     /// subscriber that vouches for its publisher once, rather than at each call, is
-    /// [`Trusted`](crate::Trusted), whose samples deref to the slice.
+    /// [`Trusted`], whose samples deref to the slice.
     ///
     /// # Safety
     ///

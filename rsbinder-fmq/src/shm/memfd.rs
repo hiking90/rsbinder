@@ -181,14 +181,14 @@ impl<'a> CreateOptions<'a> {
 ///
 /// # Errors
 ///
-/// The failing system call's error as [`Error::Os`](crate::Error::Os):
+/// The failing system call's error as [`Error::Os`]:
 /// `memfd_create` (`EINVAL` for a name with an interior NUL or longer than
 /// 249 bytes, `EMFILE`), `ftruncate`, or with
 /// [`allocate`](field@CreateOptions::allocate) `fallocate` (`ENOMEM`/`ENOSPC` when
 /// the pages cannot be had, `EINVAL` for a `size` of zero), or with
 /// [`populate`](field@CreateOptions::populate) `pwrite` (`ENOSPC`, `ENOMEM`).
 /// On FreeBSD `allocate` is the `pwrite` of `populate`.
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// [`Error::Unsupported`] off Linux, Android and
 /// FreeBSD.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn create(size: u64, options: &CreateOptions<'_>) -> Result<OwnedFd> {
@@ -220,7 +220,7 @@ pub fn create(size: u64, options: &CreateOptions<'_>) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-/// A new memfd. [`Error::Unsupported`](crate::Error::Unsupported) on this
+/// A new memfd. [`Error::Unsupported`] on this
 /// target, which has no memfd.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn create(_size: u64, _options: &CreateOptions<'_>) -> Result<OwnedFd> {
@@ -239,7 +239,7 @@ pub fn create(_size: u64, _options: &CreateOptions<'_>) -> Result<OwnedFd> {
 ///
 /// # Errors
 ///
-/// The kernel's answer, unchanged, as [`Error::Os`](crate::Error::Os), so
+/// The kernel's answer, unchanged, as [`Error::Os`], so
 /// that the caller decides what each one means:
 ///
 /// * `EINVAL` — the kernel does not know one of the seals (in practice
@@ -261,7 +261,7 @@ pub fn create(_size: u64, _options: &CreateOptions<'_>) -> Result<OwnedFd> {
 /// any system call, as a Linux kernel that lacks the seal answers: the
 /// FreeBSD kernel would record the bit and enforce nothing.
 ///
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// [`Error::Unsupported`] off Linux, Android and
 /// FreeBSD.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn add_seals(fd: BorrowedFd<'_>, seals: Seals) -> Result<()> {
@@ -274,7 +274,7 @@ pub fn add_seals(fd: BorrowedFd<'_>, seals: Seals) -> Result<()> {
     Ok(())
 }
 
-/// Add seals to a memfd. [`Error::Unsupported`](crate::Error::Unsupported)
+/// Add seals to a memfd. [`Error::Unsupported`]
 /// on this target.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn add_seals(_fd: BorrowedFd<'_>, _seals: Seals) -> Result<()> {
@@ -316,7 +316,7 @@ pub const KERNEL_SEALS: Seals = if cfg!(any(target_os = "linux", target_os = "an
 ///
 /// # Errors
 ///
-/// `EINVAL` as [`Error::Os`](crate::Error::Os) for an fd that has no seals
+/// `EINVAL` as [`Error::Os`] for an fd that has no seals
 /// to report: a file on a disk filesystem, a pipe, a socket, an ashmem
 /// region. The kernel keeps seals for every regular file on tmpfs, not for
 /// a memfd only: such a file answers [`Seals::SEAL`] alone, as a memfd
@@ -328,7 +328,7 @@ pub const KERNEL_SEALS: Seals = if cfg!(any(target_os = "linux", target_os = "an
 /// FreeBSD answers for a memfd only (a regular file is `EINVAL`), and the
 /// set is cut to [`KERNEL_SEALS`]: a bit its kernel recorded and does not
 /// enforce is not reported.
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// [`Error::Unsupported`] off Linux, Android and
 /// FreeBSD.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn seals(fd: BorrowedFd<'_>) -> Result<Seals> {
@@ -338,7 +338,7 @@ pub fn seals(fd: BorrowedFd<'_>) -> Result<Seals> {
     Ok(Seals(bits & KERNEL_SEALS.0))
 }
 
-/// The seals `fd` carries. [`Error::Unsupported`](crate::Error::Unsupported)
+/// The seals `fd` carries. [`Error::Unsupported`]
 /// on this target.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn seals(_fd: BorrowedFd<'_>) -> Result<Seals> {
@@ -407,11 +407,11 @@ const TMPFS_MAGIC: i128 = 0x0102_1994;
 ///
 /// # Errors
 ///
-/// [`Error::BadValue`](crate::Error::BadValue), naming the check, for an fd
+/// [`Error::BadValue`], naming the check, for an fd
 /// that fails one. Any other failure of a system call as
-/// [`Error::Os`](crate::Error::Os): the fd is not verified, and that
+/// [`Error::Os`]: the fd is not verified, and that
 /// includes an `fstatfs` the kernel denies (SELinux, a seccomp filter).
-/// [`Error::Unsupported`](crate::Error::Unsupported) off Linux, Android and
+/// [`Error::Unsupported`] off Linux, Android and
 /// FreeBSD.
 ///
 /// # FreeBSD
@@ -494,7 +494,7 @@ pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
 }
 
 /// Check an fd that came from a peer.
-/// [`Error::Unsupported`](crate::Error::Unsupported) on this target.
+/// [`Error::Unsupported`] on this target.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 pub fn verify_received(_fd: BorrowedFd<'_>) -> Result<u64> {
     Err(crate::Error::Unsupported)
