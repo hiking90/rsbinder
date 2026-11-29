@@ -53,10 +53,7 @@
 use std::fmt;
 
 /// The version [`ToBroker::Hello`] and [`FromBroker::HelloOk`] carry.
-///
-/// 2: a reply is answered with [`FromBroker::TransactionComplete`] only if it
-/// asks ([`REPLY_WANTS_COMPLETE`]).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 /// In the `flags` of a [`ToBroker::Reply`]: the sender waits for
 /// [`FromBroker::TransactionComplete`], behind what it is told of the objects
