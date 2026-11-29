@@ -308,6 +308,27 @@ mod tests {
         assert_eq!(&b, b"ok");
     }
 
+    /// A named shared memory object opened `O_RDONLY` takes no writable mapping: adopted read-only.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_shm_object_opened_read_only_is_adopted_read_only() {
+        use rustix::fs::Mode;
+        use rustix::shm::OFlags;
+        let name = format!("/rsbinder-ro-{}", std::process::id());
+        let open = |flags| rustix::shm::open(name.as_str(), flags, Mode::RUSR | Mode::WUSR);
+        let writable = open(OFlags::RDWR | OFlags::CREATE | OFlags::EXCL).unwrap();
+        let read_only = open(OFlags::RDONLY).unwrap();
+        // The two fds keep the object.
+        rustix::shm::unlink(name.as_str()).unwrap();
+        rustix::fs::ftruncate(&writable, page() as u64).unwrap();
+        assert_eq!(rustix::io::pwrite(&writable, b"ok", 0).unwrap(), 2);
+        let rx = SharedMemory::from_fd(read_only).unwrap();
+        assert!(rx.is_read_only());
+        let mut b = [0u8; 2];
+        rx.read_at(0, &mut b).unwrap();
+        assert_eq!(&b, b"ok");
+    }
+
     /// Linux seals the file, which any holder may; macOS and FreeBSD limit the exported fd,
     /// which only its owner makes.
     #[test]

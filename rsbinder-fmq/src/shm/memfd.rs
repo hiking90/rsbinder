@@ -500,9 +500,14 @@ pub fn verify_received(_fd: BorrowedFd<'_>) -> Result<u64> {
     Err(crate::Error::Unsupported)
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
 mod tests {
-    use super::super::{Bytes, Mapping, RoBytes, RoMapping};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use super::super::RoBytes;
+    use super::super::{Bytes, Mapping, RoMapping};
     use super::*;
     use crate::error::os;
     use crate::Error;
@@ -520,11 +525,13 @@ mod tests {
     }
 
     /// The whole of a read-only mapping, as one area.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn whole_ro(mapping: RoMapping) -> RoBytes {
         let len = mapping.len();
         mapping.carve().bytes(0, len).unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn byte_at(bytes: &RoBytes, index: usize) -> u8 {
         let mut byte = [0u8];
         bytes.load(index, &mut byte);
@@ -541,13 +548,18 @@ mod tests {
     #[test]
     fn the_constants_are_the_kernel_bits() {
         use rustix::fs::SealFlags;
-        for (ours, kernel) in [
+        let pairs = [
             (Seals::SEAL, SealFlags::SEAL),
             (Seals::SHRINK, SealFlags::SHRINK),
             (Seals::GROW, SealFlags::GROW),
             (Seals::WRITE, SealFlags::WRITE),
-            (Seals::FUTURE_WRITE, SealFlags::FUTURE_WRITE),
-        ] {
+        ];
+        // rustix names `F_SEAL_FUTURE_WRITE` on Linux only, the kernel that has it.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let pairs = pairs
+            .into_iter()
+            .chain([(Seals::FUTURE_WRITE, SealFlags::FUTURE_WRITE)]);
+        for (ours, kernel) in pairs {
             assert_eq!(ours.bits(), kernel.bits(), "{ours:?}");
         }
     }
@@ -561,7 +573,13 @@ mod tests {
 
     #[test]
     fn allocate_backs_every_page_and_the_default_backs_none() {
-        let blocks = |fd: &OwnedFd| rustix::fs::fstat(fd).unwrap().st_blocks as u64 * 512;
+        // FreeBSD counts a memfd's `st_blocks` in pages, not in 512-byte units.
+        let unit = if cfg!(target_os = "freebsd") {
+            page()
+        } else {
+            512
+        };
+        let blocks = |fd: &OwnedFd| rustix::fs::fstat(fd).unwrap().st_blocks as u64 * unit;
         let sparse = create(4 * page(), &CreateOptions::new("sparse")).unwrap();
         assert_eq!(blocks(&sparse), 0);
         let full = create(4 * page(), &CreateOptions::new("full").allocate(true)).unwrap();
@@ -592,6 +610,7 @@ mod tests {
         assert_eq!(named_seals(&fd), Seals::empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn future_write_keeps_the_earlier_mapping_and_refuses_a_new_writable_one() {
         let fd = create(page(), &CreateOptions::new("unit")).unwrap();
@@ -642,7 +661,12 @@ mod tests {
         assert_eq!(format!("{:?}", Seals::empty()), "{}");
     }
 
-    const PEER_SEALS: Seals = Seals::SHRINK.union(Seals::FUTURE_WRITE);
+    /// The seals a peer's memfd needs to pass: FreeBSD asks for no write seal.
+    const PEER_SEALS: Seals = if cfg!(target_os = "freebsd") {
+        Seals::SHRINK
+    } else {
+        Seals::SHRINK.union(Seals::FUTURE_WRITE)
+    };
 
     /// The check that refused `fd`, by the name `verify_received` gives it.
     fn refusal(fd: BorrowedFd<'_>) -> &'static str {
@@ -667,6 +691,7 @@ mod tests {
         assert_eq!(verify_received(fd.as_fd()).unwrap(), page());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn pages_that_were_only_reserved_are_refused() {
         let no_data = "received memfd has a page without data";
@@ -694,6 +719,7 @@ mod tests {
         assert_eq!(verify_received(fd.as_fd()).unwrap(), 2 * page());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_memfd_with_a_hole_is_refused() {
         // Sparse: no page yet.
@@ -716,6 +742,22 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_memfd_without_shrink_is_refused_and_a_hole_is_not_looked_for() {
+        for seals in [Seals::empty(), Seals::GROW | Seals::WRITE | Seals::SEAL] {
+            let fd = create(page(), &CreateOptions::new("unit").populate(true)).unwrap();
+            add_seals(fd.as_fd(), seals).unwrap();
+            let unsealed = "received memfd is not sealed against shrinking";
+            assert_eq!(refusal(fd.as_fd()), unsealed, "{seals:?}");
+        }
+        // A memfd answers `lseek(SEEK_HOLE)` with `EINVAL`: no page is asked about.
+        let sparse = create(4 * page(), &CreateOptions::new("unit")).unwrap();
+        add_seals(sparse.as_fd(), PEER_SEALS).unwrap();
+        assert_eq!(verify_received(sparse.as_fd()).unwrap(), 4 * page());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_memfd_without_the_two_seals_is_refused() {
         let unsealed = "received memfd is not sealed against shrinking and writing";
@@ -766,6 +808,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_hugetlbfs_memfd_is_refused_as_not_tmpfs() {
         use rustix::fs::{memfd_create, MemfdFlags};

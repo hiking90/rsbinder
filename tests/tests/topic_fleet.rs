@@ -10,7 +10,8 @@
 //! keeps its event log and the nodes' stderr in a run directory, which stays when the test fails
 //! or `FLEET_KEEP=1`.
 //!
-//! Requires a binder device and a service manager that accepts `addService` for any name
+//! Requires a binder device, or on FreeBSD `rsb_hub --socket`'s broker
+//! (`scripts/run_broker_suite.sh`), and a service manager that accepts `addService` for any name
 //! (`rsb_hub --insecure-allow-all`, or the kernel tier's permissive policy):
 //!
 //! ```text
@@ -26,7 +27,10 @@
 //! registration notices: only T6's subscribers, through the registry, are named, and X1, X3
 //! and X12 judge the plain ones alone.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+
+#[path = "../../rsbinder-topic/src/test_process.rs"]
+mod test_process;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -38,7 +42,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rsbinder::{hub, StatusCode};
+use rsbinder::StatusCode;
 use rsbinder_topic::aidl::ITopicRegistry::SERVICE_NAME;
 use rsbinder_topic::{Resolver, ServiceManager, Start};
 use rustix::process::{Pid, Signal};
@@ -1078,43 +1082,32 @@ impl Snapshot {
 }
 
 fn memfd_counts(pid: i32) -> (usize, usize, usize) {
-    let memfds = fs::read_dir(format!("/proc/{pid}/fd"))
-        .map(|fds| {
-            fds.filter_map(Result::ok)
-                .filter(|fd| {
-                    fs::read_link(fd.path())
-                        .is_ok_and(|target| target.to_string_lossy().starts_with("/memfd:"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps"))
-        .map(|maps| maps.lines().filter(|line| line.contains("/memfd:")).count())
-        .unwrap_or(0);
-    // The binder, tokio and wait pools vary in size; a wait that never ends stays in `maps`.
-    let threads = fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |tasks| {
-        tasks
-            .filter_map(Result::ok)
-            .filter(|task| {
-                let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
-                !["binder:", "tokio-", "rsbinder-wait"]
-                    .iter()
-                    .any(|pool| comm.starts_with(pool))
-            })
-            .count()
+    let pid = u32::try_from(pid).unwrap_or(0);
+    let (memfds, maps) = test_process::memfds(pid).unwrap_or((0, 0));
+    // The binder pool (named after the driver: `binder:`, or `broker:` on the user-space broker),
+    // tokio and wait pools vary in size; a wait that never ends stays in `maps`.
+    let threads = test_process::thread_names(pid).map_or(0, |names| {
+        let pools = ["binder:", "broker:", "tokio-", "rsbinder-wait"];
+        let others = names
+            .iter()
+            .filter(|name| !pools.iter().any(|pool| name.starts_with(pool)));
+        others.count()
     });
     (memfds, maps, threads)
 }
 
-/// The open files of this machine's `rsb_hub`, if one runs.
+/// Whether this process speaks binder through the user-space broker: its driver is a socket.
+fn on_broker() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let driver = rsbinder::ProcessState::as_self().driver_name().to_owned();
+    fs::metadata(driver).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+/// The open files of this machine's `rsb_hub`, if one runs. On the broker, less its sockets: each
+/// thread of a process that speaks binder is a connection of the hub's, as the pools grow.
 fn hub_fds() -> Option<usize> {
-    let hub = fs::read_dir("/proc")
-        .ok()?
-        .filter_map(Result::ok)
-        .find(|entry| {
-            fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim() == "rsb_hub")
-        })?;
-    Some(fs::read_dir(hub.path().join("fd")).ok()?.count())
+    let (fds, sockets) = test_process::fd_count(test_process::find("rsb_hub")?)?;
+    Some(if on_broker() { fds - sockets } else { fds })
 }
 
 /// The checks of plan 15 fleet test §5.3 at a moment no fault is being injected.
@@ -1342,7 +1335,23 @@ fn settle(
 }
 
 /// CPU seconds of the children this process has waited for, user and system
+/// (`getrusage(RUSAGE_CHILDREN)`).
+#[cfg(target_os = "freebsd")]
+fn children_cpu() -> (f64, f64) {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `getrusage` fills `usage` when it returns 0, which is checked before the read.
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } != 0 {
+        return (0.0, 0.0);
+    }
+    // SAFETY: filled by the call above.
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (seconds(usage.ru_utime), seconds(usage.ru_stime))
+}
+
+/// CPU seconds of the children this process has waited for, user and system
 /// (`/proc/self/stat` `cutime`, `cstime`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn children_cpu() -> (f64, f64) {
     let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // The fields after the command name, which may hold spaces, start at `state` (field 3).
@@ -2419,8 +2428,10 @@ fn scripted_faults() {
 
 /// An `rsb_hub` of the test's own, killed when dropped (X10). `RSB_HUB_BIN` replaces the binary,
 /// `target/debug/rsb_hub` by default, as for `tests/reconnect_hub_restart.rs`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct OwnHub(Child);
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl OwnHub {
     fn start() -> Self {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -2436,7 +2447,7 @@ impl OwnHub {
             .unwrap_or_else(|err| panic!("spawn {}: {err}", bin.display()));
         let deadline = Instant::now() + READY;
         // Up once it answers a lookup as the context manager.
-        while hub::default()
+        while rsbinder::hub::default()
             .and_then(|sm| sm.try_get_service("none").map_err(StatusCode::from))
             .is_err()
         {
@@ -2452,6 +2463,7 @@ impl OwnHub {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for OwnHub {
     fn drop(&mut self) {
         self.kill();
@@ -2464,6 +2476,10 @@ impl Drop for OwnHub {
 /// register their living publishers again (their connections go on), the T5 relay makes its
 /// publisher again, the registry's host registers the registry again, and every named
 /// subscriber of the service manager is made again; T6, found through the registry, is untouched.
+///
+/// The kernel driver's alone: over the user-space broker the hub is the broker, and every
+/// connection ends with it, as `scripts/run_broker_suite.sh` says of `reconnect_hub_restart`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[ignore = "starts its own rsb_hub: run with no other rsb_hub up"]
 fn hub_restarts() {

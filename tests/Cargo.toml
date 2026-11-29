@@ -129,3 +129,8 @@ required-features = ["rpc", "tracing"]
 
 [build-dependencies]
 rsbinder-aidl = { workspace = true, features = ["async"] }
+
+# `tests/topic_fleet.rs`: a process's memfds, threads and fds (`sysctl`, which `/proc` is on
+# Linux), and the children's CPU time (`getrusage`).
+[target.'cfg(target_os = "freebsd")'.dev-dependencies]
+libc = { workspace = true }

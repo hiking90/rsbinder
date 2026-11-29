@@ -1440,8 +1440,7 @@ mod idle {
 
 // ---- AC-C5: a ring over RPC between two processes ----
 
-// Its sessions are on abstract unix sockets, which Linux alone has.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod two_process {
     use super::*;
     use std::io::{BufRead, BufReader};
@@ -1451,6 +1450,8 @@ mod two_process {
     struct Server {
         child: Child,
         _stdout: BufReader<ChildStdout>,
+        /// The socket's file, which the killed child leaves behind; `None` for an abstract one.
+        path: Option<std::path::PathBuf>,
     }
 
     impl Server {
@@ -1465,18 +1466,37 @@ mod two_process {
     impl Drop for Server {
         fn drop(&mut self) {
             self.kill();
+            if let Some(path) = &self.path {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
-    /// An abstract socket: no file for a client in another domain to be allowed to write.
+    /// The socket the child serves on and the client config that reaches it: an abstract one
+    /// where Linux has them, so that SELinux checks no file for a client in another domain to
+    /// write; elsewhere a path under the temporary directory.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn address(name: &str) -> (String, Option<std::path::PathBuf>, RpcClientConfig) {
+        let config = RpcClientConfig::unix_abstract(name.as_bytes(), 2);
+        (format!("@{name}"), None, config)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn address(name: &str) -> (String, Option<std::path::PathBuf>, RpcClientConfig) {
+        let path = std::env::temp_dir().join(name);
+        let config = RpcClientConfig::unix(&path, 2);
+        (path.display().to_string(), Some(path), config)
+    }
+
     fn serve(tag: &str) -> (Server, RpcSession, Strong<dyn IStreamDemo>) {
         let name = format!("rsb_stream_2p_{tag}_{}", std::process::id());
+        let (argument, path, config) = address(&name);
         // `STREAM_PROBE_BIN` on a device, where the build-time path does not exist.
         let probe = std::env::var("STREAM_PROBE_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_stream_probe").to_string());
         let mut child = Command::new(probe)
             .arg("serve-rpc-ring")
-            .arg(format!("@{name}"))
+            .arg(argument)
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn stream_probe");
@@ -1488,9 +1508,10 @@ mod two_process {
         let server = Server {
             child,
             _stdout: stdout,
+            path,
         };
         let client = RpcSession::setup_client_android13plus_with_config(
-            RpcClientConfig::unix_abstract(name.as_bytes(), 2)
+            config
                 .incoming_connections(1)
                 .fd_mode(FileDescriptorTransportMode::Unix),
         )

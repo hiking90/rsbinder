@@ -147,7 +147,7 @@ and changes without notice.
 
 | System | What ran |
 |---|---|
-| Linux | The test suites that need a binder driver, in a namespace where no device is visible: the AIDL test service in both its forms, death notifications, lazy services, streams, topics, and the RPC gateways |
-| FreeBSD 15.1 | The same without the shared-memory parts, with the hub's policy in force |
+| Linux | The test suites that need a binder driver, in a namespace where no device is visible: the AIDL test service in both its forms, death notifications, lazy services, streams, FMQ, topics and the topic fleet's faults, and the RPC gateways |
+| FreeBSD 15.1 | The same, shared memory included, but the freeze tests (they read binderfs's feature files), with the hub's policy in force |
 
 `scripts/run_broker_suite.sh` is that run.

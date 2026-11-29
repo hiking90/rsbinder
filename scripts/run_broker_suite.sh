@@ -149,6 +149,9 @@ step "rsbinder-topic two_process" -p rsbinder-topic --features rsbinder/broker \
     --test two_process -- --ignored --test-threads=1
 step "rsbinder-topic registry" -p rsbinder-topic --features rsbinder/broker \
     --test registry -- --ignored --test-threads=1
+# The plan 15 fleet; `hub_restarts` restarts the hub, which is the broker here (see above).
+FLEET_SECS=${FLEET_SECS:-20} step "tests: topic_fleet" "${T[@]}" --test topic_fleet -- \
+    --ignored --test-threads=1 --skip hub_restarts
 start_service test_service_async || exit 1
 step "tests (async service)" "${T[@]}" -- "${SKIP[@]}"
 

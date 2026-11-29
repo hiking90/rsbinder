@@ -26,6 +26,8 @@
 #![cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 
 mod common;
+#[path = "../src/test_process.rs"]
+mod test_process;
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -42,22 +44,9 @@ use rsbinder_topic::{
     ServiceManager, Subscriber, Wait, Wake,
 };
 
-/// This process's memfds: the fds open on one, and the mappings of one. `None` where `/proc`
-/// does not tell them (FreeBSD): the tests then compare `None` with `None`, and check the rest.
-fn memfds() -> Option<(usize, usize)> {
-    if !cfg!(any(target_os = "linux", target_os = "android")) {
-        return None;
-    }
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|target| target.to_string_lossy().starts_with("/memfd:"))
-        .count();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    Some((
-        fds,
-        maps.lines().filter(|line| line.contains("/memfd:")).count(),
-    ))
+/// This process's memfds: the fds open on one, and the mappings of one.
+fn memfds() -> (usize, usize) {
+    test_process::memfds(std::process::id()).unwrap()
 }
 
 fn publish(tag: &str) -> (String, Publisher<Bytes>) {
@@ -80,7 +69,7 @@ fn a_killed_or_dropped_subscriber_is_taken_out_and_its_page_unmapped() {
     assert_eq!(peer.says(), "subscribed");
     assert_eq!(publisher.subscriber_count(), 1);
     // The control page is mapped, and its fd closed once the thread that replied drops the call.
-    let mapped = before.map(|(fds, maps)| (fds, maps + 1));
+    let mapped = (before.0, before.1 + 1);
     eventually("the page's fd to close", || memfds() == mapped);
     peer.kill();
     // The death notification alone, with no publish or count to look at the page.
@@ -284,10 +273,7 @@ fn subscribers_killed_while_they_subscribe_leave_nothing() {
     }
     // The last kill's subscribe may land after the last publish: its death takes it out.
     eventually("every page unmapped", || memfds() == before);
-    // Where `memfds` tells nothing, the count is what waits for that death.
-    eventually("every subscription taken out", || {
-        publisher.subscriber_count() == 0
-    });
+    assert_eq!(publisher.subscriber_count(), 0);
 }
 
 #[test]

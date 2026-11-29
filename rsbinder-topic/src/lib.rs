@@ -184,12 +184,17 @@ mod typed_tests;
 ))]
 mod connect_tests;
 
-// Its sessions are on abstract unix sockets, which Linux alone has.
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+mod test_process;
+
 #[cfg(all(
     test,
     not(loom),
     not(miri),
-    any(target_os = "linux", target_os = "android"),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     any(
         target_pointer_width = "64",
         all(target_arch = "x86", target_feature = "sse2"),

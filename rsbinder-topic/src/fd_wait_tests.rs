@@ -73,6 +73,24 @@ fn fd_subscriber<T: Payload + 'static>(publisher: &Publisher<T>) -> Subscriber<T
     woken_by(publisher, Wake::Fd)
 }
 
+/// A futex wake, asked for or the default, polls an fd where no wait on read-only memory is.
+#[test]
+fn a_futex_wake_is_an_fd_wake_where_read_only_memory_has_no_wait() {
+    let publisher = topic(64 << 10);
+    let default = Subscriber::<Bytes>::builder()
+        .start_at(Start::Next)
+        .subscribe(&publisher.as_binder())
+        .unwrap();
+    let futex = woken_by(&publisher, Wake::Futex);
+    let polled = !rsbinder::fmq::shm::RO_WAIT;
+    assert_eq!(default.wait_fd().is_some(), polled);
+    assert_eq!(futex.wait_fd().is_some(), polled);
+    assert!(fd_subscriber(&publisher).wait_fd().is_some());
+    let receiving = asleep(futex, recv);
+    publisher.publish(&num(7)).unwrap();
+    assert_eq!(receiving.join().unwrap(), Ok(7));
+}
+
 /// The bound of every wait here: a lost wake fails a test instead of hanging it.
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -860,9 +878,9 @@ mod reactor {
             .unwrap()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn threads() -> usize {
-        std::fs::read_dir("/proc/self/task").unwrap().count()
+        let names = crate::test_process::thread_names(std::process::id());
+        names.unwrap().len()
     }
 
     #[test]
@@ -888,8 +906,6 @@ mod reactor {
     }
 
     /// AC-15.2.17: eight async receives wait on the reactor, and the process has no more threads.
-    // It counts this process's threads in `/proc`, and compares with the futex wake.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn async_receives_on_fd_wakes_hold_no_thread() {
         if !crate::connect_tests::alone(
@@ -922,7 +938,12 @@ mod reactor {
         };
         assert_eq!(waiting(Wake::Fd), 0);
         // The futex's waits hold a pool thread each: what the count above would have seen.
-        assert!(waiting(Wake::Futex) >= 8);
+        let futex = waiting(Wake::Futex);
+        if rsbinder::fmq::shm::RO_WAIT {
+            assert!(futex >= 8, "{futex}");
+        } else {
+            assert_eq!(futex, 0, "a futex wake is an fd wake here");
+        }
     }
 
     /// A dropped `recv_async` leaves nothing behind: no wait raised, nothing on the pool.

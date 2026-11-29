@@ -18,17 +18,17 @@
 //!   subscription its last counts), exit 0. An end of stdin does the same.
 //! - `crash`: panic on the main thread, for the controller's own test.
 //!
-//! The node dies with the controller (`PR_SET_PDEATHSIG`), which it checks by
-//! `FLEET_CONTROLLER_PID`, and leaves no core file unless `FLEET_CORE=1`.
+//! The node dies with the controller (`PR_SET_PDEATHSIG`, FreeBSD's `PROC_PDEATHSIG_CTL`), which
+//! it checks by `FLEET_CONTROLLER_PID`, and leaves no core file unless `FLEET_CORE=1`.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod publish;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod relay;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod subscribe;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod node {
     use std::io::{BufRead, Write};
     use std::sync::mpsc;
@@ -220,7 +220,7 @@ mod node {
     /// Killed with the controller; ends at once if the controller died before the `prctl`.
     fn die_with_controller() {
         rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
-            .expect("prctl(PR_SET_PDEATHSIG)");
+            .expect("the parent-death signal");
         let Some(controller) = std::env::var("FLEET_CONTROLLER_PID")
             .ok()
             .and_then(|pid| pid.parse::<i32>().ok())
@@ -365,6 +365,6 @@ mod node {
 }
 
 fn main() {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     node::main();
 }
