@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,22 @@ const TX_MAKE: TransactionCode = FIRST_CALL_TRANSACTION + 5;
 /// The fd of a read-only heap that holds [`HEAP_TEXT`] out.
 const TX_HEAP: TransactionCode = FIRST_CALL_TRANSACTION + 6;
 const HEAP_TEXT: &[u8] = b"read-only through the broker";
+/// A count in; that many pipe ends and a binder out: a reply the broker holds a buffer for.
+const TX_GIVE_FDS: TransactionCode = FIRST_CALL_TRANSACTION + 7;
+/// A descriptor in, dropped.
+const TX_TAKE_FD: TransactionCode = FIRST_CALL_TRANSACTION + 8;
+/// Oneway: a binder and a flag in; a thread of the manager's then makes [`call`] on it.
+const TX_CALL_LATER: TransactionCode = FIRST_CALL_TRANSACTION + 9;
+/// Oneway: a binder in. The manager sends it a oneway `TX_TAKE_FD`, then a oneway `TX_ADD` of 7.
+const TX_ONEWAY_LATER: TransactionCode = FIRST_CALL_TRANSACTION + 10;
+/// How many `TX_CALL_LATER` calls have ended, and the status of the last, out.
+const TX_RESULTS: TransactionCode = FIRST_CALL_TRANSACTION + 11;
+/// The broker's state, as the manager reads it, out.
+const TX_STATE: TransactionCode = FIRST_CALL_TRANSACTION + 12;
+
+/// In the manager: the `TX_CALL_LATER` calls that ended, and the status of the last one.
+static LATER_DONE: AtomicU32 = AtomicU32::new(0);
+static LATER_STATUS: AtomicI32 = AtomicI32::new(0);
 
 /// The object both sides have: the manager's answers the client, the client's the call back.
 struct Echo {
@@ -110,6 +126,49 @@ impl Remotable for Echo {
                     .map_err(|_| StatusCode::BadFd)?;
                 reply.write(&read)
             }
+            TX_GIVE_FDS => {
+                let count: u32 = reader.read()?;
+                for _ in 0..count {
+                    let (read, _write) = ParcelFileDescriptor::pipe()?;
+                    reply.write(&read)?;
+                }
+                reply.write(&object("held"))
+            }
+            TX_TAKE_FD => {
+                let _taken: ParcelFileDescriptor = reader.read()?;
+                Ok(())
+            }
+            TX_CALL_LATER => {
+                let target: SIBinder = reader.read()?;
+                let with_fd: bool = reader.read()?;
+                // From a thread of the manager's: the call is not one made while handling another.
+                std::thread::spawn(move || {
+                    let status = match call(&target, with_fd) {
+                        Ok(()) => 0,
+                        Err(status) => i32::from(status),
+                    };
+                    LATER_STATUS.store(status, Ordering::SeqCst);
+                    LATER_DONE.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok(())
+            }
+            TX_ONEWAY_LATER => {
+                let target: SIBinder = reader.read()?;
+                let proxy = target.as_proxy().ok_or(StatusCode::BadType)?;
+                let (read, _write) = ParcelFileDescriptor::pipe()?;
+                let mut data = proxy.prepare_transact(true)?;
+                data.write(&read)?;
+                proxy.submit_transact(TX_TAKE_FD, &data, FLAG_ONEWAY)?;
+                let mut data = proxy.prepare_transact(true)?;
+                data.write(&7u32)?;
+                proxy.submit_transact(TX_ADD, &data, FLAG_ONEWAY)?;
+                Ok(())
+            }
+            TX_RESULTS => {
+                reply.write(&LATER_DONE.load(Ordering::SeqCst))?;
+                reply.write(&LATER_STATUS.load(Ordering::SeqCst))
+            }
+            TX_STATE => reply.write(&ProcessState::as_self().broker_state()?),
             _ => Err(StatusCode::UnknownTransaction),
         }
     }
@@ -133,6 +192,21 @@ fn echo(target: &SIBinder, text: &str) -> Result<(String, i32, u32)> {
         .submit_transact(TX_ECHO, &data, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
     Ok((reply.read()?, reply.read()?, reply.read()?))
+}
+
+/// `TX_TAKE_FD` with a pipe end on `target` if `with_fd`, else `TX_COUNT`.
+fn call(target: &SIBinder, with_fd: bool) -> Result<()> {
+    let proxy = target.as_proxy().ok_or(StatusCode::BadType)?;
+    let mut data = proxy.prepare_transact(true)?;
+    let code = if with_fd {
+        let (read, _write) = ParcelFileDescriptor::pipe()?;
+        data.write(&read)?;
+        TX_TAKE_FD
+    } else {
+        TX_COUNT
+    };
+    proxy.submit_transact(code, &data, 0)?;
+    Ok(())
 }
 
 /// The manager's process: a broker on `path`, and this process its context manager.
@@ -291,6 +365,119 @@ fn client(path: &Path) {
     }
 }
 
+/// Lowers this process's descriptor limit to leave `room` numbers free above the lowest free one.
+fn leave_room(room: u64) {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    use std::os::fd::AsRawFd;
+    let limit = getrlimit(Resource::Nofile);
+    // Up first, for the number to count from to be had.
+    let raised = Rlimit {
+        current: limit.maximum,
+        maximum: limit.maximum,
+    };
+    setrlimit(Resource::Nofile, raised).expect("the descriptor limit back up");
+    let lowest = std::fs::File::open("/dev/null")
+        .expect("a descriptor")
+        .as_raw_fd();
+    let lowered = Rlimit {
+        current: Some(lowest as u64 + room),
+        maximum: limit.maximum,
+    };
+    setrlimit(Resource::Nofile, lowered).expect("a lower descriptor limit");
+}
+
+/// Waits up to ten seconds for `done`.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A client out of descriptor numbers: each delivery with some fails alone, as on the C driver.
+fn nofile_client(path: &Path) {
+    let path = path.to_str().expect("a path in UTF-8");
+    let process = ProcessState::init(path, 0).expect("the broker at the path");
+    let manager = process.context_object().expect("handle 0");
+    let proxy = manager.as_proxy().expect("a proxy for handle 0");
+    let count = Arc::new(AtomicU32::new(0));
+    let mine = Binder::new(Echo {
+        name: "nofile",
+        count: count.clone(),
+    })
+    .as_binder();
+    std::thread::spawn(ProcessState::join_thread_pool);
+    let results = || -> (u32, i32) {
+        let data = proxy.prepare_transact(true).expect("a parcel");
+        let mut reply = proxy
+            .submit_transact(TX_RESULTS, &data, 0)
+            .expect("a call")
+            .expect("its reply");
+        (
+            reply.read().expect("a count"),
+            reply.read().expect("a status"),
+        )
+    };
+    // The manager calls `mine`, on this process's looper; what the call came to.
+    let call_later = |with_fd: bool| -> StatusCode {
+        let (done, _) = results();
+        let mut data = proxy.prepare_transact(true).expect("a parcel");
+        data.write(&mine).expect("the binder");
+        data.write(&with_fd).expect("the flag");
+        proxy
+            .submit_transact(TX_CALL_LATER, &data, FLAG_ONEWAY)
+            .expect("a oneway call");
+        let mut status = 0;
+        eventually("the manager's call to this process ended", || {
+            let (now, last) = results();
+            status = last;
+            now == done + 1
+        });
+        StatusCode::from(status)
+    };
+    let state_line = || -> String {
+        let data = proxy.prepare_transact(true).expect("a parcel");
+        let mut reply = proxy
+            .submit_transact(TX_STATE, &data, 0)
+            .expect("a call")
+            .expect("its reply");
+        let state: String = reply.read().expect("the state");
+        let me = format!("  pid {} uid ", std::process::id());
+        let line = state.lines().find(|line| line.starts_with(&me));
+        line.expect("this process in the state").to_owned()
+    };
+    assert_eq!(call_later(false), StatusCode::Ok, "the looper reads");
+
+    leave_room(0);
+    // A call fails its caller as `BR_FAILED_REPLY` does; the looper takes the next one.
+    assert_eq!(call_later(true), StatusCode::FailedTransaction);
+    assert_eq!(call_later(false), StatusCode::Ok, "the looper reads on");
+    // A oneway call: the next one for the same object is delivered.
+    let mut data = proxy.prepare_transact(true).expect("a parcel");
+    data.write(&mine).expect("the binder");
+    proxy
+        .submit_transact(TX_ONEWAY_LATER, &data, FLAG_ONEWAY)
+        .expect("a oneway call");
+    eventually("the oneway call after the lost one arrived", || {
+        count.load(Ordering::SeqCst) == 7
+    });
+
+    // A reply of two, one number free: Linux installs one (`MSG_CTRUNC`), which is then closed.
+    leave_room(1);
+    let mut data = proxy.prepare_transact(true).expect("a parcel");
+    data.write(&2u32).expect("a count");
+    let lost = proxy.submit_transact(TX_GIVE_FDS, &data, 0);
+    assert_eq!(lost.err(), Some(StatusCode::FailedTransaction));
+    drop(std::fs::File::open("/dev/null").expect("the number the lost reply took is free"));
+    assert_eq!(call_later(false), StatusCode::Ok, "the thread calls on");
+
+    // Every lost delivery returned its buffer: nothing of this process's receiving room is taken.
+    let line = state_line();
+    assert!(line.contains(" receiving 0/"), "{line}");
+    assert!(line.contains(" parcels held 0,"), "{line}");
+}
+
 /// Not a test of its own: the body of the two other processes, by the role in the environment.
 #[test]
 fn role() {
@@ -301,6 +488,7 @@ fn role() {
     match role.as_str() {
         "manager" => manager(&path),
         "client" => client(&path),
+        "nofile" => nofile_client(&path),
         other => panic!("no role {other}"),
     }
 }
@@ -324,13 +512,11 @@ impl Drop for Killed {
     }
 }
 
-#[test]
-fn processes_call_each_other_through_a_broker() {
-    if std::env::var(ROLE).is_ok() {
-        return;
-    }
-    let path = std::env::temp_dir().join(format!("rsbinder-broker-e2e-{}", std::process::id()));
-    let _manager = Killed(spawn("manager", &path));
+/// A manager on a socket path of its own, `name` in it; killed when dropped.
+fn start_manager(name: &str) -> (Killed, PathBuf) {
+    let file = format!("rsbinder-broker-{name}-{}", std::process::id());
+    let path = std::env::temp_dir().join(file);
+    let manager = Killed(spawn("manager", &path));
     let started = Instant::now();
     while UnixStream::connect(&path).is_err() {
         assert!(
@@ -339,10 +525,32 @@ fn processes_call_each_other_through_a_broker() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    (manager, path)
+}
+
+#[test]
+fn processes_call_each_other_through_a_broker() {
+    if std::env::var(ROLE).is_ok() {
+        return;
+    }
+    let (_manager, path) = start_manager("e2e");
     // Twice: a second client finds the manager as the first left it.
     for _ in 0..2 {
         let status = spawn("client", &path).wait().expect("the client's end");
         assert!(status.success(), "the client failed: {status}");
     }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// On Apple systems such a delivery costs the thread its connection instead (`socket` module).
+#[test]
+#[cfg(not(target_vendor = "apple"))]
+fn a_delivery_whose_descriptors_the_receiver_cannot_take_fails_alone() {
+    if std::env::var(ROLE).is_ok() {
+        return;
+    }
+    let (_manager, path) = start_manager("nofile");
+    let status = spawn("nofile", &path).wait().expect("the client's end");
+    assert!(status.success(), "the client failed: {status}");
     let _ = std::fs::remove_file(&path);
 }

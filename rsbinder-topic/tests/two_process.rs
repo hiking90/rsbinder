@@ -328,14 +328,8 @@ fn a_reply_the_subscriber_cannot_take_leaves_its_page_closed() {
     let (name, publisher) = publish("nofile");
     let before = memfds();
     let peer = Peer::spawn("nofile", &name);
-    // The C driver's `BR_FAILED_REPLY`; on a broker the read of the reply's descriptors, `EMFILE`.
-    let failed = peer.says();
-    let expected = if on_broker() {
-        "failed: Errno(-24)"
-    } else {
-        "failed: FailedTransaction"
-    };
-    assert_eq!(failed, expected);
+    // The C driver's `BR_FAILED_REPLY`, and a broker's lost reply, which fails as that does.
+    assert_eq!(peer.says(), "failed: FailedTransaction");
     assert_eq!(peer.says(), "next call: answered");
     // The subscriber closed the page and told the publisher, which takes it out with no commit.
     eventually("the notice to unmap the page", || memfds() == before);

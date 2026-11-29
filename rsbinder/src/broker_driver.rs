@@ -60,12 +60,18 @@
 //! broker reports to the caller as `BR_DEAD_REPLY`: there is no frame that
 //! says a reply failed.
 //!
-//! A frame whose descriptors this process has no numbers for (FreeBSD's
+//! A delivery whose descriptors this process has no numbers for (FreeBSD's
 //! `recvmsg` fails with `EMFILE` and drops them; Linux sets `MSG_CTRUNC`)
-//! costs the thread its connection too, and the read fails with `EMFILE`:
-//! the stream cannot be read on past it. The thread's next call makes a new
-//! one; a looper leaves the pool. The driver fails such a delivery instead
-//! (`BR_FAILED_REPLY`) and the thread keeps its place.
+//! fails alone, as the driver fails one it cannot install
+//! (`binder_apply_fd_fixups`), and the thread reads on. Its buffer goes back
+//! to the broker at once. A lost reply is `BR_FAILED_REPLY` to the thread
+//! that waits for it; a lost call is answered with a `TF_STATUS_CODE` reply
+//! of `FAILED_TRANSACTION`, which its caller gets as the driver's
+//! `BR_FAILED_REPLY` comes to (`FailedTransaction`), and the read that took
+//! it ends with nothing in it; a lost oneway call is dropped. On Apple
+//! systems such a frame costs the thread its connection instead, and the
+//! read fails with `EMFILE`: the thread's next call makes a new one, a
+//! looper leaves the pool.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -77,12 +83,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use rsbinder_broker::socket::{send, Inbox, StreamError};
+use rsbinder_broker::socket::{send, Frame, Inbox, StreamError};
 use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use rsbinder_broker::wire::{NOTHING_TO_RETURN, REPLY_WANTS_COMPLETE, VERSION};
 use rustix::io::Errno;
 
 use crate::sys::binder;
+use crate::StatusCode;
 
 /// `sizeof(struct flat_binder_object)`, and of `binder_fd_object`.
 const OBJECT_SIZE: usize = 24;
@@ -117,13 +124,34 @@ impl Channel {
         take: impl FnOnce(FromBroker<'_>, Vec<OwnedFd>) -> T,
     ) -> Result<T, StreamError> {
         loop {
-            if let Some((header, body, descriptors)) = self.inbox.frame()? {
-                let frame = FromBroker::decode(header, body).map_err(StreamError::Wire)?;
-                return Ok(take(frame, descriptors));
+            match self.inbox.frame()? {
+                Some(Frame::Whole(header, body, descriptors)) => {
+                    let frame = FromBroker::decode(header, body).map_err(StreamError::Wire)?;
+                    return Ok(take(frame, descriptors));
+                }
+                // The answers this waits for carry no descriptors: one that lost some is none.
+                Some(Frame::Lost(..)) => return Err(StreamError::Descriptors),
+                None => {}
             }
             self.inbox.fill(&self.stream, true)?;
         }
     }
+}
+
+/// A frame of a thread's connection as [`Channel::take_if`] gives it.
+enum Delivered<'a> {
+    /// The frame and its descriptors.
+    Whole(FromBroker<'a>, Vec<OwnedFd>),
+    /// A frame whose descriptors this process had no numbers for.
+    Lost(FromBroker<'a>),
+}
+
+/// What became of a frame [`BrokerProcess::receive`] took.
+enum Taken {
+    /// Its command is in the thread's pending bytes; `Ok(true)` if a read ends with it.
+    Command(Result<bool, Errno>),
+    /// It was lost: the frames that answer for it, to send before the read ends.
+    Lost(Result<Vec<u8>, Errno>),
 }
 
 /// The memory a delivered parcel is in, until `BC_FREE_BUFFER` names its address.
@@ -412,7 +440,7 @@ impl BrokerProcess {
             }
             if !read.is_empty() {
                 let received = self.receive(link, read);
-                // A stream that lost a frame cannot be read on: the broker sees the thread end.
+                // A stream that cannot be read on past a frame: the broker sees the thread end.
                 if received.is_err() {
                     *slot = None;
                 }
@@ -602,25 +630,34 @@ impl BrokerProcess {
                 let waits = filled == noop.len();
                 let lent = &self.lent;
                 let pending = &mut link.pending;
-                let taken = link.channel.take_if(waits, |frame, descriptors| {
-                    command(frame, descriptors, lent, pending)
+                let taken = link.channel.take_if(waits, |delivered| match delivered {
+                    Delivered::Whole(frame, descriptors) => {
+                        Taken::Command(command(frame, descriptors, lent, pending))
+                    }
+                    Delivered::Lost(frame) => Taken::Lost(lost(frame, pending)),
                 });
-                match taken.map_err(|error| errno(broken(error)))? {
-                    Some(ends) => {
+                let ends = match taken.map_err(|error| errno(broken(error)))? {
+                    Some(Taken::Command(ends)) => {
                         link.taken += 1;
-                        if ends? {
-                            // The read ends with this command, once it is in.
-                            let fits = link.pending.len() <= read.len() - filled;
-                            if fits {
-                                read[filled..filled + link.pending.len()]
-                                    .copy_from_slice(&link.pending);
-                                filled += link.pending.len();
-                                link.pending.clear();
-                            }
-                            return Ok(filled);
-                        }
+                        ends?
+                    }
+                    // The read ends, so that the next one sends `Wait` and is given work again.
+                    Some(Taken::Lost(answer)) => {
+                        link.taken += 1;
+                        link.channel.write(&answer?, &[]).map_err(errno)?;
+                        true
                     }
                     None => return Ok(filled),
+                };
+                if ends {
+                    // The read ends with this command, once it is in.
+                    let fits = link.pending.len() <= read.len() - filled;
+                    if fits {
+                        read[filled..filled + link.pending.len()].copy_from_slice(&link.pending);
+                        filled += link.pending.len();
+                        link.pending.clear();
+                    }
+                    return Ok(filled);
                 }
             }
             if link.pending.len() > read.len() - filled {
@@ -638,12 +675,19 @@ impl Channel {
     fn take_if<T>(
         &mut self,
         waits: bool,
-        take: impl FnOnce(FromBroker<'_>, Vec<OwnedFd>) -> T,
+        take: impl FnOnce(Delivered<'_>) -> T,
     ) -> Result<Option<T>, StreamError> {
         loop {
-            if let Some((header, body, descriptors)) = self.inbox.frame()? {
-                let frame = FromBroker::decode(header, body).map_err(StreamError::Wire)?;
-                return Ok(Some(take(frame, descriptors)));
+            let decode = |header, body| FromBroker::decode(header, body).map_err(StreamError::Wire);
+            match self.inbox.frame()? {
+                Some(Frame::Whole(header, body, descriptors)) => {
+                    let frame = decode(header, body)?;
+                    return Ok(Some(take(Delivered::Whole(frame, descriptors))));
+                }
+                Some(Frame::Lost(header, body)) => {
+                    return Ok(Some(take(Delivered::Lost(decode(header, body)?))));
+                }
+                None => {}
             }
             // The socket is read to wait only: frames sent together have come together.
             if !waits {
@@ -652,6 +696,38 @@ impl Channel {
             self.inbox.fill(&self.stream, true)?;
         }
     }
+}
+
+/// The frames that answer for a lost delivery, as the module says; a lost reply's command to `out`.
+fn lost(frame: FromBroker<'_>, out: &mut Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let (parcel, reply) = match frame {
+        FromBroker::Transaction(parcel) => (parcel, false),
+        FromBroker::Reply(parcel) => (parcel, true),
+        // No other frame carries descriptors.
+        _ => return Err(Errno::PROTO),
+    };
+    let mut frames = Vec::new();
+    if parcel.buffer != NOTHING_TO_RETURN {
+        let free = ToBroker::FreeBuffer(parcel.buffer);
+        free.encode(&mut frames).map_err(|_| Errno::INVAL)?;
+    }
+    if reply {
+        out.extend_from_slice(&binder::BR_FAILED_REPLY.to_ne_bytes());
+    } else if parcel.flags & binder::TF_ONE_WAY == 0 {
+        // Not a `BC_REPLY` from above: no `BR_TRANSACTION_COMPLETE` is made for it.
+        let status = i32::from(StatusCode::FailedTransaction).to_ne_bytes();
+        let failed = Outgoing {
+            handle: 0,
+            code: 0,
+            flags: binder::TF_STATUS_CODE,
+            data: &status,
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        let failed = ToBroker::Reply(failed);
+        failed.encode(&mut frames).map_err(|_| Errno::INVAL)?;
+    }
+    Ok(frames)
 }
 
 /// Appends to `out` the `BR_*` command `frame` stands for. `Ok(true)` if a read ends with it.
@@ -857,7 +933,7 @@ mod tests {
         });
         let mut inbox = Inbox::new();
         let descriptors = loop {
-            if let Some((_, _, descriptors)) = inbox.frame().unwrap() {
+            if let Some(Frame::Whole(_, _, descriptors)) = inbox.frame().unwrap() {
                 break descriptors;
             }
             inbox.fill(&broker, true).unwrap();

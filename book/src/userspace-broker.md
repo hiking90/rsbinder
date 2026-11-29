@@ -99,13 +99,21 @@ as it does when a device is missing.
   through the sockets.
 - **A process that does not read is cut off** once about 4 MB of frames wait
   for it, where the driver would fail the calls and leave the process be.
-- **A thread with no file descriptor numbers to take a call's or a reply's
-  descriptors loses its connection.** The system drops the descriptors
-  (FreeBSD's `recvmsg` fails with `EMFILE`, Linux truncates them), and the
-  stream cannot be read on past them: the call fails with `Errno(-24)`
-  (`EMFILE`), the broker sees the thread end, and its next call connects
-  anew. A thread of the pool leaves it. The driver fails that one delivery
-  (`BR_FAILED_REPLY`) and the thread goes on as it was.
+- **A delivery whose file descriptors the receiver has no numbers for fails
+  alone, as on the driver.** The system drops the descriptors (FreeBSD's
+  `recvmsg` fails with `EMFILE`, Linux truncates them). A lost reply fails its
+  call with `FailedTransaction`; a lost call's caller gets `FailedTransaction`
+  too, and a lost oneway call is dropped. The parcel is returned at once, so
+  the next oneway call for the same object comes, and the thread that could
+  not take it goes on reading. The same holds where the hub's process is the
+  one short of numbers: the frame it could not take fails its sender with
+  `FailedTransaction`, and the connection stays. On macOS a thread still
+  loses its connection on such a delivery: the call fails with `Errno(-24)`
+  (`EMFILE`) and the thread's next call connects anew.
+- **FreeBSD 15.0 and 15.1 need the fix of FreeBSD-SA-26:57.unix**
+  (15.1-RELEASE-p3, 15.0-RELEASE-p13 or later). Without it a `recvmsg` that
+  cannot install a descriptor, with more bytes waiting behind it, never
+  returns: the thread spins in the kernel and cannot be killed.
 - **The hub logs why the broker closed a connection**, at `warn` (the hub's
   default), when the reason is not that the process or thread ended: a read
   or write that failed, descriptors lost, a frame it could not read, a frame

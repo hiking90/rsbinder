@@ -71,8 +71,8 @@ use std::time::Duration;
 use self::outbox::{Closed, Post, SendQueue};
 use self::wait::{Ready, Wait, Waiter};
 use crate::broker::ids::IdMap;
-use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId};
-use crate::socket::{send, Inbox, StreamError};
+use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId, Violation};
+use crate::socket::{send, Frame, Inbox, StreamError};
 use crate::wire::{ToBroker, MAX_RECEIVE_LIMIT};
 
 /// The frames of one connection handled in one turn.
@@ -183,6 +183,9 @@ struct Shared {
     mailboxes: Mutex<Vec<Arc<Mailbox>>>,
     /// How many connections were given out: the next goes to this many modulo the threads.
     given: AtomicUsize,
+    /// In tests, connections whose next read finds the system out of descriptor numbers.
+    #[cfg(test)]
+    starved: Mutex<Vec<Key>>,
 }
 
 impl Shared {
@@ -315,6 +318,8 @@ impl Server {
             credentials,
             mailboxes: Mutex::new(Vec::new()),
             given: AtomicUsize::new(0),
+            #[cfg(test)]
+            starved: Mutex::new(Vec::new()),
         });
         Self::on(shared)
     }
@@ -535,6 +540,14 @@ impl Server {
             return false;
         };
         let read = readable && !reader.backlog;
+        #[cfg(test)]
+        if read {
+            let mut starved = self.shared.starved.lock().expect("test lock poisoned");
+            if let Some(at) = starved.iter().position(|other| *other == key) {
+                starved.remove(at);
+                reader.inbox.__lose_descriptors(Vec::new(), true);
+            }
+        }
         if read {
             match reader.inbox.fill(&reader.link.stream, false) {
                 Ok(_) => {}
@@ -562,8 +575,11 @@ impl Server {
         }
         reader.backlog = true;
         for _ in 0..FRAMES_A_TURN {
-            let (header, body, mut descriptors) = match reader.inbox.frame() {
-                Ok(Some(frame)) => frame,
+            let (header, body, descriptors) = match reader.inbox.frame() {
+                Ok(Some(Frame::Whole(header, body, descriptors))) => {
+                    (header, body, Some(descriptors))
+                }
+                Ok(Some(Frame::Lost(header, body))) => (header, body, None),
                 Ok(None) => {
                     reader.backlog = false;
                     break;
@@ -581,6 +597,29 @@ impl Server {
                     alive = false;
                     break;
                 }
+            };
+            let Some(mut descriptors) = descriptors else {
+                // This process had no numbers for the frame's descriptors: the frame fails alone.
+                let done = match (key, frame) {
+                    (Key::Thread(thread), frame) => {
+                        log::warn!("broker: {key:?} lost a frame's descriptors: its call fails");
+                        state.broker.thread_frame_lost(thread, frame, &mut out)
+                    }
+                    // The thread's end went with them: the thread's wait for `ThreadOk` ends.
+                    (Key::Process(_), ToBroker::AddThread) => {
+                        log::warn!(
+                            "broker: {key:?} lost a thread's connection with its descriptor"
+                        );
+                        Ok(())
+                    }
+                    (Key::Process(_), _) => Err(Violation::WrongConnection),
+                };
+                if let Err(violation) = done {
+                    log::warn!("broker: closing {key:?}: {violation}");
+                    alive = false;
+                    break;
+                }
+                continue;
             };
             let done = match key {
                 Key::Process(process) => match state.broker.process_frame(process, frame, &mut out)
@@ -683,9 +722,13 @@ mod tests {
         /// Waits for the next frame and gives it, with its descriptors, to `take`.
         fn next<T>(&mut self, take: impl FnOnce(FromBroker<'_>, Vec<OwnedFd>) -> T) -> T {
             loop {
-                if let Some((header, body, descriptors)) = self.inbox.frame().expect("frames") {
-                    let frame = FromBroker::decode(header, body).expect("a frame");
-                    return take(frame, descriptors);
+                match self.inbox.frame().expect("frames") {
+                    Some(Frame::Whole(header, body, descriptors)) => {
+                        let frame = FromBroker::decode(header, body).expect("a frame");
+                        return take(frame, descriptors);
+                    }
+                    Some(lost @ Frame::Lost(..)) => panic!("{lost:?}"),
+                    None => {}
                 }
                 self.inbox.fill(&self.stream, true).expect("more to read");
             }
@@ -744,6 +787,23 @@ mod tests {
 
         fn connections(&self) -> usize {
             self.shared.state().links.len()
+        }
+
+        /// The thread connection made last.
+        #[cfg(not(target_vendor = "apple"))]
+        fn newest_thread(&self) -> Key {
+            let state = self.shared.state();
+            let threads = state.links.keys().filter_map(|key| match key {
+                Key::Thread(thread) => Some(*thread),
+                Key::Process(_) => None,
+            });
+            Key::Thread(threads.max().expect("a thread"))
+        }
+
+        /// The next read of `key` finds the system out of descriptor numbers.
+        #[cfg(not(target_vendor = "apple"))]
+        fn starve(&self, key: Key) {
+            self.shared.starved.lock().expect("test lock").push(key);
         }
 
         fn stop(mut self) -> Server {
@@ -891,6 +951,89 @@ mod tests {
         );
         let server = running.stop();
         assert_eq!(server.connections(), 2);
+    }
+
+    /// Frames whose descriptors the broker's process lost fail alone; their connections stay.
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn frames_whose_descriptors_the_broker_lost_fail_alone() {
+        const TF_ONE_WAY: u32 = 0x01;
+        let (mut server, mut manager, _) = with_manager(nobody);
+        let (mine, theirs) = UnixStream::pair().expect("a pair");
+        let peer = Peer { pid: 42, euid: 0 };
+        let client_process = server.adopt(theirs, peer, false);
+        let mut client = End::new(mine);
+        let running = Running::start(server);
+        manager.hello(true);
+        let mut serving = manager.thread();
+        let serving_key = running.newest_thread();
+        serving
+            .send(ToBroker::Wait { consumed: 1 }, &[])
+            .expect("sent");
+        client.hello(false);
+        let mut caller = client.thread();
+        let caller_key = running.newest_thread();
+        let (data, offsets) = with_descriptor(b"ping");
+        let offsets = Offsets::from_le_bytes(&offsets).expect("one offset");
+        let parcel = |code, flags| Outgoing {
+            handle: 0,
+            code,
+            flags: TF_ACCEPT_FDS | flags,
+            data: &data,
+            offsets,
+            fd_count: 1,
+        };
+        let plain = |code| Outgoing {
+            handle: 0,
+            code,
+            flags: 0,
+            data: b"",
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        let served = |serving: &mut End| {
+            serving.next(|frame, _| match frame {
+                FromBroker::Transaction(call) => (call.code, call.buffer),
+                other => panic!("{other:?}"),
+            })
+        };
+
+        // A call and a oneway call: the caller is failed; the manager is given neither.
+        for flags in [0, TF_ONE_WAY] {
+            running.starve(caller_key);
+            let call = ToBroker::Transaction(parcel(5, flags));
+            caller.send(call, &[]).expect("sent");
+            caller.next(|frame, _| assert_eq!(frame, FromBroker::FailedReply));
+        }
+        caller
+            .send(ToBroker::Transaction(plain(6)), &[])
+            .expect("sent");
+        let (code, buffer) = served(&mut serving);
+        assert_eq!(code, 6, "the caller's connection stays");
+
+        // A reply: its caller is failed, and the replier takes the next call.
+        running.starve(serving_key);
+        let reply = ToBroker::Reply(parcel(0, 0));
+        serving.send(reply, &[]).expect("sent");
+        caller.next(|frame, _| assert_eq!(frame, FromBroker::TransactionComplete));
+        caller.next(|frame, _| assert_eq!(frame, FromBroker::FailedReply));
+        serving
+            .send(ToBroker::FreeBuffer(buffer), &[])
+            .expect("sent");
+        serving
+            .send(ToBroker::Wait { consumed: 2 }, &[])
+            .expect("sent");
+        caller
+            .send(ToBroker::Transaction(plain(7)), &[])
+            .expect("sent");
+        assert_eq!(served(&mut serving).0, 7, "the replier's connection stays");
+
+        // A thread's connection whose descriptor was lost: no thread, and the process stays.
+        running.starve(Key::Process(client_process));
+        client.send(ToBroker::AddThread, &[]).expect("sent");
+        let _again = client.thread();
+        // The manager's process and thread, the client's and its two threads.
+        assert_eq!(running.stop().connections(), 5);
     }
 
     /// A process that connects to the listening socket is who the system says it is.

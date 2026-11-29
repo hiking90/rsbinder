@@ -46,6 +46,13 @@
 //!   before is returned (`binder_proc_transaction`, `binder_free_buf`); a
 //!   receiver that never returns a parcel, or a thread that ends with one
 //!   unread, holds up that object's oneway calls for good, as on the driver.
+//!   A parcel whose descriptors the receiver had no numbers for is returned
+//!   at once, as the driver frees its buffer, and holds up nothing.
+//! * A transaction or a reply whose descriptors the broker's own process
+//!   had no numbers for fails alone ([`Broker::thread_frame_lost`]): its
+//!   sender, or the caller a reply was for, gets `BR_FAILED_REPLY`, and the
+//!   connection stays. The driver has no such failure: it moves the files
+//!   without numbers of its own.
 //! * A process receives at most the bytes it asked for at a time, counted
 //!   from when a parcel is taken for it until it returns the parcel, each
 //!   parcel rounded as the driver sizes its buffer; oneway calls have half
@@ -618,8 +625,8 @@ impl<D> Broker<D> {
                 self.offer(out, thread);
                 Ok(())
             }
-            ToBroker::Transaction(call) => self.call(out, thread, call, descriptors),
-            ToBroker::Reply(reply) => self.reply(out, thread, reply, descriptors),
+            ToBroker::Transaction(call) => self.call(out, thread, call, Some(descriptors)),
+            ToBroker::Reply(reply) => self.reply(out, thread, reply, Some(descriptors)),
             ToBroker::FreeBuffer(_)
             | ToBroker::IncRefs(_)
             | ToBroker::Acquire(_)
@@ -646,6 +653,30 @@ impl<D> Broker<D> {
             | ToBroker::NodeInfoForRef { .. }
             | ToBroker::State => Err(Violation::WrongConnection),
         }
+    }
+
+    /// A transaction or a reply arrived on a thread's connection without the file descriptors
+    /// its header counts: the system had no numbers for them where the broker reads. It fails as
+    /// one whose descriptors were refused (`BR_FAILED_REPLY` to the thread that waits on it) and
+    /// the connection stays, as a delivery the driver cannot install fails alone (plan 23).
+    ///
+    /// # Errors
+    ///
+    /// A [`Violation`] for any other frame, which carries no descriptors on a thread's connection;
+    /// the caller closes the connection and reports it with [`thread_closed`](Self::thread_closed).
+    pub fn thread_frame_lost(
+        &mut self,
+        thread: ThreadId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action<D>>,
+    ) -> Result<(), Violation> {
+        let taken = match frame {
+            ToBroker::Transaction(call) => self.call(out, thread, call, None),
+            ToBroker::Reply(reply) => self.reply(out, thread, reply, None),
+            _ => Err(Violation::WrongConnection),
+        };
+        self.settle(out);
+        taken
     }
 
     /// A thread's connection closed: the driver's `BINDER_THREAD_EXIT`.
@@ -974,13 +1005,13 @@ impl<D> Broker<D> {
         }
     }
 
-    /// `BC_TRANSACTION`. A call that is not taken is answered to its caller, as the driver does.
+    /// `BC_TRANSACTION`; `descriptors` `None` if lost. A call not taken is answered to its caller.
     fn call(
         &mut self,
         out: &mut Vec<Action<D>>,
         caller: ThreadId,
         call: Outgoing<'_>,
-        descriptors: Vec<D>,
+        descriptors: Option<Vec<D>>,
     ) -> Result<(), Violation> {
         let oneway = call.flags & TF_ONE_WAY != 0;
         let state = self
@@ -1017,6 +1048,11 @@ impl<D> Broker<D> {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
+        // Where the driver would fail a descriptor it cannot take (`binder_translate_fd`).
+        let Some(descriptors) = descriptors else {
+            self.write(out, caller, FromBroker::FailedReply);
+            return Ok(());
+        };
         let carried = self.carry(caller, target, &call, fds, descriptors.len())?;
         let Some((data, mut held)) = carried else {
             self.write(out, caller, FromBroker::FailedReply);
@@ -1112,13 +1148,13 @@ impl<D> Broker<D> {
         }
     }
 
-    /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
+    /// `BC_REPLY`: from the call's handler to its caller; `descriptors` `None` if lost.
     fn reply(
         &mut self,
         out: &mut Vec<Action<D>>,
         replier: ThreadId,
         reply: Outgoing<'_>,
-        descriptors: Vec<D>,
+        descriptors: Option<Vec<D>>,
     ) -> Result<(), Violation> {
         let wants = reply.flags & REPLY_WANTS_COMPLETE != 0;
         let state = self
@@ -1153,10 +1189,11 @@ impl<D> Broker<D> {
             .calls
             .get(&id)
             .is_some_and(|call| call.flags & TF_ACCEPT_FDS != 0);
-        let carried = if self.has_room(to, size_of_parcel(&reply), false) {
-            self.carry(replier, to, &reply, fds, descriptors.len())?
-        } else {
-            None
+        let carried = match &descriptors {
+            Some(sent) if self.has_room(to, size_of_parcel(&reply), false) => {
+                self.carry(replier, to, &reply, fds, sent.len())?
+            }
+            _ => None,
         };
         self.reply_taken(out, replier, wants);
         let Some((data, mut held)) = carried else {
@@ -1191,6 +1228,7 @@ impl<D> Broker<D> {
             offsets: reply.offsets,
             fd_count: reply.fd_count,
         };
+        let descriptors = descriptors.unwrap_or_default();
         self.write_parcel(out, caller, FromBroker::Reply(incoming), descriptors);
         Ok(())
     }

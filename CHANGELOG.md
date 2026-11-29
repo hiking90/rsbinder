@@ -261,11 +261,16 @@ peers; peers of either release still subscribe to each other.
   - A stream's ring and a topic are set up on a broker as on the kernel
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
-  - A thread that has no file descriptor numbers for a frame's descriptors
-    loses its connection: the call fails with `EMFILE`, the broker takes it
-    as the thread's end, and the thread's next call connects anew, where the
-    driver fails only that delivery. The hub logs at `warn` why the broker
-    closed a connection when the process or thread did not end it.
+  - A delivery whose file descriptors the receiver has no numbers for fails
+    alone, as on the kernel C driver: a lost reply or call fails with
+    `FailedTransaction`, a lost oneway call is dropped, its parcel is
+    returned at once, and the thread reads on. A frame the hub's process
+    could not take the descriptors of fails its sender the same way and
+    keeps the connection. On macOS the thread loses its connection instead
+    (`EMFILE`). FreeBSD 15.0 and 15.1 need the fix of FreeBSD-SA-26:57.unix:
+    without it such a `recvmsg` can spin in the kernel. The hub logs at
+    `warn` why the broker closed a connection when the process or thread
+    did not end it, and a frame whose descriptors it lost.
   - `ProcessState::broker_state` is what the broker holds, as text: its
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this
