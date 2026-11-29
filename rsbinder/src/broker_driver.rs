@@ -28,13 +28,13 @@
 //!   `BR_ACQUIRE` for a binder it carries come before, as the driver sends
 //!   them, while the reply's parcel still holds that binder.
 //! * A `Wait` tells the broker this thread reads with nothing in hand, so that
-//!   work for its process may come to it. It goes with a reply whose
-//!   completion is made here: the thread reads next with nothing between but
-//!   the read that takes that completion, and need not write again to say
-//!   so. It does not go with a call that waits for its reply: until the reply
-//!   the broker gives the thread nothing but what is that call's. Otherwise
-//!   it goes when the read will wait and the broker has not been told since
-//!   the last frame was taken, for nothing the broker knows has changed.
+//!   work for its process may come to it. It goes when the read is about to
+//!   wait, and not before: a thread that said so with its reply could be
+//!   given a call and then, before it read, make a call of its own (a
+//!   `Drop` run between the two may), and the broker would have the two the
+//!   wrong way round on its stack. It does not go with a call that waits for
+//!   its reply: until the reply the broker gives the thread nothing but what
+//!   is that call's.
 //! * A transaction's data travels in its frame. Its address in the sender
 //!   is read here, as the driver reads it; in the receiver the data is put
 //!   in memory of this module's and that address goes into the
@@ -72,7 +72,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rsbinder_broker::socket::{send, Inbox, StreamError};
 use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
-use rsbinder_broker::wire::{REPLY_WANTS_COMPLETE, VERSION};
+use rsbinder_broker::wire::{NOTHING_TO_RETURN, REPLY_WANTS_COMPLETE, VERSION};
 use rustix::io::Errno;
 
 use crate::sys::binder;
@@ -133,17 +133,12 @@ struct Link {
     taken: u64,
     /// `BR_*` bytes made here and not yet given to a read.
     pending: Vec<u8>,
-    /// What `taken` was at the last `Wait` sent: none follows until a frame is taken.
-    waited: Option<u64>,
 }
 
 /// Whether the read after `batch` sends a `Wait`: the module's rule for it.
 fn wait_is_due(link: &Link, batch: &Batch<'_>) -> bool {
-    if batch.replied {
-        return true;
-    }
     let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
-    !in_hand && !batch.called && link.waited != Some(link.taken)
+    !in_hand && !batch.called
 }
 
 /// Frames back to back for one `sendmsg`, and the descriptors that go with the first of them.
@@ -153,8 +148,6 @@ struct Batch<'a> {
     descriptors: Vec<BorrowedFd<'a>>,
     /// A call that waits for its reply is among the frames made.
     called: bool,
-    /// A reply whose `BR_TRANSACTION_COMPLETE` was made here is among them.
-    replied: bool,
 }
 
 thread_local! {
@@ -367,7 +360,6 @@ impl BrokerProcess {
             channel,
             taken: 1,
             pending: Vec::new(),
-            waited: None,
         })
     }
 
@@ -446,7 +438,6 @@ impl BrokerProcess {
                     consumed: link.taken,
                 };
                 done = wait.encode(&mut batch.frames).map_err(|_| Errno::INVAL);
-                link.waited = Some(link.taken);
             }
         }
         // The frames before a command that failed go all the same: the driver has done those.
@@ -512,7 +503,6 @@ impl BrokerProcess {
                     match unsafe { transaction(argument, reply, &mut frame) } {
                         Ok((descriptors, completes, waits)) => {
                             batch.called |= waits;
-                            batch.replied |= completes;
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
                                 self.write_batch(link.as_deref(), batch)?;
@@ -545,6 +535,8 @@ impl BrokerProcess {
                     let mut lent = lent;
                     // An address that was not lent is passed over, as the driver logs and goes on.
                     match lent.remove(&address) {
+                        // The memory goes here; the broker held nothing for it to be told of.
+                        Some(lent) if lent.buffer == NOTHING_TO_RETURN => continue,
                         Some(lent) => ToBroker::FreeBuffer(lent.buffer),
                         None => continue,
                     }

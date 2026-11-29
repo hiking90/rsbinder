@@ -96,7 +96,7 @@ use self::death::{Death, DeathId};
 use self::ids::IdMap;
 use self::refs::{Buffer, Handles, NodeId, NodeState, Refused};
 use crate::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
-use crate::wire::{MAX_RECEIVE_LIMIT, REPLY_WANTS_COMPLETE, VERSION};
+use crate::wire::{MAX_RECEIVE_LIMIT, NOTHING_TO_RETURN, REPLY_WANTS_COMPLETE, VERSION};
 
 const TF_ONE_WAY: u32 = 0x01;
 const TF_ACCEPT_FDS: u32 = 0x10;
@@ -1165,15 +1165,21 @@ impl<D> Broker<D> {
         };
         // The driver counts no reply as oneway, whatever its flags say.
         held.oneway = false;
-        self.take_room(to, &held);
         self.calls.remove(&id);
-        let buffer = self.id();
         if let Some(state) = self.threads.get_mut(&caller) {
             state.stack.pop();
         }
-        if let Some(process) = self.processes.get_mut(&to) {
-            process.buffers.insert(buffer, held);
-        }
+        // A reply that holds nothing is the caller's from here: no number, nothing to return.
+        let buffer = if held.held.is_empty() {
+            NOTHING_TO_RETURN
+        } else {
+            self.take_room(to, &held);
+            let buffer = self.id();
+            if let Some(process) = self.processes.get_mut(&to) {
+                process.buffers.insert(buffer, held);
+            }
+            buffer
+        };
         let incoming = Incoming {
             buffer,
             target: Node { ptr: 0, cookie: 0 },
@@ -1915,19 +1921,18 @@ mod tests {
                 .collect()
         };
         assert_eq!(held(&manager), [buffer]);
-        assert_eq!(held(&client), [reply]);
+        // The reply holds no object: it has no number, and its caller returns nothing.
+        assert_eq!((reply, held(&client)), (NOTHING_TO_RETURN, vec![]));
         assert_eq!(net.send(serving, ToBroker::FreeBuffer(buffer)), []);
-        assert_eq!(net.send(caller, ToBroker::FreeBuffer(reply)), []);
         assert_eq!(
-            net.send(caller, ToBroker::FreeBuffer(reply)),
+            net.send(caller, ToBroker::FreeBuffer(buffer)),
             [],
             "an unknown buffer is passed over"
         );
         assert!(net.broker.processes[&manager].buffers.is_empty());
-        assert!(net.broker.processes[&client].buffers.is_empty());
     }
 
-    /// A measurement, not a check: what the six frames of a sync call take with no socket.
+    /// A measurement, not a check: what the four frames of a sync call take with no socket.
     #[test]
     #[ignore = "prints a time: cargo test --release -p rsbinder-broker --features broker \
                 time_of_a_sync_call -- --ignored --nocapture"]
@@ -1962,14 +1967,10 @@ mod tests {
                 ToBroker::Transaction(parcel(&data)),
             );
             let call = broker.last_id;
-            let consumed = broker.threads[&caller].sent;
-            step(broker, &mut out, caller, ToBroker::Wait { consumed });
             step(broker, &mut out, serving, ToBroker::FreeBuffer(call));
             step(broker, &mut out, serving, ToBroker::Reply(parcel(&data)));
-            let reply = broker.last_id;
             let consumed = broker.threads[&serving].sent;
             step(broker, &mut out, serving, ToBroker::Wait { consumed });
-            step(broker, &mut out, caller, ToBroker::FreeBuffer(reply));
             assert_eq!(out.len(), 2, "a call, and its completion with its reply");
             out.clear();
         }
@@ -2528,7 +2529,8 @@ mod tests {
         assert_eq!(net.call(nine, handle, 7, &[0; 9]), []);
         assert_eq!(used(&net), (2072, 2048));
 
-        // A reply takes room of its caller in the same way.
+        // A reply without objects takes room of its caller only as it comes: it has to fit, and
+        // once delivered it counts for nothing and is not returned.
         let tight = net.join_with(40, 1040, false, 4096);
         let asking = net.thread(tight);
         net.wait(hub);
@@ -2536,16 +2538,39 @@ mod tests {
         let answered = net.reply(hub, &[0; 4096]);
         assert!(matches!(
             frames_to(&answered, asking)[..],
-            [Got::Complete, Got::Reply { .. }]
+            [
+                Got::Complete,
+                Got::Reply {
+                    buffer: NOTHING_TO_RETURN,
+                    ..
+                }
+            ]
         ));
-        assert_eq!(net.broker.processes[&tight].used, 4096);
+        assert_eq!(net.broker.processes[&tight].used, 0);
         net.wait(hub);
         net.call(asking, 0, 2, b"");
         assert_eq!(
-            frames_to(&net.reply(hub, b""), asking),
+            frames_to(&net.reply(hub, &[0; 4097]), asking),
             [Got::Complete, Got::Failed],
-            "the first reply was not returned"
+            "larger than its caller receives"
         );
+        // One with an object is held, and counts, until its caller returns it.
+        net.wait(hub);
+        net.call(asking, 0, 3, b"");
+        let answered = net.reply_with(hub, &Parcel::default().binder(0x700));
+        let reply = frames_to(&answered, asking).pop().expect("a reply");
+        assert_ne!(reply.buffer(), NOTHING_TO_RETURN);
+        let counted = net.broker.processes[&tight].used;
+        assert!(counted > 0);
+        net.wait(hub);
+        net.call(asking, 0, 4, b"");
+        assert_eq!(
+            frames_to(&net.reply(hub, &[0; 4096]), asking),
+            [Got::Complete, Got::Failed],
+            "the reply with the object was not returned"
+        );
+        net.send(asking, ToBroker::FreeBuffer(reply.buffer()));
+        assert_eq!(net.broker.processes[&tight].used, 0);
     }
 
     /// Descriptors go with their parcel, at its frame's first byte, to a target that accepts them.

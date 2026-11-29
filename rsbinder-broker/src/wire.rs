@@ -67,6 +67,20 @@ pub const VERSION: u32 = 1;
 /// flags do not use.
 pub const REPLY_WANTS_COMPLETE: u32 = 1 << 31;
 
+/// In [`Incoming::buffer`]: the broker holds nothing for this delivery, and
+/// no [`ToBroker::FreeBuffer`] is to be sent for it.
+///
+/// A reply without objects has it. What the driver frees when a buffer is
+/// returned is the room it takes in the receiver's mapping and the counts on
+/// the objects in it. Here the bytes are in the receiver's own memory once
+/// delivered, so a reply with no objects leaves the broker nothing to keep,
+/// and its receiver need not write to say it is done. Such a reply takes
+/// room of its receiver's limit only as it is delivered: one too large for
+/// the room left fails, and once delivered it counts for nothing. A call
+/// always has a number: its buffer holds the object it is for, and the next
+/// oneway call for that object waits on its return.
+pub const NOTHING_TO_RETURN: u64 = 0;
+
 /// The size of a [`Header`].
 pub const HEADER_LEN: usize = 8;
 
@@ -293,7 +307,8 @@ pub struct Outgoing<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Incoming<'a> {
     /// The broker's number for this delivery, returned in
-    /// [`ToBroker::FreeBuffer`] when the receiver is done with the data.
+    /// [`ToBroker::FreeBuffer`] when the receiver is done with the data, or
+    /// [`NOTHING_TO_RETURN`].
     pub buffer: u64,
     /// The local object the transaction is for. Zeroes in a reply.
     pub target: Node,
