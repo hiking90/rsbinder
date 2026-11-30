@@ -356,15 +356,14 @@ fn exec_command(root: At<'_>, argv: &[String], our_uid: u32) -> Result<Command, 
 /// a set-user-ID, set-group-ID or file-capability program, for which `execve` clears the setting.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn end_with_hub(command: &mut Command) {
-    let hub = rustix::process::getpid().as_raw_nonzero().get();
+    let hub = std::process::id();
     // SAFETY: the closure allocates nothing and calls only async-signal-safe functions.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            let term = Some(rustix::process::Signal::TERM);
+            rustix::process::set_parent_process_death_signal(term)?;
             // The hub ended before the `prctl`: no signal will come, so do not start.
-            if libc::getppid() != hub {
+            if std::os::unix::process::parent_id() != hub {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())

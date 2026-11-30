@@ -161,10 +161,12 @@ fn short_of_descriptors(error: &io::Error) -> bool {
     Errno::from_io_error(error).is_some_and(|errno| short.contains(&errno))
 }
 
-/// What the one lock guards: the broker, and the connections it may write to.
+/// What the one lock guards: the broker, the connections it may write to, and their readers.
 struct State {
     broker: Broker<OwnedFd>,
     links: IdMap<Key, Arc<Link>>,
+    /// One for each I/O thread.
+    mailboxes: Vec<Arc<Mailbox>>,
 }
 
 impl State {
@@ -182,8 +184,6 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     credentials: Credentials,
-    /// One for each I/O thread.
-    mailboxes: Mutex<Vec<Arc<Mailbox>>>,
     /// How many connections were given out: the next goes to this many modulo the threads.
     given: AtomicUsize,
     /// In tests, connections whose next read finds the system out of descriptor numbers.
@@ -198,11 +198,8 @@ impl Shared {
 
     /// Puts `stream` on the table as `key`'s connection and gives it to an I/O thread to read.
     fn attach(&self, state: &mut State, key: Key, stream: UnixStream) {
-        let owner = {
-            let mailboxes = self.mailboxes.lock().expect("broker threads lock poisoned");
-            let at = self.given.fetch_add(1, Ordering::Relaxed) % mailboxes.len().max(1);
-            Arc::clone(&mailboxes[at])
-        };
+        let at = self.given.fetch_add(1, Ordering::Relaxed) % state.mailboxes.len().max(1);
+        let owner = Arc::clone(&state.mailboxes[at]);
         let link = Arc::new(Link {
             stream,
             out: SendQueue::new(),
@@ -325,11 +322,11 @@ impl Server {
         let state = State {
             broker: Broker::new(),
             links: IdMap::default(),
+            mailboxes: Vec::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             credentials,
-            mailboxes: Mutex::new(Vec::new()),
             given: AtomicUsize::new(0),
             #[cfg(test)]
             starved: Mutex::new(Vec::new()),
@@ -359,12 +356,7 @@ impl Server {
             wake,
             post: Post::new(),
         });
-        let mut mailboxes = shared
-            .mailboxes
-            .lock()
-            .expect("broker threads lock poisoned");
-        mailboxes.push(Arc::clone(&mailbox));
-        drop(mailboxes);
+        shared.state().mailboxes.push(Arc::clone(&mailbox));
         let mut waiter = Waiter::new()?;
         waiter.add(wakes.as_fd(), WAKE)?;
         Ok(Server {
