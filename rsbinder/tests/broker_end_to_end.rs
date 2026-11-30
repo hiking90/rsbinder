@@ -218,8 +218,11 @@ fn manager(path: &Path) -> ! {
     std::thread::spawn(move || loop {
         second.turn(None).expect("a turn of the broker");
     });
+    // Under another name until the context manager is set: a connect to `path` finds it there.
+    let starting = path.with_extension("starting");
+    let _ = std::fs::remove_file(&starting);
     server
-        .listen(UnixListener::bind(path).expect("the socket path"))
+        .listen(UnixListener::bind(&starting).expect("the socket path"))
         .expect("listening");
     let (mine, theirs) = UnixStream::pair().expect("a socket pair");
     server.adopt(theirs, this_process(), true);
@@ -240,6 +243,7 @@ fn manager(path: &Path) -> ! {
         mine.is_some_and(|line| line.contains(" manager: ")),
         "{state}"
     );
+    std::fs::rename(&starting, path).expect("the socket at its path");
     ProcessState::join_thread_pool().expect("the thread pool");
     unreachable!("the pool serves until the process is killed");
 }
@@ -305,8 +309,7 @@ fn client(path: &Path) {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // A binder that only the reply holds: its owner is told to keep it before the reply's
-    // parcel lets go, so each one is still there to call.
+    // A binder only the reply holds: its owner keeps it before the reply's parcel lets go.
     for _ in 0..20 {
         let data = proxy.prepare_transact(true).expect("a parcel");
         let mut reply = proxy
@@ -318,8 +321,7 @@ fn client(path: &Path) {
         assert_eq!(text, "made:new");
     }
 
-    // A descriptor each way, more than once: the call's goes with its frame behind the frames
-    // written before it, and the reply's behind the return of the call's parcel.
+    // A descriptor each way: the call's behind earlier frames, the reply's behind a freed parcel.
     for _ in 0..20 {
         let (mut read, write) = ParcelFileDescriptor::pipe().expect("a pipe");
         let mut data = proxy.prepare_transact(true).expect("a parcel");

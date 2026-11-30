@@ -186,7 +186,7 @@ mod kqueue {
         fn change(&self, filter: EventFilter, flags: EventFlags, token: usize) -> io::Result<()> {
             let change = [Event::new(filter, flags, token as *mut _)];
             let mut none: [Event; 0] = [];
-            // SAFETY: the descriptor is the caller's borrowed one; `remove` comes before its close.
+            // SAFETY: a reader or listener is removed before it closes; `waiter` drops first.
             #[expect(
                 unsafe_code,
                 reason = "rustix marks kevent unsafe for the lifetime of the descriptors it names"
@@ -216,14 +216,18 @@ mod kqueue {
         }
 
         fn remove(&mut self, fd: BorrowedFd<'_>, token: usize, writable: bool) -> io::Result<()> {
-            if writable {
+            // The read filter goes even if the write one could not: the first error is returned.
+            let write = if writable {
                 self.change(
                     EventFilter::Write(fd.as_raw_fd()),
                     EventFlags::DELETE,
                     token,
-                )?;
-            }
-            self.change(EventFilter::Read(fd.as_raw_fd()), EventFlags::DELETE, token)
+                )
+            } else {
+                Ok(())
+            };
+            let read = self.change(EventFilter::Read(fd.as_raw_fd()), EventFlags::DELETE, token);
+            write.and(read)
         }
 
         fn wait(&mut self, timeout: Option<Duration>, ready: &mut Vec<Ready>) -> io::Result<()> {
@@ -395,6 +399,7 @@ mod tests {
         assert!(got.contains(&readable(7)), "the peer closed: {got:?}");
         set.remove(ours.as_fd(), 7, false).expect("removed");
         assert_eq!(ready_now(&mut set), []);
+        set.remove(other.as_fd(), 9, false).expect("removed");
     }
 
     #[test]

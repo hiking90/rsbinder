@@ -14,7 +14,10 @@
 //! brought as one record, and gives each frame that counts descriptors the
 //! record at the front. A header that counts descriptors when no record has
 //! arrived is a broken stream, and so is a record of another count, or one
-//! left over once every byte read has been taken as frames.
+//! left over once every byte read has been taken as frames, or one more than
+//! the frame whose bytes are still being read can take: an inbox that waits
+//! for the rest of a frame keeps the descriptors of one read at most, which
+//! are as many as two frames may count (`FD_SPACE`).
 //!
 //! A read whose descriptors the system had no numbers for (Linux sets
 //! `MSG_CTRUNC` and installs what fits; FreeBSD fails the read with
@@ -25,6 +28,15 @@
 //! On Apple systems, whose reads are not known to keep to one `sendmsg`'s
 //! descriptors, records are not kept apart and such a read fails as
 //! [`StreamError::Descriptors`].
+//!
+//! [`send`] puts one byte in the `sendmsg` that carries descriptors, so that
+//! one that fails sent nothing: FreeBSD and XNU report a write that failed
+//! after part of it went as a failure and no more. A sender the system
+//! refuses the descriptors of (a number that is not open, `ETOOMANYREFS`,
+//! no memory for them) marks the frame with [`strip`] and sends it without
+//! them. The mark is the top bit of the header's `fd_count`; the frame comes
+//! out as [`Frame::Lost`] whatever was read with it, and fails alone at the
+//! receiver as one the receiver lost the descriptors of.
 
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
@@ -84,9 +96,10 @@ impl From<io::Error> for StreamError {
 pub enum Frame<'a> {
     /// Its header, its body, and its file descriptors.
     Whole(Header, &'a [u8], Vec<OwnedFd>),
-    /// A frame whose descriptors the system dropped: its header and its body, which are whole.
-    /// Those of its descriptors that were installed are closed.
-    Lost(Header, &'a [u8]),
+    /// A frame whose descriptors the system dropped where it was read, or whose sender left them
+    /// out ([`strip`]): its header and its body, which are whole, and whether it was its sender
+    /// that left them out. Those of its descriptors that were installed are closed.
+    Lost(Header, &'a [u8], bool),
 }
 
 /// The descriptors one read brought.
@@ -228,8 +241,8 @@ impl Inbox {
         let unread = &self.bytes[self.at..self.end];
         let header = unread.first_chunk::<HEADER_LEN>();
         // A header that is none counts: `frame` has an answer for it, an error.
-        header.is_some_and(|header| match Header::decode(*header) {
-            Ok(header) => unread.len() >= HEADER_LEN + header.body_len as usize,
+        header.is_some_and(|header| match marked(*header) {
+            Ok((header, _)) => unread.len() >= HEADER_LEN + header.body_len as usize,
             Err(_) => true,
         })
     }
@@ -245,25 +258,37 @@ impl Inbox {
     pub fn frame(&mut self) -> Result<Option<Frame<'_>>, StreamError> {
         let unread = &self.bytes[self.at..self.end];
         let Some(header) = unread.first_chunk::<HEADER_LEN>() else {
-            // Descriptors no byte follows are no frame's; a lost record comes before its bytes.
-            let orphans = self.records.iter().any(|record| !record.lost);
-            if unread.is_empty() && orphans {
+            // Descriptors no byte follows are no frame's; a read that failed is before its bytes.
+            let next = Some(self.taken);
+            let mut records = self.records.iter();
+            let orphans = records.any(|record| !record.lost || record.starts != next);
+            // The bytes of a header are one frame's: one record at most.
+            if (unread.is_empty() && orphans) || self.records.len() > 1 {
                 return Err(StreamError::Descriptors);
             }
             return Ok(None);
         };
-        let header = Header::decode(*header).map_err(StreamError::Wire)?;
+        let (header, stripped) = marked(*header).map_err(StreamError::Wire)?;
         let count = usize::from(header.fd_count);
+        // The mark is for descriptors left out: a frame that counts none has none to leave.
+        if stripped && count == 0 {
+            return Err(StreamError::Descriptors);
+        }
         // Descriptors come no later than the first byte they were sent with.
-        if count > 0 && !self.have_for(count) {
+        if count > 0 && !stripped && !self.have_for(count) {
             return Err(StreamError::Descriptors);
         }
         let end = HEADER_LEN + header.body_len as usize;
         if unread.len() < end {
+            // All that is read is this frame's: a record that is not its own is no frame's.
+            if self.records.len() > usize::from(count > 0 && !stripped) {
+                return Err(StreamError::Descriptors);
+            }
             return Ok(None);
         }
         let descriptors = match count {
             0 => Some(Vec::new()),
+            _ if stripped => None,
             _ => self.take(count)?,
         };
         let body = &self.bytes[self.at + HEADER_LEN..self.at + end];
@@ -271,7 +296,7 @@ impl Inbox {
         self.taken += end as u64;
         Ok(Some(match descriptors {
             Some(descriptors) => Frame::Whole(header, body, descriptors),
-            None => Frame::Lost(header, body),
+            None => Frame::Lost(header, body, stripped),
         }))
     }
 
@@ -325,18 +350,48 @@ const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
 #[cfg(target_vendor = "apple")]
 const SEND_FLAGS: SendFlags = SendFlags::empty();
 
-/// One `sendmsg` of `bytes`, with `descriptors` on it. Returns how many bytes went, the
-/// descriptors with the first of them; `Ok(0)` for a socket with no room when `wait` is false.
+/// The bit of a header's last byte that says the frame's descriptors were left out.
+const STRIPPED: u8 = 0x80;
+
+/// The header in `bytes`, and whether its frame was sent without the descriptors it counts.
+fn marked(mut bytes: [u8; HEADER_LEN]) -> Result<(Header, bool), WireError> {
+    let stripped = bytes[HEADER_LEN - 1] & STRIPPED != 0;
+    bytes[HEADER_LEN - 1] &= !STRIPPED;
+    Ok((Header::decode(bytes)?, stripped))
+}
+
+/// Marks the frame at the front of `frames` as sent without its descriptors: what a sender does
+/// when a [`send`] with them failed, before it sends the frame again with none.
+pub fn strip(frames: &mut [u8]) {
+    if let Some(last) = frames.get_mut(HEADER_LEN - 1) {
+        *last |= STRIPPED;
+    }
+}
+
+/// Whether `error` is the peer's end: its process or thread ended, or it closed the connection.
+pub fn peer_gone(error: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected)
+}
+
+/// One `sendmsg` of `bytes`; with `descriptors`, of the first byte and them. Returns how many
+/// bytes went; `Ok(0)` for a socket with no room when `wait` is false.
 ///
 /// # Errors
 ///
-/// The socket's failures, and more descriptors than one message holds.
+/// The socket's failures, and more descriptors than one message holds. One with `descriptors`
+/// sent nothing: the stream is where it was, unless [`peer_gone`].
 pub fn send(
     socket: impl AsFd,
     bytes: &[u8],
     descriptors: &[BorrowedFd<'_>],
     wait: bool,
 ) -> io::Result<usize> {
+    // One byte goes or none does: no failure hides bytes that went.
+    let bytes = match descriptors {
+        [] => bytes,
+        _ => &bytes[..bytes.len().min(1)],
+    };
     let mut space = [MaybeUninit::uninit(); FD_SPACE];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let attached = descriptors.is_empty()
@@ -366,6 +421,20 @@ mod tests {
     use super::*;
     use crate::wire::{Offsets, Outgoing, ToBroker};
     use std::os::unix::net::UnixStream;
+
+    /// [`super::send`], and the bytes after the one that went with the descriptors.
+    fn send(
+        socket: &UnixStream,
+        bytes: &[u8],
+        descriptors: &[BorrowedFd<'_>],
+        wait: bool,
+    ) -> io::Result<usize> {
+        let sent = super::send(socket, bytes, descriptors, wait)?;
+        if descriptors.is_empty() || sent == 0 || sent == bytes.len() {
+            return Ok(sent);
+        }
+        Ok(sent + super::send(socket, &bytes[sent..], &[], wait)?)
+    }
 
     fn frame(code: u32, fds: u16) -> Vec<u8> {
         frame_of(code, fds, b"body")
@@ -400,7 +469,7 @@ mod tests {
             Frame::Whole(header, body, descriptors) => {
                 (code_of(header, body), Some(descriptors.len()))
             }
-            Frame::Lost(header, body) => (code_of(header, body), None),
+            Frame::Lost(header, body, _) => (code_of(header, body), None),
         }
     }
 
@@ -476,7 +545,7 @@ mod tests {
         let (near, far) = UnixStream::pair().expect("a pair");
         send(&near, &frame(1, 0), &[near.as_fd()], true).expect("sent");
         let mut inbox = Inbox::new();
-        inbox.fill(&far, false).expect("read");
+        while inbox.fill(&far, false).expect("read") {}
         assert!(inbox.frame().expect("the frame itself").is_some());
         assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
 
@@ -495,8 +564,44 @@ mod tests {
         let (near, far) = UnixStream::pair().expect("a pair");
         send(&near, &frame(1, 1), &[near.as_fd(), near.as_fd()], true).expect("sent");
         let mut inbox = Inbox::new();
-        inbox.fill(&far, false).expect("read");
+        while inbox.fill(&far, false).expect("read") {}
         assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
+    }
+
+    /// A frame sent marked, without the descriptors it counts, is lost and the stream reads on.
+    #[test]
+    fn a_frame_marked_as_sent_without_its_descriptors_comes_out_lost() {
+        let (near, far) = UnixStream::pair().expect("a pair");
+        let mut frames = [frame(1, 2), frame(3, 0)].concat();
+        strip(&mut frames);
+        send(&near, &frames, &[], true).expect("sent");
+        let mut inbox = Inbox::new();
+        inbox.fill(&far, false).expect("read");
+        assert_eq!(taken(&mut inbox), [(1, None), (3, Some(0))]);
+
+        let (near, far) = UnixStream::pair().expect("a pair");
+        let mut frames = [frame(1, 2), frame(2, 1)].concat();
+        strip(&mut frames);
+        send(&near, &frames, &[], true).expect("sent");
+        let mut inbox = Inbox::new();
+        inbox.fill(&far, false).expect("read");
+        let first = inbox.frame().unwrap().unwrap();
+        assert!(matches!(first, Frame::Lost(_, _, true)), "by its sender");
+        assert_eq!(seen(first), (1, None));
+        // The frame behind it counts one that did not come either, and says nothing of it.
+        assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
+    }
+
+    /// A send with descriptors is of one byte, so that one that fails sent nothing.
+    #[test]
+    fn a_send_with_descriptors_is_of_one_byte() {
+        let (near, far) = UnixStream::pair().expect("a pair");
+        let bytes = frame(1, 1);
+        let sent = super::send(&near, &bytes, &[near.as_fd()], true).expect("sent");
+        assert_eq!(sent, 1);
+        let mut inbox = Inbox::new();
+        while inbox.fill(&far, false).expect("read") {}
+        assert_eq!((inbox.end - inbox.at, inbox.records.len()), (1, 1));
     }
 
     /// FreeBSD's `EMFILE`: the frame at the next byte is lost, and the stream reads on past it.
@@ -509,10 +614,14 @@ mod tests {
         // The record before any byte of its frame belongs to that frame, not to nothing.
         assert!(inbox.frame().expect("nothing yet").is_none());
         send(&near, &frame(1, 1), &[], true).expect("sent");
+        inbox.fill(&far, false).expect("read");
+        let first = inbox.frame().unwrap().unwrap();
+        assert!(matches!(first, Frame::Lost(_, _, false)), "by this read");
+        assert_eq!(seen(first), (1, None));
         send(&near, &frame(2, 0), &[], true).expect("sent");
         send(&near, &frame(3, 1), &[near.as_fd()], true).expect("sent");
         let got = read_all(&mut inbox, &far);
-        assert_eq!(got, [(1, None), (2, Some(0)), (3, Some(1))]);
+        assert_eq!(got, [(2, Some(0)), (3, Some(1))]);
     }
 
     /// Linux's `MSG_CTRUNC`: what was installed goes with the lost frame, closed.
@@ -572,6 +681,50 @@ mod tests {
         inbox.__lose_descriptors(Vec::new(), true);
         send(&near, &frame(1, 0), &[], true).expect("sent");
         send(&near, &frame(2, 1), &[], true).expect("sent");
+        inbox.fill(&far, false).expect("read");
+        assert_eq!(
+            seen(inbox.frame().expect("a frame").expect("one")),
+            (1, Some(0))
+        );
+        assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
+    }
+
+    /// Descriptors that came with a frame that counts none are not kept: the stream is broken.
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn descriptors_no_frame_takes_break_the_stream_and_are_not_kept() {
+        // Sent with the pieces of one frame, of its body or of its header: it counts one at most.
+        for (counted, pieces, size) in [(0, 1, 100), (1, 2, 100), (1, 2, 3)] {
+            let (near, far) = UnixStream::pair().expect("a pair");
+            let whole = frame_of(1, counted, &[7; 1000]);
+            let mut inbox = Inbox::new();
+            for piece in whole.chunks(size).take(pieces) {
+                assert!(inbox.frame().expect("the pieces so far").is_none());
+                send(&near, piece, &[near.as_fd()], true).expect("sent");
+                while inbox.fill(&far, false).expect("read") {}
+            }
+            assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
+            assert_eq!(inbox.records.len(), pieces);
+        }
+
+        // Installed in part (`MSG_CTRUNC`) for a frame that counts none, and its bytes all taken.
+        let (near, far) = UnixStream::pair().expect("a pair");
+        let mut inbox = Inbox::new();
+        let installed = near.as_fd().try_clone_to_owned().expect("a descriptor");
+        inbox.__lose_descriptors(vec![installed], false);
+        send(&near, &frame(1, 0), &[], true).expect("sent");
+        inbox.fill(&far, false).expect("read");
+        assert_eq!(
+            seen(inbox.frame().expect("a frame").expect("one")),
+            (1, Some(0))
+        );
+        assert!(matches!(inbox.frame(), Err(StreamError::Descriptors)));
+
+        // A read that failed (FreeBSD's `EMFILE`) where a frame that counts none then started.
+        let (near, far) = UnixStream::pair().expect("a pair");
+        let mut inbox = Inbox::new();
+        inbox.__lose_descriptors(Vec::new(), true);
+        send(&near, &frame(1, 0), &[], true).expect("sent");
         inbox.fill(&far, false).expect("read");
         assert_eq!(
             seen(inbox.frame().expect("a frame").expect("one")),

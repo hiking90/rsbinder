@@ -14,16 +14,27 @@
 //!   the write buffer becomes a frame; a read asks the broker for work
 //!   (`Wait`) when none has arrived, waits for a frame, and writes the
 //!   `BR_*` commands it stands for into the read buffer, `BR_NOOP` first as
-//!   the driver does. One read ends with the first transaction, reply or
-//!   death notification, as the driver's does.
+//!   the driver does. A read that takes a transaction, a reply or a death
+//!   notification from the socket takes no frame after it, as the driver's
+//!   ends with one.
 //! * The `BR_TRANSACTION_COMPLETE` of a `BC_REPLY` without objects is made
 //!   here when the reply is sent; the broker sends no frame for it. The
 //!   driver's says the reply was queued, and what is done with it here is
 //!   the same whether it was or not (a reply's failure is logged, not
 //!   returned), so the thread does not wait for the broker to say it. A
-//!   reply the broker refuses, as it does from a thread that is handling no
-//!   call, is the one case that differs: its `BR_FAILED_REPLY` comes at a
-//!   later read. A reply with objects asks the broker for its completion
+//!   reply the broker refuses, as it does when the caller waits on something
+//!   else, is the one case that differs: its `BR_FAILED_REPLY` comes at a
+//!   later read. A reply from a thread whose connection brought no call that
+//!   still waits for one is not sent: it is `BR_FAILED_REPLY` here, as the
+//!   driver's is to a thread with no call on its stack. That is the reply to
+//!   a call that came on a connection the thread has lost since, which the
+//!   broker ended with that connection.
+//!   What is made here for a command (that `BR_FAILED_REPLY`, a reply's
+//!   `BR_TRANSACTION_COMPLETE`) is for the wait that sent the command. A write
+//!   that no wait follows, which is `thread_state`'s one more flush of a
+//!   reply whose wait failed, has what it made dropped ([`unwaited`]), so
+//!   that no later wait takes it for its own.
+//!   A reply with objects asks the broker for its completion
 //!   (`REPLY_WANTS_COMPLETE`) and waits for it: the `BR_INCREFS` and
 //!   `BR_ACQUIRE` for a binder it carries come before, as the driver sends
 //!   them, while the reply's parcel still holds that binder.
@@ -47,7 +58,12 @@
 //! * A process has one connection, opened by [`connect`], and each thread
 //!   one of its own, made the first time the thread talks to the driver:
 //!   one end of a socket pair, the other sent to the broker over the
-//!   process's connection. Dropping it is `BINDER_THREAD_EXIT`.
+//!   process's connection. Dropping it is `BINDER_THREAD_EXIT`. A thread
+//!   whose thread-locals are gone (it is ending) has none: its reference
+//!   counts and returned buffers go on the process's connection, and a call
+//!   or a reply from it fails with `EINVAL`, every command of that write
+//!   counted as consumed, where the driver still takes a call from a thread
+//!   before its `BINDER_THREAD_EXIT`.
 //! * The ioctls that have a frame (`BINDER_SET_MAX_THREADS`,
 //!   `BINDER_SET_CONTEXT_MGR_EXT`, `BINDER_GET_NODE_INFO_FOR_REF`) are sent
 //!   and answered on the process's connection. Those the broker has nothing
@@ -56,9 +72,72 @@
 //!
 //! A transaction too large for a frame is refused here with
 //! `BR_FAILED_REPLY`, where the driver would refuse it for want of room in
-//! its target. A reply too large costs the thread its connection, which the
-//! broker reports to the caller as `BR_DEAD_REPLY`: there is no frame that
-//! says a reply failed.
+//! its target. A reply too large is `BR_TRANSACTION_COMPLETE` to its thread,
+//! as the driver's `in_reply_to` failure path gives the replier, and a
+//! `TF_STATUS_CODE` reply of `FAILED_TRANSACTION` goes in its place, which
+//! its caller gets as the driver's `BR_FAILED_REPLY` comes to
+//! (`FailedTransaction`); the thread keeps its connection and the call it
+//! waits on, as it keeps its transaction stack under the driver.
+//!
+//! What the broker holds for a thread lasts as long as the thread's
+//! connection, and no longer: its call stack, what it was sent, whether it
+//! reads, whether it is a looper. The broker closes a connection when its
+//! thread breaks the protocol, when a write to it fails or when too much
+//! waits for it, and has let go of all of that by the time the thread sees
+//! the connection closed. So a connection is never replaced in the middle of
+//! a call. A write or a read that fails costs the thread its connection, and
+//! the `BINDER_WRITE_READ` fails with `EPIPE` (`DeadObject`), every command
+//! of it counted as consumed: those the broker did not read were for a
+//! thread it has let go of, and are not sent again. [`connections_lost`]
+//! counts it, and a wait for a reply that sees the count change ends with
+//! `DeadObject`, since the reply would come to a thread that is no more. The
+//! thread's next call makes a new connection, and on it a thread that had
+//! entered the pool says again that it is a looper, by the command it said
+//! it with: one the broker asked for (`BC_REGISTER_LOOPER`) is counted as
+//! started though the broker never read the first. Reference counts and
+//! `BC_FREE_BUFFER` sent on the lost connection that the broker had not read
+//! are not applied: only an acknowledgment in the frames could tell which.
+//!
+//! A read that was given commands and then found the stream past reading
+//! returns them as a read that succeeded, so that they are acted on like
+//! any others. Nothing is started on that connection after: the next
+//! `BINDER_WRITE_READ` that reads or holds a `BC_TRANSACTION` fails and
+//! loses the connection before any of it is written, so that no call is made
+//! whose reply could not be read and the broker is not asked for work. One
+//! that only answers for what was given (a reply, counts, buffers returned)
+//! is written.
+//!
+//! What came on a connection goes with it. The commands the broker had sent
+//! on it that the thread had not acted on are dropped, those still in the
+//! socket and those read from it alike (`thread_state` empties its read
+//! buffer when a `BINDER_WRITE_READ` lost the connection, and returns the
+//! buffers of the calls and replies in it): a `BR_RELEASE` or `BR_DECREFS`
+//! among them leaves that object's count off, a death notification among
+//! them is not delivered, and a call among them is not run. A call the thread
+//! was handling gets no reply, as above. A call or reply taken from the
+//! socket whose command no read had been given is this module's until one
+//! is: dropped with the connection, its descriptors are closed, its memory
+//! is freed and its buffer goes back to the broker on the process's
+//! connection. What a dropped command would have done to this process's own
+//! books is still done: a `BR_CLEAR_DEATH_NOTIFICATION_DONE` taken from the
+//! socket is recorded, whether a read had been given it or not, since the
+//! broker keeps death notifications by process and has done the clear. It is
+//! recorded after the next read of any thread or before the next
+//! `link_to_death`, not where the connection was lost
+//! (`ProcessState::owe_death_clears`). One still in the socket is not
+//! recorded, and a death link made on that handle afterwards is not
+//! requested.
+//!
+//! File descriptors the system will not send (a `BINDER_TYPE_FD` of a number
+//! that is not open, the user's limit of descriptors in flight) are left out
+//! and the frame marked (`socket::strip`): the broker fails that transaction
+//! alone, as the driver fails one whose descriptor it cannot translate
+//! (`binder_translate_fd`), and the connection stays.
+//!
+//! A frame's objects are little-endian (`rsbinder_broker::wire`) and a
+//! `Parcel`'s are the host's, and nothing here turns one into the other: on
+//! a big-endian host [`connect`] and [`adopt`] fail with `ENOSYS`
+//! (`InvalidOperation`).
 //!
 //! A delivery whose descriptors this process has no numbers for (FreeBSD's
 //! `recvmsg` fails with `EMFILE` and drops them; Linux sets `MSG_CTRUNC`)
@@ -70,20 +149,19 @@
 //! `BR_FAILED_REPLY` comes to (`FailedTransaction`), and the read that took
 //! it ends with nothing in it; a lost oneway call is dropped. On Apple
 //! systems such a frame costs the thread its connection instead, and the
-//! read fails with `EMFILE`: the thread's next call makes a new one, a
-//! looper leaves the pool.
+//! read fails with `EMFILE`: the thread's next call makes a new one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use rsbinder_broker::socket::{send, Frame, Inbox, StreamError};
+use rsbinder_broker::socket::{peer_gone, send, strip, Frame, Inbox, StreamError};
 use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBroker};
 use rsbinder_broker::wire::{NOTHING_TO_RETURN, REPLY_WANTS_COMPLETE, VERSION};
 use rustix::io::Errno;
@@ -108,14 +186,30 @@ impl Channel {
 
     /// Writes `bytes`, frames back to back, the descriptors with the first byte.
     fn write(&self, bytes: &[u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let mut sent = send(&self.stream, bytes, descriptors, true)?;
+        let mut with = descriptors;
+        let mut sent = 0;
         while sent < bytes.len() {
-            sent += send(&self.stream, &bytes[sent..], &[], true)?;
+            sent += send(&self.stream, &bytes[sent..], with, true)?;
+            with = &[];
         }
         Ok(())
+    }
+
+    /// As [`write`](Self::write), the descriptors the system refuses left out and the frame marked.
+    fn write_frames(&self, frames: &mut [u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+        if descriptors.is_empty() {
+            return self.write(frames, &[]);
+        }
+        match send(&self.stream, frames, descriptors, true) {
+            Ok(sent) => self.write(&frames[sent..], &[]),
+            // Nothing went with them: `BINDER_TYPE_FD` of a number not open, or none to spare.
+            Err(error) if !peer_gone(&error) => {
+                log::warn!("a transaction goes without its file descriptors and fails: {error}");
+                strip(frames);
+                self.write(frames, &[])
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Waits for the next frame and gives it to `take`.
@@ -158,7 +252,8 @@ enum Taken {
 struct Lent {
     /// The broker's number for the delivery.
     buffer: u64,
-    _words: Box<[u64]>,
+    /// A `Vec`, not a `Box`: a moved box would void the address handed above.
+    _words: Vec<u64>,
 }
 
 /// A thread's own connection.
@@ -168,6 +263,80 @@ struct Link {
     taken: u64,
     /// `BR_*` bytes made here and not yet given to a read.
     pending: Vec<u8>,
+    /// The delivery whose command is in `pending`: a frame is taken only when that is empty.
+    unread: Option<Unread>,
+    /// The cookies of the `BR_CLEAR_DEATH_NOTIFICATION_DONE` in `pending`.
+    cleared: Vec<u64>,
+    /// The calls it brought that wait for a reply and have not had one sent.
+    owed: u32,
+    /// A write on it failed: the broker's thread behind it is gone or cannot be told from gone.
+    broken: bool,
+    /// A read failed after it was given commands: the next read or call is what loses it.
+    failed: Option<Errno>,
+}
+
+/// What of a delivery is still this module's while no read has taken its command.
+struct Unread {
+    /// The address its `Lent` is under.
+    address: usize,
+    /// The descriptors whose numbers are in its objects.
+    descriptors: Vec<OwnedFd>,
+    /// Where its command ends in `pending`.
+    bytes: usize,
+}
+
+impl Link {
+    /// Moves `pending` into `read` at `filled` if it fits: a delivery in it is its reader's then.
+    fn give(&mut self, read: &mut [u8], filled: &mut usize) -> bool {
+        if self.pending.len() > read.len() - *filled {
+            return false;
+        }
+        read[*filled..*filled + self.pending.len()].copy_from_slice(&self.pending);
+        *filled += self.pending.len();
+        self.pending.clear();
+        self.cleared.clear();
+        if let Some(unread) = self.unread.take() {
+            for descriptor in unread.descriptors {
+                // The parcel made of the command closes it.
+                let _ = descriptor.into_raw_fd();
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Link {
+    /// A delivery no read took goes back: its descriptors close, its memory and the broker's room.
+    fn drop(&mut self) {
+        // A clear the broker has done is done whatever read its command: the process's books.
+        crate::ProcessState::owe_death_clears(&self.cleared);
+        let (Some(unread), Some(process)) = (self.unread.take(), home()) else {
+            return;
+        };
+        // Each lock is let go before the next is taken; a poisoned one is passed over.
+        let lent = process.lent.lock().ok();
+        let lent = lent.and_then(|mut lent| lent.remove(&unread.address));
+        let buffer = lent.map_or(NOTHING_TO_RETURN, |lent| lent.buffer);
+        let Ok(frame) = encoded(ToBroker::FreeBuffer(buffer)) else {
+            return;
+        };
+        // Best effort: a write that fails leaves the broker holding it until the process ends.
+        if buffer != NOTHING_TO_RETURN {
+            let _ = process
+                .control
+                .lock()
+                .map(|control| control.write(&frame, &[]));
+        }
+    }
+}
+
+/// The process a dropped link's delivery goes back to.
+fn home() -> Option<&'static BrokerProcess> {
+    #[cfg(test)]
+    if let Some(process) = tests::HOME.try_with(Cell::get).ok().flatten() {
+        return Some(process);
+    }
+    active()
 }
 
 /// Whether the read after `batch` sends a `Wait`: the module's rule for it.
@@ -187,6 +356,74 @@ struct Batch<'a> {
 
 thread_local! {
     static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
+    /// How many connections this thread has lost: [`connections_lost`].
+    static LOST: Cell<u64> = const { Cell::new(0) };
+    /// The `BC_*` the thread became a looper with, 0 for none: a connection made after says it.
+    static LOOPER: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many times this thread's connection ended other than by the thread: each took the
+/// broker's thread behind it, with the calls it waited on. A wait that sees the number change
+/// has nothing left to wait for.
+pub(crate) fn connections_lost() -> u64 {
+    LOST.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Whether a `BC_TRANSACTION` is among the commands of `write`.
+fn has_transaction(mut write: &[u8]) -> bool {
+    while let Some((command, rest)) = write.split_first_chunk::<4>() {
+        let command = u32::from_ne_bytes(*command);
+        if command == binder::BC_TRANSACTION {
+            return true;
+        }
+        // `_IOC_SIZE`: the bytes of the command's argument.
+        let Some(rest) = rest.get(((command >> 16) & 0x3fff) as usize..) else {
+            return false;
+        };
+        write = rest;
+    }
+    false
+}
+
+/// What a `BINDER_WRITE_READ` fails with for a read that failed with `error`.
+fn read_failure(error: Errno) -> Errno {
+    // Apple's lost descriptors keep their `EMFILE`; the rest is `EPIPE`.
+    let kept = cfg!(target_vendor = "apple") && error == Errno::MFILE;
+    if kept || error == Errno::PIPE {
+        return error;
+    }
+    log::warn!("a read from the broker failed, the thread's calls end: {error}");
+    Errno::PIPE
+}
+
+/// Empties `slot` for a connection that failed: the broker sees the thread end.
+fn lose(slot: &mut Option<Link>) {
+    *slot = None;
+    let _ = LOST.try_with(|lost| lost.set(lost.get() + 1));
+}
+
+/// Runs `write`, a `BINDER_WRITE_READ` of this thread that reads nothing and that no wait
+/// follows, and drops the `BR_*` made here for its commands (a reply's `BR_FAILED_REPLY` or
+/// `BR_TRANSACTION_COMPLETE`): the wait they were for has ended, and the thread's next read
+/// would take them for the answer to something else.
+pub(crate) fn unwaited<T>(write: impl FnOnce() -> T) -> T {
+    let held = || LINK.try_with(|slot| slot.borrow().as_ref().map(|link| link.pending.len()));
+    let (before, lost) = (held().ok().flatten().unwrap_or(0), connections_lost());
+    let done = write();
+    // A connection made or replaced since had nothing to keep.
+    let kept = if connections_lost() == lost {
+        before
+    } else {
+        0
+    };
+    let _ = LINK.try_with(|slot| {
+        if let Some(link) = &mut *slot.borrow_mut() {
+            // A delivery no read took is the broker's, not this write's: its command stays.
+            let delivery = link.unread.as_ref().map_or(0, |unread| unread.bytes);
+            link.pending.truncate(kept.max(delivery));
+        }
+    });
+    done
 }
 
 /// The process's side of a broker: its connection, and the memory lent to delivered parcels.
@@ -209,7 +446,7 @@ pub(crate) fn is_socket(path: &Path) -> bool {
 
 fn broken(error: StreamError) -> io::Error {
     match error {
-        StreamError::Io(error) => error,
+        StreamError::Io(error) if !peer_gone(&error) => error,
         // Descriptors the system had no numbers for went with the frame (`EMFILE`, `MSG_CTRUNC`).
         StreamError::Descriptors => io::Error::from_raw_os_error(Errno::MFILE.raw_os_error()),
         // The broker is gone or does not speak the protocol: the driver's `EPIPE`, `DeadObject`.
@@ -230,6 +467,14 @@ pub(crate) fn adopt(
     max_threads: u32,
     receive_limit: usize,
 ) -> io::Result<File> {
+    // A frame's objects are little-endian, a `Parcel`'s the host's: see the module.
+    if cfg!(target_endian = "big") {
+        log::error!("a broker is not supported on a big-endian host");
+        return Err(io::Error::from_raw_os_error(Errno::NOSYS.raw_os_error()));
+    }
+    // No `MSG_NOSIGNAL` on Apple, and std's `socketpair` sets no `SO_NOSIGPIPE`.
+    #[cfg(target_vendor = "apple")]
+    rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
     let file = File::from(OwnedFd::from(stream.try_clone()?));
     let mut control = Channel::new(stream);
     let hello = ToBroker::Hello {
@@ -374,6 +619,18 @@ impl BrokerProcess {
         }
     }
 
+    /// The commands of `write` on the process's connection: those of a thread whose locals are
+    /// gone, for which a connection of its own would be made and closed for each command.
+    ///
+    /// # Safety
+    ///
+    /// As [`write_read`](Self::write_read).
+    pub(crate) unsafe fn write_for_ended_thread(&self, write: &[u8]) -> Result<(), Errno> {
+        let mut consumed = write.len();
+        // SAFETY: the caller's contract.
+        unsafe { self.send_commands(None, write, false, &mut consumed) }
+    }
+
     /// `BINDER_THREAD_EXIT`: the thread's connection closes, which is how the broker knows.
     pub(crate) fn thread_exit(&self) {
         let _ = LINK.try_with(|link| link.borrow_mut().take());
@@ -382,6 +639,9 @@ impl BrokerProcess {
     /// A thread's connection: one end of a pair, the other handed to the broker.
     fn link(&self) -> Result<Link, Errno> {
         let (mine, theirs) = UnixStream::pair().map_err(errno)?;
+        // No `MSG_NOSIGNAL` on Apple, and std's `socketpair` sets no `SO_NOSIGPIPE`.
+        #[cfg(target_vendor = "apple")]
+        rustix::net::sockopt::set_socket_nosigpipe(&mine, true)?;
         let bytes = encoded(ToBroker::AddThread).map_err(errno)?;
         self.control()
             .write(&bytes, &[theirs.as_fd()])
@@ -399,6 +659,11 @@ impl BrokerProcess {
             channel,
             taken: 1,
             pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 0,
+            broken: false,
+            failed: None,
         })
     }
 
@@ -408,7 +673,9 @@ impl BrokerProcess {
     /// # Safety
     ///
     /// As [`binder::write_read`]: a `BC_TRANSACTION` or `BC_REPLY` in `write` names memory that
-    /// is readable for the sizes it gives, and file descriptors that are open.
+    /// is readable for the sizes it gives. The number in a `BINDER_TYPE_FD` object need not be
+    /// open: it is given to `sendmsg` and to nothing else, and one the system refuses fails that
+    /// transaction alone, as on the driver.
     pub(crate) unsafe fn write_read(
         &self,
         write: &[u8],
@@ -417,9 +684,29 @@ impl BrokerProcess {
     ) -> Result<(), Errno> {
         let done = LINK.try_with(|slot| {
             let mut slot = slot.borrow_mut();
+            // Nothing is started on a connection whose read failed: it goes before a write.
+            let failed = slot.as_ref().and_then(|link| link.failed);
+            if let Some(error) = failed.filter(|_| !read.is_empty() || has_transaction(write)) {
+                bwr.write_consumed = write.len() as _;
+                lose(&mut slot);
+                return Err(read_failure(error));
+            }
             let link = match &mut *slot {
                 Some(link) => link,
-                empty => empty.insert(self.link()?),
+                empty => {
+                    let link = self.link()?;
+                    // The broker's thread is new: a looper is one again by saying so, as it did.
+                    let again = match LOOPER.try_with(Cell::get).unwrap_or(0) {
+                        0 => None,
+                        binder::BC_REGISTER_LOOPER => Some(ToBroker::RegisterLooper),
+                        _ => Some(ToBroker::EnterLooper),
+                    };
+                    if let Some(again) = again {
+                        let again = encoded(again).map_err(errno)?;
+                        link.channel.write(&again, &[]).map_err(errno)?;
+                    }
+                    empty.insert(link)
+                }
             };
             let mut consumed = write.len();
             let reads = !read.is_empty();
@@ -427,24 +714,26 @@ impl BrokerProcess {
             let sent = unsafe { self.send_commands(Some(&mut *link), write, reads, &mut consumed) };
             bwr.write_consumed = consumed as _;
             if let Err(error) = sent {
-                // A reply that could not be sent: the caller is told by the connection's end.
-                if error == Errno::MSGSIZE {
-                    let pending = std::mem::take(&mut link.pending);
-                    *slot = None;
-                    let mut fresh = self.link()?;
-                    fresh.pending = pending;
-                    *slot = Some(fresh);
-                    return Ok(());
+                if link.broken {
+                    lose(&mut slot);
                 }
                 return Err(error);
             }
             if !read.is_empty() {
-                let received = self.receive(link, read);
-                // A stream that cannot be read on past a frame: the broker sees the thread end.
-                if received.is_err() {
-                    *slot = None;
+                let mut filled = 0;
+                match self.receive(link, read, &mut filled) {
+                    Ok(()) => {}
+                    // What the read was given it keeps, to be acted on: the next call fails.
+                    Err(error) if filled > binder::BR_NOOP.to_ne_bytes().len() => {
+                        link.failed = Some(error);
+                    }
+                    // A stream that cannot be read on past a frame.
+                    Err(error) => {
+                        lose(&mut slot);
+                        return Err(read_failure(error));
+                    }
                 }
-                bwr.read_consumed = received? as _;
+                bwr.read_consumed = filled as _;
             }
             Ok(())
         });
@@ -485,21 +774,32 @@ impl BrokerProcess {
             }
         }
         // The frames before a command that failed go all the same: the driver has done those.
-        let sent = self.write_batch(link.as_deref(), &mut batch);
+        let sent = self.write_batch(link, &mut batch);
         done.and(sent)
     }
 
     /// Writes `batch` in one `sendmsg`, on the process's connection without a `link`; empties it.
-    fn write_batch(&self, link: Option<&Link>, batch: &mut Batch<'_>) -> Result<(), Errno> {
-        let (frames, with) = (&batch.frames, &batch.descriptors);
+    fn write_batch(&self, link: Option<&mut Link>, batch: &mut Batch<'_>) -> Result<(), Errno> {
+        let (frames, with) = (&mut batch.frames, &batch.descriptors);
         let written = match link {
-            Some(link) => link.channel.write(frames, with),
+            Some(link) => {
+                let written = link.channel.write_frames(frames, with);
+                if let Err(error) = &written {
+                    if !peer_gone(error) {
+                        log::warn!("a write to the broker failed, the thread's calls end: {error}");
+                    }
+                    // What part of a frame went is not known: the stream is past use.
+                    link.broken = true;
+                }
+                // The broker's thread went with the connection: the driver's `EPIPE`, `DeadObject`.
+                written.map_err(|_| Errno::PIPE)
+            }
             None if frames.is_empty() => Ok(()),
-            None => self.control().write(frames, with),
+            None => self.control().write(frames, with).map_err(errno),
         };
         batch.frames.clear();
         batch.descriptors.clear();
-        written.map_err(errno)
+        written
     }
 
     /// Appends the frames of `write`'s commands to `batch`, written out first where one has fds.
@@ -539,17 +839,30 @@ impl BrokerProcess {
             let frame = match command {
                 binder::BC_TRANSACTION | binder::BC_REPLY => {
                     let reply = command == binder::BC_REPLY;
-                    if link.is_none() {
+                    let Some(owed) = link.as_deref().map(|link| link.owed) else {
                         return Err(Errno::INVAL);
+                    };
+                    // Its call came on a connection since lost, and ended with it: none is sent.
+                    if let (true, 0, Some(link)) = (reply, owed, &mut *link) {
+                        let failed = binder::BR_FAILED_REPLY.to_ne_bytes();
+                        link.pending.extend_from_slice(&failed);
+                        continue;
                     }
                     let mut frame = Vec::new();
                     // SAFETY: the caller's contract.
-                    match unsafe { transaction(argument, reply, &mut frame) } {
+                    let made = unsafe { transaction(argument, reply, &mut frame) };
+                    // A reply goes for it, this one or the failure in its place below.
+                    if let (true, Ok(_) | Err(Errno::MSGSIZE), Some(link)) =
+                        (reply, &made, &mut *link)
+                    {
+                        link.owed = owed - 1;
+                    }
+                    match made {
                         Ok((descriptors, completes, waits)) => {
                             batch.called |= waits;
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
-                                self.write_batch(link.as_deref(), batch)?;
+                                self.write_batch(link.as_deref_mut(), batch)?;
                                 batch.descriptors = descriptors;
                             }
                             batch.frames.extend_from_slice(&frame);
@@ -561,12 +874,18 @@ impl BrokerProcess {
                             continue;
                         }
                         Err(Errno::MSGSIZE) => {
-                            let refused = binder::BR_FAILED_REPLY.to_ne_bytes();
+                            // A reply that fails is complete to its thread, as on the driver.
+                            let told = if reply {
+                                binder::BR_TRANSACTION_COMPLETE
+                            } else {
+                                binder::BR_FAILED_REPLY
+                            };
                             if let Some(link) = link {
-                                link.pending.extend_from_slice(&refused);
+                                link.pending.extend_from_slice(&told.to_ne_bytes());
                             }
+                            // Its call is still answered, and the thread's call stack is kept.
                             if reply {
-                                return Err(Errno::MSGSIZE);
+                                failed_transaction(&mut batch.frames)?;
                             }
                             continue;
                         }
@@ -597,9 +916,17 @@ impl BrokerProcess {
                 {
                     continue
                 }
-                binder::BC_ENTER_LOOPER => ToBroker::EnterLooper,
-                binder::BC_REGISTER_LOOPER => ToBroker::RegisterLooper,
-                binder::BC_EXIT_LOOPER => ToBroker::ExitLooper,
+                binder::BC_ENTER_LOOPER | binder::BC_REGISTER_LOOPER => {
+                    let _ = LOOPER.try_with(|looper| looper.set(command));
+                    match command {
+                        binder::BC_ENTER_LOOPER => ToBroker::EnterLooper,
+                        _ => ToBroker::RegisterLooper,
+                    }
+                }
+                binder::BC_EXIT_LOOPER => {
+                    let _ = LOOPER.try_with(|looper| looper.set(0));
+                    ToBroker::ExitLooper
+                }
                 // `binder_handle_cookie` is packed: the cookie follows the handle at once.
                 binder::BC_REQUEST_DEATH_NOTIFICATION => ToBroker::RequestDeathNotification {
                     handle: word().ok_or(Errno::INVAL)?,
@@ -623,22 +950,33 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Fills `read`: `BR_NOOP`, then each frame's command up to one that ends a read or will not fit.
-    fn receive(&self, link: &mut Link, read: &mut [u8]) -> Result<usize, Errno> {
+    /// Fills `read` up to `filled`: `BR_NOOP`, then each frame's command until one ends the read.
+    fn receive(&self, link: &mut Link, read: &mut [u8], filled: &mut usize) -> Result<(), Errno> {
         let noop = binder::BR_NOOP.to_ne_bytes();
         let Some(head) = read.first_chunk_mut::<4>() else {
-            return Ok(0);
+            return Ok(());
         };
         *head = noop;
-        let mut filled = noop.len();
+        *filled = noop.len();
         loop {
             if link.pending.is_empty() {
-                let waits = filled == noop.len();
+                let waits = *filled == noop.len();
                 let lent = &self.lent;
                 let pending = &mut link.pending;
+                let unread = &mut link.unread;
+                let owed = &mut link.owed;
+                let cleared = &mut link.cleared;
                 let taken = link.channel.take_if(waits, |delivered| match delivered {
                     Delivered::Whole(frame, descriptors) => {
-                        Taken::Command(command(frame, descriptors, lent, pending))
+                        if let FromBroker::ClearDeathNotificationDone { cookie } = &frame {
+                            cleared.push(*cookie);
+                        }
+                        // A call that waits for its reply: this connection owes it one.
+                        let waits = |call: &Incoming<'_>| call.flags & binder::TF_ONE_WAY == 0;
+                        if matches!(&frame, FromBroker::Transaction(call) if waits(call)) {
+                            *owed += 1;
+                        }
+                        Taken::Command(command(frame, descriptors, lent, pending, unread))
                     }
                     Delivered::Lost(frame) => Taken::Lost(lost(frame, pending)),
                 });
@@ -653,25 +991,17 @@ impl BrokerProcess {
                         link.channel.write(&answer?, &[]).map_err(errno)?;
                         true
                     }
-                    None => return Ok(filled),
+                    None => return Ok(()),
                 };
                 if ends {
                     // The read ends with this command, once it is in.
-                    let fits = link.pending.len() <= read.len() - filled;
-                    if fits {
-                        read[filled..filled + link.pending.len()].copy_from_slice(&link.pending);
-                        filled += link.pending.len();
-                        link.pending.clear();
-                    }
-                    return Ok(filled);
+                    link.give(read, filled);
+                    return Ok(());
                 }
             }
-            if link.pending.len() > read.len() - filled {
-                return Ok(filled);
+            if !link.give(read, filled) {
+                return Ok(());
             }
-            read[filled..filled + link.pending.len()].copy_from_slice(&link.pending);
-            filled += link.pending.len();
-            link.pending.clear();
         }
     }
 }
@@ -690,7 +1020,7 @@ impl Channel {
                     let frame = decode(header, body)?;
                     return Ok(Some(take(Delivered::Whole(frame, descriptors))));
                 }
-                Some(Frame::Lost(header, body)) => {
+                Some(Frame::Lost(header, body, _)) => {
                     return Ok(Some(take(Delivered::Lost(decode(header, body)?))));
                 }
                 None => {}
@@ -721,19 +1051,25 @@ fn lost(frame: FromBroker<'_>, out: &mut Vec<u8>) -> Result<Vec<u8>, Errno> {
         out.extend_from_slice(&binder::BR_FAILED_REPLY.to_ne_bytes());
     } else if parcel.flags & binder::TF_ONE_WAY == 0 {
         // Not a `BC_REPLY` from above: no `BR_TRANSACTION_COMPLETE` is made for it.
-        let status = i32::from(StatusCode::FailedTransaction).to_ne_bytes();
-        let failed = Outgoing {
-            handle: 0,
-            code: 0,
-            flags: binder::TF_STATUS_CODE,
-            data: &status,
-            offsets: Offsets::EMPTY,
-            fd_count: 0,
-        };
-        let failed = ToBroker::Reply(failed);
-        failed.encode(&mut frames).map_err(|_| Errno::INVAL)?;
+        failed_transaction(&mut frames)?;
     }
     Ok(frames)
+}
+
+/// A `TF_STATUS_CODE` reply of `FAILED_TRANSACTION` to `out`: its caller's `BR_FAILED_REPLY`.
+fn failed_transaction(out: &mut Vec<u8>) -> Result<(), Errno> {
+    let status = i32::from(StatusCode::FailedTransaction).to_ne_bytes();
+    let failed = Outgoing {
+        handle: 0,
+        code: 0,
+        flags: binder::TF_STATUS_CODE,
+        data: &status,
+        offsets: Offsets::EMPTY,
+        fd_count: 0,
+    };
+    ToBroker::Reply(failed)
+        .encode(out)
+        .map_err(|_| Errno::INVAL)
 }
 
 /// Appends to `out` the `BR_*` command `frame` stands for. `Ok(true)` if a read ends with it.
@@ -742,6 +1078,7 @@ fn command(
     descriptors: Vec<OwnedFd>,
     lent: &Mutex<HashMap<usize, Lent>>,
     out: &mut Vec<u8>,
+    unread: &mut Option<Unread>,
 ) -> Result<bool, Errno> {
     let plain = |command: u32, out: &mut Vec<u8>| out.extend_from_slice(&command.to_ne_bytes());
     match frame {
@@ -765,11 +1102,17 @@ fn command(
             with_word(binder::BR_CLEAR_DEATH_NOTIFICATION_DONE, cookie, out);
         }
         FromBroker::Transaction(parcel) => {
-            delivery(binder::BR_TRANSACTION, parcel, descriptors, lent, out);
+            *unread = Some(delivery(
+                binder::BR_TRANSACTION,
+                parcel,
+                descriptors,
+                lent,
+                out,
+            ));
             return Ok(true);
         }
         FromBroker::Reply(parcel) => {
-            delivery(binder::BR_REPLY, parcel, descriptors, lent, out);
+            *unread = Some(delivery(binder::BR_REPLY, parcel, descriptors, lent, out));
             return Ok(true);
         }
         // Answers of the process's connection have no place on a thread's.
@@ -782,27 +1125,28 @@ fn command(
     Ok(false)
 }
 
-/// A delivered parcel into memory of its own, and the `BR_TRANSACTION` or `BR_REPLY` naming it.
+/// A delivered parcel into memory of its own and its `BR_*` to `out`; what stays the link's.
 fn delivery(
     command: u32,
     parcel: Incoming<'_>,
-    descriptors: Vec<OwnedFd>,
+    mut descriptors: Vec<OwnedFd>,
     lent: &Mutex<HashMap<usize, Lent>>,
     out: &mut Vec<u8>,
-) {
+) -> Unread {
     let offsets = parcel.offsets.as_le_bytes();
     let offsets_at = parcel.data.len().next_multiple_of(8);
     // In words, aligned as the driver's buffer; never empty, so each has an address to free by.
-    let mut words = vec![0u64; ((offsets_at + offsets.len()) / 8).max(1)].into_boxed_slice();
+    let mut words = vec![0u64; ((offsets_at + offsets.len()) / 8).max(1)];
     let address = words.as_mut_ptr() as usize;
     {
-        // SAFETY: the box is `8 * len` initialised bytes, and no other reference to it exists.
+        // SAFETY: `8 * len` initialised bytes, unmoved until `BC_FREE_BUFFER` removes its `Lent`.
         let bytes = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, words.len() * 8) };
         bytes[..parcel.data.len()].copy_from_slice(parcel.data);
-        // Each descriptor object gets the number its descriptor has here: the parcel owns it.
+        // Each descriptor object gets its descriptor's number here; one with no object closes.
         let objects = descriptor_objects(parcel.data, parcel.offsets);
-        for (at, descriptor) in objects.into_iter().zip(descriptors) {
-            let number = descriptor.into_raw_fd() as u32;
+        descriptors.truncate(objects.len());
+        for (at, descriptor) in objects.into_iter().zip(&descriptors) {
+            let number = descriptor.as_raw_fd() as u32;
             bytes[at + 8..at + 16].copy_from_slice(&u64::from(number).to_le_bytes());
         }
         // The offsets are words of the host for the code above, little-endian on the wire.
@@ -844,14 +1188,20 @@ fn delivery(
     out.extend_from_slice(unsafe {
         std::slice::from_raw_parts((&raw const data).cast::<u8>(), size)
     });
+    Unread {
+        address,
+        descriptors,
+        bytes: out.len(),
+    }
 }
 
 /// Appends a described transaction's frame to `out`; its descriptors, or `EMSGSIZE` and no frame.
 ///
 /// # Safety
 ///
-/// The data and the offsets it names are readable for their sizes, and the file descriptors in
-/// its `BINDER_TYPE_FD` objects are open, for as long as `'a`.
+/// The data and the offsets it names are readable for their sizes while the call lasts. The
+/// numbers in its `BINDER_TYPE_FD` objects need not be open: they are given to the `sendmsg` of
+/// the frame within `'a` and to nothing else, which refuses one that is not.
 unsafe fn transaction<'a>(
     argument: &[u8],
     reply: bool,
@@ -881,11 +1231,18 @@ unsafe fn transaction<'a>(
         .flat_map(|word| u64::from_ne_bytes(*word.first_chunk().unwrap_or(&[0; 8])).to_le_bytes())
         .collect();
     let offsets = Offsets::from_le_bytes(&listed).ok_or(Errno::INVAL)?;
-    let descriptors: Vec<BorrowedFd<'a>> = descriptor_objects(data, offsets)
-        .into_iter()
+    let numbers = descriptor_objects(data, offsets).into_iter();
+    let numbers: Vec<i32> = numbers
         .filter_map(|at| word_at(data, at + 8))
-        // SAFETY: the caller's contract: open for as long as `'a`.
-        .map(|number| unsafe { BorrowedFd::borrow_raw(number as i32) })
+        .map(|number| number as i32)
+        .collect();
+    // A negative number names no descriptor: none is borrowed, and the frame goes marked.
+    let refused = numbers.iter().any(|number| *number < 0);
+    let descriptors: Vec<BorrowedFd<'a>> = numbers
+        .iter()
+        .filter(|_| !refused)
+        // SAFETY: not -1, and only a number for `sendmsg`, which refuses one that is not open.
+        .map(|number| unsafe { BorrowedFd::borrow_raw(*number) })
         .collect();
     // A reply with objects is told of them, then that it was taken: it waits for the broker's word.
     let asks = reply && !offsets.is_empty();
@@ -896,7 +1253,7 @@ unsafe fn transaction<'a>(
         flags: described.flags | asked,
         data,
         offsets,
-        fd_count: u16::try_from(descriptors.len()).map_err(|_| Errno::MSGSIZE)?,
+        fd_count: u16::try_from(numbers.len()).map_err(|_| Errno::MSGSIZE)?,
     };
     let frame = if reply {
         ToBroker::Reply(parcel)
@@ -907,6 +1264,10 @@ unsafe fn transaction<'a>(
     if frame.encode(out).is_err() {
         out.truncate(before);
         return Err(Errno::MSGSIZE);
+    }
+    if refused {
+        log::warn!("a transaction goes without its file descriptors and fails: one is negative");
+        strip(&mut out[before..]);
     }
     let waits = !reply && described.flags & binder::TF_ONE_WAY == 0;
     Ok((descriptors, reply && !asks, waits))
@@ -926,8 +1287,7 @@ mod tests {
         }
     }
 
-    /// The broker takes a thread's `AddThread` and drops its socket unattached, keeping the
-    /// process's connection open: the thread's wait for `ThreadOk` ends at once with an error.
+    /// The broker drops a thread's `AddThread` socket unattached: its wait for `ThreadOk` fails.
     #[test]
     fn a_thread_connection_the_broker_drops_ends_the_wait_for_it() {
         let (ours, broker) = UnixStream::pair().unwrap();
@@ -980,5 +1340,760 @@ mod tests {
         assert_eq!(done, ToBroker::IncRefsDone(Node { ptr: 7, cookie: 8 }));
         assert!(inbox.frame().unwrap().is_none(), "nothing else");
         assert!(!inbox.fill(&broker, false).unwrap(), "nothing else");
+    }
+
+    /// `BC_INCREFS` of `handle`, as a write buffer.
+    fn increfs(handle: u32) -> Vec<u8> {
+        let mut write = binder::BC_INCREFS.to_ne_bytes().to_vec();
+        write.extend_from_slice(&handle.to_ne_bytes());
+        write
+    }
+
+    /// [`BrokerProcess::receive`], and how much of `read` it filled.
+    fn received(process: &BrokerProcess, link: &mut Link, read: &mut [u8]) -> Result<usize, Errno> {
+        let mut filled = 0;
+        process.receive(link, read, &mut filled).map(|()| filled)
+    }
+
+    /// Closes as the broker does, by shutdown: a child forked meanwhile holds a copy until `exec`.
+    fn close(stream: UnixStream) {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// The next frame of `inbox`, read from `stream` as it comes.
+    fn next_frame(inbox: &mut Inbox, stream: &UnixStream) -> (Vec<u8>, Vec<OwnedFd>) {
+        loop {
+            match inbox.frame().unwrap() {
+                Some(Frame::Whole(header, body, descriptors)) => {
+                    let mut frame = Vec::new();
+                    let decoded = ToBroker::decode(header, body).unwrap();
+                    decoded.encode(&mut frame).unwrap();
+                    return (frame, descriptors);
+                }
+                Some(lost @ Frame::Lost(..)) => panic!("{lost:?}"),
+                None => {}
+            }
+            let came = inbox.fill(stream, true).unwrap();
+            assert!(came, "no frame within the timeout");
+        }
+    }
+
+    /// A reply too large for a frame is complete to its thread, answers its call, and the rest go.
+    #[test]
+    fn a_reply_too_large_for_a_frame_answers_its_call_and_the_commands_after_it_go() {
+        let (ours, _broker) = UnixStream::pair().unwrap();
+        let process = process(ours);
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut link = Link {
+            channel: Channel::new(mine),
+            taken: 1,
+            pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 1,
+            broken: false,
+            failed: None,
+        };
+        let data = vec![0u8; rsbinder_broker::wire::MAX_BODY];
+        let described = binder::binder_transaction_data {
+            target: binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 },
+            cookie: 0,
+            code: 0,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: data.len() as _,
+            offsets_size: 0,
+            data: binder::binder_transaction_data__bindgen_ty_2 {
+                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                    buffer: data.as_ptr() as _,
+                    offsets: 0,
+                },
+            },
+        };
+        let mut write = binder::BC_REPLY.to_ne_bytes().to_vec();
+        let size = std::mem::size_of::<binder::binder_transaction_data>();
+        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
+        write.extend_from_slice(unsafe {
+            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
+        });
+        write.extend_from_slice(&increfs(3));
+        let mut consumed = write.len();
+        // SAFETY: the reply names `data`, readable for its size, and no descriptor.
+        unsafe { process.send_commands(Some(&mut link), &write, false, &mut consumed) }.unwrap();
+        assert_eq!(consumed, write.len());
+        assert_eq!(link.pending, binder::BR_TRANSACTION_COMPLETE.to_ne_bytes());
+        let mut inbox = Inbox::new();
+        let mut failed = Vec::new();
+        failed_transaction(&mut failed).unwrap();
+        let (answer, _) = next_frame(&mut inbox, &theirs);
+        assert_eq!(answer, failed, "its call is answered");
+        let mut incref = Vec::new();
+        ToBroker::IncRefs(3).encode(&mut incref).unwrap();
+        let (next, _) = next_frame(&mut inbox, &theirs);
+        assert_eq!(next, incref, "the next command goes");
+    }
+
+    /// A transaction whose descriptor is refused goes marked without it; the connection stays.
+    #[test]
+    fn a_transaction_with_a_descriptor_that_is_not_open_goes_without_it() {
+        goes_without_its_descriptor(i32::MAX as u32);
+    }
+
+    /// A negative number is borrowed for no `sendmsg`: the transaction goes marked all the same.
+    #[test]
+    fn a_transaction_with_a_negative_descriptor_number_goes_without_it() {
+        goes_without_its_descriptor(u32::MAX);
+    }
+
+    /// Sends a transaction with one `binder_fd_object` of `number`, which no process has open.
+    fn goes_without_its_descriptor(number: u32) {
+        let (ours, _broker) = UnixStream::pair().unwrap();
+        let process = process(ours);
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut link = Link {
+            channel: Channel::new(mine),
+            taken: 1,
+            pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 0,
+            broken: false,
+            failed: None,
+        };
+        let mut data = binder::BINDER_TYPE_FD.to_ne_bytes().to_vec();
+        data.extend_from_slice(&0u32.to_ne_bytes());
+        data.extend_from_slice(&u64::from(number).to_ne_bytes());
+        data.extend_from_slice(&0u64.to_ne_bytes());
+        let offsets = [0u64];
+        // All eight bytes of the union are written before its handle: none is read unset below.
+        let mut target = binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 };
+        target.handle = 1;
+        let described = binder::binder_transaction_data {
+            target,
+            cookie: 0,
+            code: 9,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: data.len() as _,
+            offsets_size: 8,
+            data: binder::binder_transaction_data__bindgen_ty_2 {
+                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                    buffer: data.as_ptr() as _,
+                    offsets: offsets.as_ptr() as _,
+                },
+            },
+        };
+        let mut write = binder::BC_TRANSACTION.to_ne_bytes().to_vec();
+        let size = std::mem::size_of::<binder::binder_transaction_data>();
+        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
+        write.extend_from_slice(unsafe {
+            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
+        });
+        write.extend_from_slice(&increfs(3));
+        let mut consumed = write.len();
+        // SAFETY: the data and offsets are readable; the number is only given to `sendmsg`.
+        unsafe { process.send_commands(Some(&mut link), &write, false, &mut consumed) }.unwrap();
+        assert_eq!(consumed, write.len());
+        assert!(!link.broken, "the connection stays");
+        let mut inbox = Inbox::new();
+        let call = loop {
+            match inbox.frame().unwrap() {
+                Some(Frame::Lost(header, body, true)) => {
+                    match ToBroker::decode(header, body).unwrap() {
+                        ToBroker::Transaction(call) => break (call.code, call.fd_count),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Some(other) => panic!("{other:?}"),
+                None => assert!(inbox.fill(&theirs, true).unwrap()),
+            }
+        };
+        assert_eq!(
+            call,
+            (9, 1),
+            "the broker is given it as lost, to fail alone"
+        );
+        let mut incref = Vec::new();
+        ToBroker::IncRefs(3).encode(&mut incref).unwrap();
+        assert_eq!(next_frame(&mut inbox, &theirs).0, incref);
+    }
+
+    /// A closed connection fails the write and is counted; the next call's says it is a looper's.
+    #[test]
+    fn a_thread_whose_write_failed_loses_its_connection_and_the_next_call_makes_one() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        let limit = Some(Duration::from_secs(10));
+        broker.set_read_timeout(limit).unwrap();
+        let process = process(ours);
+        let (ask, asked) = mpsc::channel::<u32>();
+        let (answer, answered) = mpsc::channel();
+        let calling = std::thread::spawn(move || {
+            for handle in asked {
+                let mut bwr = binder::binder_write_read {
+                    write_size: 0,
+                    write_consumed: 0,
+                    write_buffer: 0,
+                    read_size: 0,
+                    read_consumed: 0,
+                    read_buffer: 0,
+                };
+                let mut write = increfs(handle);
+                if handle == 1 {
+                    write.extend_from_slice(&binder::BC_ENTER_LOOPER.to_ne_bytes());
+                }
+                // SAFETY: no transaction among the commands: nothing is read through an address.
+                let wrote = unsafe { process.write_read(&write, &mut [], &mut bwr) };
+                let consumed = bwr.write_consumed as usize == write.len();
+                let _ = answer.send((wrote, consumed, connections_lost()));
+            }
+        });
+        let mut control = Inbox::new();
+        let thread_ok = || {
+            let mut frame = Vec::new();
+            FromBroker::ThreadOk.encode(&mut frame).unwrap();
+            frame
+        };
+        let accept = |control: &mut Inbox| {
+            let (_, mut descriptors) = next_frame(control, &broker);
+            let thread = UnixStream::from(descriptors.pop().expect("the thread's socket"));
+            thread.set_read_timeout(limit).unwrap();
+            send(&thread, &thread_ok(), &[], true).unwrap();
+            thread
+        };
+        let incref = |handle| {
+            let mut frame = Vec::new();
+            ToBroker::IncRefs(handle).encode(&mut frame).unwrap();
+            frame
+        };
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let enter = {
+            let mut frame = Vec::new();
+            ToBroker::EnterLooper.encode(&mut frame).unwrap();
+            frame
+        };
+        ask.send(1).unwrap();
+        let first = accept(&mut control);
+        assert_eq!(answer(), (Ok(()), true, 0));
+        let mut inbox = Inbox::new();
+        assert_eq!(next_frame(&mut inbox, &first).0, incref(1));
+        assert_eq!(next_frame(&mut inbox, &first).0, enter);
+        close(first);
+        ask.send(2).unwrap();
+        let failed = (Err(Errno::PIPE), true, 1);
+        assert_eq!(
+            answer(),
+            failed,
+            "the call fails, with nothing to send again"
+        );
+        ask.send(3).unwrap();
+        let (_, descriptors) = next_frame(&mut control, &broker);
+        drop(descriptors);
+        let unmade = (Err(Errno::PIPE), false, 1);
+        assert_eq!(answer(), unmade, "a connection not made is none lost");
+        ask.send(4).unwrap();
+        let fourth = accept(&mut control);
+        assert_eq!(answer(), (Ok(()), true, 1));
+        let mut inbox = Inbox::new();
+        assert_eq!(next_frame(&mut inbox, &fourth).0, enter, "a looper again");
+        assert_eq!(next_frame(&mut inbox, &fourth).0, incref(4));
+        drop(ask);
+        calling.join().unwrap();
+    }
+
+    /// What a `BINDER_WRITE_READ` came to, what it read, and the thread's lost connections.
+    type Did = (Result<(), Errno>, Vec<u8>, u64);
+
+    /// A thread that makes each `BINDER_WRITE_READ` asked of it: its commands, whether it reads.
+    fn caller(process: BrokerProcess) -> (mpsc::Sender<(Vec<u8>, bool)>, mpsc::Receiver<Did>) {
+        let (ask, asked) = mpsc::channel::<(Vec<u8>, bool)>();
+        let (answer, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (write, reads) in asked {
+                let mut bwr = binder::binder_write_read {
+                    write_size: 0,
+                    write_consumed: 0,
+                    write_buffer: 0,
+                    read_size: 0,
+                    read_consumed: 0,
+                    read_buffer: 0,
+                };
+                let mut read = [0u8; 256];
+                let room = if reads { &mut read[..] } else { &mut [] };
+                // SAFETY: the transactions among the commands name no data and no descriptor.
+                let did = unsafe { process.write_read(&write, room, &mut bwr) };
+                let read = read[..bwr.read_consumed as usize].to_vec();
+                let _ = answer.send((did, read, connections_lost()));
+            }
+        });
+        (ask, answered)
+    }
+
+    /// Takes the connection a thread of the process on `broker` sends for itself.
+    fn accept(control: &mut Inbox, broker: &UnixStream) -> UnixStream {
+        let (_, mut descriptors) = next_frame(control, broker);
+        let thread = UnixStream::from(descriptors.pop().expect("the thread's socket"));
+        let limit = Some(Duration::from_secs(10));
+        thread.set_read_timeout(limit).unwrap();
+        let mut ok = Vec::new();
+        FromBroker::ThreadOk.encode(&mut ok).unwrap();
+        send(&thread, &ok, &[], true).unwrap();
+        thread
+    }
+
+    /// `BC_REPLY` with no data, as a write buffer.
+    fn empty_reply() -> Vec<u8> {
+        let described = binder::binder_transaction_data {
+            target: binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 },
+            cookie: 0,
+            code: 0,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: 0,
+            offsets_size: 0,
+            data: binder::binder_transaction_data__bindgen_ty_2 {
+                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                    buffer: 0,
+                    offsets: 0,
+                },
+            },
+        };
+        let mut write = binder::BC_REPLY.to_ne_bytes().to_vec();
+        let size = std::mem::size_of::<binder::binder_transaction_data>();
+        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
+        write.extend_from_slice(unsafe {
+            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
+        });
+        write
+    }
+
+    fn frame_to(frame: ToBroker<'_>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        frame.encode(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// A reply to a call of a lost connection is `BR_FAILED_REPLY` to its thread, and is not sent.
+    #[test]
+    fn a_reply_to_a_call_of_a_lost_connection_is_refused_and_not_sent() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (ask, answered) = caller(process(ours));
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut control = Inbox::new();
+        let call = Incoming {
+            buffer: NOTHING_TO_RETURN,
+            target: Node { ptr: 0, cookie: 0 },
+            code: 1,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data: &[],
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        let mut delivered = Vec::new();
+        FromBroker::Transaction(call)
+            .encode(&mut delivered)
+            .unwrap();
+        let word = |at: usize, read: &[u8]| word_at(read, at);
+        let reply = frame_to(ToBroker::Reply(Outgoing {
+            handle: 0,
+            code: 0,
+            flags: 0,
+            data: &[],
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        }));
+
+        // A call comes on the first connection, and its reply goes on it.
+        ask.send((Vec::new(), true)).unwrap();
+        let first = accept(&mut control, &broker);
+        send(&first, &delivered, &[], true).unwrap();
+        let (did, read, _) = answer();
+        assert_eq!(
+            (did, word(4, &read)),
+            (Ok(()), Some(binder::BR_TRANSACTION))
+        );
+        ask.send((empty_reply(), true)).unwrap();
+        let (did, read, _) = answer();
+        assert_eq!(did, Ok(()));
+        assert_eq!(word(4, &read), Some(binder::BR_TRANSACTION_COMPLETE));
+        let mut inbox = Inbox::new();
+        let mut sent = next_frame(&mut inbox, &first).0;
+        // The read that took the call said it waits, unless the call had come by then.
+        if sent == frame_to(ToBroker::Wait { consumed: 1 }) {
+            sent = next_frame(&mut inbox, &first).0;
+        }
+        assert_eq!(sent, reply, "the reply goes");
+
+        // A second call comes, and the connection is lost before its reply.
+        send(&first, &delivered, &[], true).unwrap();
+        ask.send((Vec::new(), true)).unwrap();
+        let (did, read, _) = answer();
+        assert_eq!(
+            (did, word(4, &read)),
+            (Ok(()), Some(binder::BR_TRANSACTION))
+        );
+        close(first);
+        ask.send((increfs(2), false)).unwrap();
+        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+
+        // The reply makes a connection, on which nothing of it is sent.
+        let mut write = empty_reply();
+        write.extend_from_slice(&increfs(3));
+        ask.send((write, true)).unwrap();
+        let second = accept(&mut control, &broker);
+        let (did, read, lost) = answer();
+        assert_eq!((did, lost), (Ok(()), 1));
+        let mut refused = binder::BR_NOOP.to_ne_bytes().to_vec();
+        refused.extend_from_slice(&binder::BR_FAILED_REPLY.to_ne_bytes());
+        assert_eq!(read, refused, "the reply is refused to its thread");
+        let mut inbox = Inbox::new();
+        assert_eq!(
+            next_frame(&mut inbox, &second).0,
+            frame_to(ToBroker::IncRefs(3)),
+            "no reply on the new connection"
+        );
+    }
+
+    /// What a write no wait follows made for its reply is dropped; a wait's read takes its own.
+    #[test]
+    fn what_a_write_no_wait_follows_made_for_its_reply_is_dropped() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let process = process(ours);
+        let (answer, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let turn = |write: &[u8], reads: bool| {
+                let mut bwr = binder::binder_write_read {
+                    write_size: 0,
+                    write_consumed: 0,
+                    write_buffer: 0,
+                    read_size: 0,
+                    read_consumed: 0,
+                    read_buffer: 0,
+                };
+                let mut read = [0u8; 256];
+                let room = if reads { &mut read[..] } else { &mut [] };
+                // SAFETY: the reply among the commands names no data and no descriptor.
+                let did = unsafe { process.write_read(write, room, &mut bwr) };
+                (did, read[..bwr.read_consumed as usize].to_vec())
+            };
+            // A flush inside a wait: the read of the wait takes what the flush made.
+            let (flushed, _) = turn(&empty_reply(), false);
+            let _ = answer.send((flushed, turn(&[], true)));
+            // The flush after a wait that failed: no read takes what it made.
+            let (flushed, _) = unwaited(|| turn(&empty_reply(), false));
+            let _ = answer.send((flushed, turn(&[], true)));
+        });
+        let mut control = Inbox::new();
+        let thread = accept(&mut control, &broker);
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (flushed, (did, read)) = answer();
+        assert_eq!((flushed, did, read.len()), (Ok(()), Ok(()), 8));
+        assert_eq!(word_at(&read, 4), Some(binder::BR_FAILED_REPLY));
+        // The read after the dropped one waits for the broker, and brings what it sends alone.
+        let mut spawn = Vec::new();
+        FromBroker::SpawnLooper.encode(&mut spawn).unwrap();
+        send(&thread, &spawn, &[], true).unwrap();
+        let (flushed, (did, read)) = answer();
+        assert_eq!((flushed, did, read.len()), (Ok(()), Ok(()), 8));
+        assert_eq!(word_at(&read, 4), Some(binder::BR_SPAWN_LOOPER));
+    }
+
+    /// A thread the broker asked for registers again on the connection made after a lost one.
+    #[test]
+    fn a_registered_looper_registers_again_on_a_new_connection() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (ask, answered) = caller(process(ours));
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut control = Inbox::new();
+        let register = binder::BC_REGISTER_LOOPER.to_ne_bytes().to_vec();
+        ask.send((register, false)).unwrap();
+        let first = accept(&mut control, &broker);
+        assert_eq!(answer(), (Ok(()), Vec::new(), 0));
+        // Closed with the thread's `RegisterLooper` unread, as a broker that cannot wait on it.
+        close(first);
+        ask.send((increfs(2), false)).unwrap();
+        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        ask.send((increfs(3), false)).unwrap();
+        let second = accept(&mut control, &broker);
+        assert_eq!(answer(), (Ok(()), Vec::new(), 1));
+        let mut inbox = Inbox::new();
+        assert_eq!(
+            next_frame(&mut inbox, &second).0,
+            frame_to(ToBroker::RegisterLooper)
+        );
+        assert_eq!(
+            next_frame(&mut inbox, &second).0,
+            frame_to(ToBroker::IncRefs(3))
+        );
+    }
+
+    /// A frame that has no place on a thread's connection costs the connection: `EPIPE`.
+    #[test]
+    fn a_read_that_fails_is_a_lost_connection_and_epipe() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (ask, answered) = caller(process(ours));
+        let mut control = Inbox::new();
+        ask.send((Vec::new(), true)).unwrap();
+        let first = accept(&mut control, &broker);
+        let mut ok = Vec::new();
+        FromBroker::ThreadOk.encode(&mut ok).unwrap();
+        send(&first, &ok, &[], true).unwrap();
+        let did = answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(did, (Err(Errno::PIPE), Vec::new(), 1));
+    }
+
+    /// A read keeps the commands it was given before it failed; the next read loses the connection.
+    #[test]
+    fn a_read_that_fails_after_commands_gives_them_and_the_next_call_fails() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (ask, answered) = caller(process(ours));
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut control = Inbox::new();
+        // Told before the read, so that the command and the frame it cannot take come together.
+        ask.send((increfs(1), false)).unwrap();
+        let first = accept(&mut control, &broker);
+        assert_eq!(answer(), (Ok(()), Vec::new(), 0));
+        let mut frames = Vec::new();
+        let node = Node { ptr: 7, cookie: 8 };
+        FromBroker::IncRefs(node).encode(&mut frames).unwrap();
+        FromBroker::ThreadOk.encode(&mut frames).unwrap();
+        send(&first, &frames, &[], true).unwrap();
+        ask.send((Vec::new(), true)).unwrap();
+        let (did, read, lost) = answer();
+        assert_eq!(
+            (did, lost),
+            (Ok(()), 0),
+            "the read is good for what it was given"
+        );
+        let mut given = binder::BR_NOOP.to_ne_bytes().to_vec();
+        with_node(binder::BR_INCREFS, node, &mut given);
+        assert_eq!(read, given);
+        // Counts go on the connection; a call that reads loses it with nothing of it written.
+        ask.send((increfs(2), false)).unwrap();
+        assert_eq!(answer(), (Ok(()), Vec::new(), 0));
+        ask.send((increfs(3), true)).unwrap();
+        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        let mut inbox = Inbox::new();
+        let mut written = Vec::new();
+        while written.len() < 3 {
+            written.push(next_frame(&mut inbox, &first).0);
+        }
+        let commands = [
+            ToBroker::IncRefs(1),
+            ToBroker::Wait { consumed: 1 },
+            ToBroker::IncRefs(2),
+        ];
+        assert_eq!(written, commands.map(frame_to));
+        // Of the call that read, nothing was written: no `Wait` asked the broker for work.
+        assert!(matches!(inbox.frame(), Ok(None)));
+        assert!(matches!(inbox.fill(&first, true), Err(StreamError::Closed)));
+    }
+
+    /// A walk of the commands finds a transaction behind others, and none in a buffer cut short.
+    #[test]
+    fn a_transaction_among_commands_is_found() {
+        let mut write = increfs(1);
+        assert!(!has_transaction(&write));
+        write.extend_from_slice(&binder::BC_TRANSACTION.to_ne_bytes());
+        assert!(has_transaction(&write));
+        assert!(!has_transaction(&binder::BC_INCREFS.to_ne_bytes()));
+    }
+
+    thread_local! {
+        /// The process [`home`] gives a link dropped on this thread.
+        pub(super) static HOME: Cell<Option<&'static BrokerProcess>> = const { Cell::new(None) };
+    }
+
+    /// Sends a oneway call of `buffer` with one descriptor on `theirs`; the descriptor's far end.
+    fn deliver(theirs: &UnixStream, buffer: u64) -> UnixStream {
+        let (far, sent) = UnixStream::pair().unwrap();
+        let mut data = binder::BINDER_TYPE_FD.to_le_bytes().to_vec();
+        data.resize(OBJECT_SIZE, 0);
+        let offsets = 0u64.to_le_bytes();
+        let call = Incoming {
+            buffer,
+            target: Node { ptr: 0, cookie: 0 },
+            code: 1,
+            flags: binder::TF_ONE_WAY,
+            sender_pid: 0,
+            sender_euid: 0,
+            data: &data,
+            offsets: Offsets::from_le_bytes(&offsets).unwrap(),
+            fd_count: 1,
+        };
+        let mut frame = Vec::new();
+        FromBroker::Transaction(call).encode(&mut frame).unwrap();
+        let mut gone = send(theirs, &frame, &[sent.as_fd()], true).unwrap();
+        while gone < frame.len() {
+            gone += send(theirs, &frame[gone..], &[], true).unwrap();
+        }
+        far.set_nonblocking(true).unwrap();
+        far
+    }
+
+    /// A delivery no read took goes back when its link drops; one a read took is its reader's.
+    #[test]
+    fn a_delivery_no_read_took_goes_back_with_its_link_and_one_read_stays() {
+        use std::io::Read;
+        let (ours, broker) = UnixStream::pair().unwrap();
+        let process: &'static BrokerProcess = Box::leak(Box::new(process(ours)));
+        HOME.with(|home| home.set(Some(process)));
+        let link = |mine| Link {
+            channel: Channel::new(mine),
+            taken: 1,
+            pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 0,
+            broken: false,
+            failed: None,
+        };
+        // Whether the descriptor a delivery carried is open anywhere: its far end has no EOF.
+        let open = |mut far: &UnixStream| match far.read(&mut [0u8; 1]) {
+            Ok(0) => false,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+            other => panic!("{other:?}"),
+        };
+        let lent = || process.lent.lock().unwrap().len();
+        let mut control = Inbox::new();
+
+        // Room for `BR_NOOP` alone: the delivery's command waits in the link, which is dropped.
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let mut left = link(mine);
+        let far = deliver(&theirs, 7);
+        assert_eq!(received(process, &mut left, &mut [0u8; 8]), Ok(4));
+        assert!(left.unread.is_some() && open(&far));
+        assert_eq!(lent(), 1);
+        drop(left);
+        assert!(!open(&far), "its descriptor is closed");
+        assert_eq!(lent(), 0, "its memory is let go");
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let freed = next_frame(&mut control, &broker).0;
+        assert_eq!(
+            freed,
+            frame_to(ToBroker::FreeBuffer(7)),
+            "the broker is told"
+        );
+
+        // Room for the command: the read has it, and the link's drop takes nothing back.
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let mut read_from = link(mine);
+        let far = deliver(&theirs, 8);
+        let mut read = [0u8; 256];
+        let size = std::mem::size_of::<binder::binder_transaction_data>();
+        assert_eq!(received(process, &mut read_from, &mut read), Ok(8 + size));
+        assert_eq!(word_at(&read, 4), Some(binder::BR_TRANSACTION));
+        assert!(read_from.unread.is_none());
+        drop(read_from);
+        assert!(open(&far), "its descriptor is the reader's");
+        assert_eq!(lent(), 1, "its memory waits for `BC_FREE_BUFFER`");
+        broker.set_nonblocking(true).unwrap();
+        assert!(!control.fill(&broker, false).unwrap(), "nothing is sent");
+        HOME.with(|home| home.set(None));
+    }
+
+    /// A clear-done no read took is left to the process when its link drops; one read is not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(binder)]
+    fn a_clear_done_no_read_took_is_owed_when_its_link_drops() {
+        use crate::ProcessState;
+        use std::io::Write;
+        ProcessState::init_default().expect("init_default");
+        const HANDLE: u32 = 0x7fff_ff09;
+        let (ours, _broker) = UnixStream::pair().unwrap();
+        let process = process(ours);
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link {
+            channel: Channel::new(mine),
+            taken: 1,
+            pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 0,
+            broken: false,
+            failed: None,
+        };
+        let mut frame = Vec::new();
+        let done = FromBroker::ClearDeathNotificationDone {
+            cookie: HANDLE.into(),
+        };
+        done.encode(&mut frame).unwrap();
+        ProcessState::finish_owed_death_clears();
+
+        // Read whole: the command is its reader's, and the link's drop lists nothing.
+        theirs.write_all(&frame).unwrap();
+        assert_eq!(received(&process, &mut link, &mut [0u8; 16]), Ok(16));
+        assert_eq!(link.cleared, [0u64; 0]);
+        // Room for `BR_NOOP` alone: the command waits in the link, which is dropped.
+        theirs.write_all(&frame).unwrap();
+        assert_eq!(received(&process, &mut link, &mut [0u8; 8]), Ok(4));
+        assert_eq!(link.cleared, [u64::from(HANDLE)]);
+        ProcessState::note_death_clear(HANDLE);
+        drop(link);
+        let owed = ProcessState::death_clears_in_flight(HANDLE);
+        ProcessState::finish_owed_death_clears();
+        let cleared = ProcessState::death_clears_in_flight(HANDLE);
+        assert_eq!((owed, cleared), (1, 0), "the clear's done is recorded");
+    }
+
+    /// A delivery's memory is read at the address it gave after its lending was moved (Miri).
+    #[test]
+    fn a_delivered_parcel_is_read_at_its_address_after_more_are_lent() {
+        let lent = Mutex::new(HashMap::new());
+        let data: Vec<u8> = (0..24).collect();
+        let parcel = Incoming {
+            buffer: 5,
+            target: Node { ptr: 0, cookie: 0 },
+            code: 1,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data: &data,
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        let mut out = Vec::new();
+        delivery(binder::BR_TRANSACTION, parcel, Vec::new(), &lent, &mut out);
+        // More lendings grow the map, which moves the first.
+        for buffer in 6..70 {
+            let more = Incoming { buffer, ..parcel };
+            delivery(binder::BR_REPLY, more, Vec::new(), &lent, &mut Vec::new());
+        }
+        // SAFETY: `out` is a command word and then a whole `binder_transaction_data`.
+        let described: binder::binder_transaction_data =
+            unsafe { std::ptr::read_unaligned(out[4..].as_ptr().cast()) };
+        // SAFETY: the union's arms are integers of one size.
+        let address = unsafe { described.data.ptr.buffer } as usize;
+        // SAFETY: lent and not yet freed: `lent` holds it for the read.
+        let read = unsafe { std::slice::from_raw_parts(address as *const u8, data.len()) };
+        assert_eq!(read, &data[..]);
     }
 }

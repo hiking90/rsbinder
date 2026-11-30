@@ -2212,7 +2212,7 @@ fn requested_socket(
 
 /// Starts the broker on `listener` and makes this process a process of it.
 #[cfg(feature = "broker")]
-fn serve_socket(listener: std::os::unix::net::UnixListener, path: &str, threads: usize) {
+fn serve_socket(listener: rsbinder_tools::broker::Listening, path: &str, threads: usize) {
     let ended = |e| fail(format_args!("rsb_hub: the broker ended: {e}"));
     let stream = rsbinder_tools::broker::start(listener, threads, ended).unwrap_or_else(|e| {
         fail(format_args!(

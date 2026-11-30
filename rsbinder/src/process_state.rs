@@ -160,7 +160,12 @@
 //! requests the registration, flushed under the lock; the last unlink, drop
 //! or obituary queues the clear; a link while the clear is in flight defers
 //! its request to `death_clear_done`. The lock nests outside `pin_ledger`,
-//! like the freeze lock, and is never held across user code. Only the
+//! like the freeze lock, and is never held across user code. A flush under
+//! it, the freeze lock or the proxy cache lock therefore never calls
+//! `death_clear_done`: on a broker, the clear-dones a lost connection left
+//! unrun go to `death_clears_owed` and run from `finish_owed_death_clears`,
+//! which a thread calls after a read and `link_death` calls before it takes
+//! the lock. Only the
 //! registry decides when a clear goes out; `pin_ledger` counts it even when
 //! its write fails, since the subscription may still be live.
 //!
@@ -741,6 +746,8 @@ pub struct ProcessState {
     pin_ledger: Mutex<PinLedger>,
     /// Death-registration slots by handle; module doc "Death links".
     death: Mutex<DeathRegistry>,
+    /// Leaf lock: handles whose death clear-done a lost connection left; module doc "Death links".
+    death_clears_owed: Mutex<Vec<u32>>,
     /// Freeze-notification slots by handle; module doc "Freeze notifications".
     freeze: Mutex<FreezeRegistry<sync::Weak<ProxyHandle>>>,
     /// The driver's binderfs `features` dir, from [`features_dir`] at init.
@@ -931,6 +938,7 @@ impl ProcessState {
             next_generation: AtomicU64::new(1),
             pin_ledger: Mutex::new(PinLedger::default()),
             death: Mutex::new(DeathRegistry::default()),
+            death_clears_owed: Mutex::new(Vec::new()),
             freeze: Mutex::new(FreezeRegistry::default()),
             features_dir,
             freeze_notification: OnceLock::new(),
@@ -1443,6 +1451,16 @@ impl ProcessState {
         }
     }
 
+    /// The death clears of `handle` whose done has not come.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn death_clears_in_flight(handle: u32) -> u32 {
+        let ledger = Self::as_self().pin_ledger_lock();
+        ledger
+            .0
+            .get(&handle)
+            .map_or(0, |slot| slot.clears_in_flight)
+    }
+
     /// `BR_CLEAR_DEATH_NOTIFICATION_DONE`; R1: call with no `THREAD_STATE` borrow held.
     pub(crate) fn death_clear_done(&self, handle: u32) {
         // A link made during the clear asked for this request (module doc "Death links").
@@ -1476,6 +1494,35 @@ impl ProcessState {
         release_pins(handle, count);
     }
 
+    /// Leaves the clear-dones of `cookies` to [`Self::finish_owed_death_clears`]. A connection to
+    /// a broker can be lost in a flush made under the death lock, so the place that finds them
+    /// only lists them; this takes the list's own lock and no other.
+    pub(crate) fn owe_death_clears(cookies: &[binder::binder_uintptr_t]) {
+        if let (false, Some(this)) = (cookies.is_empty(), Self::instance().get()) {
+            let handles = cookies.iter().map(|cookie| *cookie as u32);
+            this.death_clears_owed_lock().extend(handles);
+        }
+    }
+
+    /// Runs [`Self::death_clear_done`] for each handle [`Self::owe_death_clears`] listed. R1, and
+    /// the calling thread holds none of the death, freeze and proxy cache locks.
+    pub(crate) fn finish_owed_death_clears() {
+        let Some(this) = Self::instance().get() else {
+            return;
+        };
+        // Taken out first: a clear-done's own flush may lose a connection and list more.
+        let owed = std::mem::take(&mut *this.death_clears_owed_lock());
+        for handle in owed {
+            this.death_clear_done(handle);
+        }
+    }
+
+    fn death_clears_owed_lock(&self) -> sync::MutexGuard<'_, Vec<u32>> {
+        self.death_clears_owed
+            .lock()
+            .expect("Owed death clears lock poisoned")
+    }
+
     fn death_lock(&self) -> sync::MutexGuard<'_, DeathRegistry> {
         // Not recovered: a panic before `abort_request` leaves a slot no kernel request backs.
         self.death.lock().expect("Death registry lock poisoned")
@@ -1483,6 +1530,8 @@ impl ProcessState {
 
     /// `owner`'s recipient list became non-empty; `Err` means nothing was registered.
     pub(crate) fn link_death(&self, handle: u32, owner: usize) -> Result<()> {
+        // First, so a clear already done is not taken for one in flight and the request deferred.
+        Self::finish_owed_death_clears();
         let mut registry = self.death_lock();
         if registry.link(handle, owner) == Some(NotifyCmd::Request) {
             // Flushed under the lock: a clear written after it must not overtake it.

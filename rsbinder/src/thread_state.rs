@@ -98,7 +98,8 @@
 //!   them back on drop, each under its own short borrow. The request parcel is
 //!   dropped after the guard, outside any borrow, because a binder it holds
 //!   may run a user `Inner<T>::drop`.
-//! - **`talk_with_driver`** holds a mutable `THREAD_STATE` borrow across the
+//! - **`write_read_once`**, the round trip of `talk_with_driver`, holds a
+//!   mutable `THREAD_STATE` borrow across the
 //!   `BINDER_WRITE_READ` ioctl: the ioctl reads `out_parcel`'s bytes and
 //!   fills `in_parcel`'s buffer, both lent as slices out of that borrow. This
 //!   is sound only because the ioctl does not re-enter Rust on the same
@@ -300,8 +301,10 @@
 //!   end aborts like a short write: the commands before the refused one were
 //!   applied, so resending them repeats a `BC_FREE_BUFFER` or refcount change,
 //!   and dropping them would shift the offsets `unflushed_mark` handed out.
-//!   With the whole buffer consumed the error comes from the read side;
-//!   `out_parcel` is emptied as on success and the errno is returned. With
+//!   With the whole buffer consumed no command is left to send again (on the
+//!   driver the error then comes from the read side; on a broker also from a
+//!   connection lost while writing): `out_parcel` is emptied as on success
+//!   and the errno is returned. With
 //!   `write_consumed` at 0 the errno is returned with `out_parcel` kept. AOSP
 //!   `talkWithDriver` (android-17.0.0_r1 `IPCThreadState.cpp:1358-1362`, same
 //!   in 16.0.0_r4) returns every errno with `mOut` as is and resends all of it
@@ -319,6 +322,32 @@
 //!   failed `BR_DEAD_BINDER` handshake are logged, not returned, as AOSP
 //!   (`sendReply` result, `:1583-1589`; `BR_DEAD_BINDER`, `:1631-1638`), so
 //!   they neither end an outer wait nor take a looper thread out of the pool.
+//!   On a broker (feature `broker`) a thread can lose its connection, and
+//!   with it every call the broker held for the thread, which the driver
+//!   never does to a thread: a wait that finds the thread's count of lost
+//!   connections changed ends with `DeadObject`, whichever call found the
+//!   connection closed. A looper stays in the pool on a new connection after
+//!   a turn of its loop (`get_and_execute_command`) that failed with a
+//!   connection lost, and leaves on the second such turn in a row: a turn
+//!   that returned `Ok` starts the count again, whether or not a connection
+//!   was lost during it, and a turn that failed with none lost is not counted.
+//!   `talk_with_driver` empties `in_parcel` when its round trip lost the
+//!   connection: the commands still unread there were sent to the broker's
+//!   thread behind that connection, which is gone, so none of them is run or
+//!   taken as the answer to a later call, and the buffers of the calls and
+//!   replies among them are freed. A `BR_CLEAR_DEATH_NOTIFICATION_DONE`
+//!   among them still reaches `ProcessState::death_clear_done`: it answers
+//!   for the process's ledger of clears, not for the thread, and the broker
+//!   has done the clear. It is not run there, since the round trip may be a
+//!   flush under the death lock: its handle is listed
+//!   (`ProcessState::owe_death_clears`) and the clear-done runs after the
+//!   next read of any thread (`read_from_driver`) or before the next
+//!   `link_to_death`, whichever is first. The reply of a handler whose call came on
+//!   a lost connection is refused by the broker's side of this crate
+//!   (`BR_FAILED_REPLY`) and logged like any failed reply. The `retry_flush`
+//!   of a reply is a write that no wait follows: on a broker the completion
+//!   or failure made for it on this crate's side is dropped with that flush
+//!   (`broker_driver::unwaited`), where the driver's comes at the next read.
 //!   A nested handler's own failed outgoing call reaches its caller only
 //!   through the reply status. AOSP has the same residual window: when an
 //!   errno ends the wait of a two-way `transact` whose `BC_TRANSACTION` the
@@ -372,6 +401,14 @@ impl Drop for ThreadExitGuard {
     }
 }
 
+/// How many connections to a broker this thread lost, each with its calls; 0 on a driver.
+fn connections_lost() -> u64 {
+    #[cfg(feature = "broker")]
+    return crate::broker_driver::connections_lost();
+    #[cfg(not(feature = "broker"))]
+    0
+}
+
 /// `BINDER_THREAD_EXIT`, a failure logged with `when`: the driver forgets this thread.
 fn exit_thread(driver: &File, when: &str) {
     #[cfg(feature = "broker")]
@@ -408,7 +445,7 @@ unsafe fn write_read_retrying(
     }
 }
 
-/// Arms [`ThreadExitGuard`] once per thread, from `talk_with_driver` (every round trip).
+/// Arms [`ThreadExitGuard`] once per thread, from `write_read_once` (every round trip).
 fn ensure_thread_exit_guard(driver: &Arc<File>) {
     let _ = THREAD_EXIT_GUARD.try_with(|g| {
         g.get_or_init(|| ThreadExitGuard {
@@ -1272,8 +1309,13 @@ enum UntilResponse {
 
 fn wait_for_response(until: UntilResponse) -> Result<Option<Parcel>> {
     THREAD_STATE.with(|thread_state| -> Result<Option<Parcel>> {
+        let lost = connections_lost();
         loop {
-            talk_with_driver(true)?;
+            // On a broker: what is waited for went with the connection it was sent on.
+            if connections_lost() != lost {
+                return Err(StatusCode::DeadObject);
+            }
+            read_from_driver()?;
 
             if thread_state.borrow().in_parcel.is_empty() {
                 continue;
@@ -1838,8 +1880,72 @@ fn empty_write_read() -> binder::binder_write_read {
     }
 }
 
-/// One driver round trip; see module doc "R1 at specific call sites" for its ioctl borrow.
+/// One driver round trip; on a broker, one that lost the thread's connection drops what was read.
 fn talk_with_driver(do_receive: bool) -> Result<()> {
+    let lost = connections_lost();
+    let done = write_read_once(do_receive);
+    discard_commands_of_a_lost_connection(lost);
+    done
+}
+
+/// Empties `in_parcel` after a connection lost since `seen`; module doc "Driver errors".
+fn discard_commands_of_a_lost_connection(seen: u64) {
+    if connections_lost() == seen {
+        return;
+    }
+    let (deliveries, cleared) = THREAD_STATE.with(|thread_state| {
+        let mut state = thread_state.borrow_mut();
+        let mut deliveries = Vec::new();
+        let mut cleared = Vec::new();
+        while !state.in_parcel.is_empty() {
+            let Ok(cmd) = state.in_parcel.read_cmd::<u32>() else {
+                break;
+            };
+            if cmd == binder::BR_TRANSACTION || cmd == binder::BR_REPLY {
+                match state.in_parcel.read_transaction() {
+                    Ok(tr) => deliveries.push(tr),
+                    Err(_) => break,
+                }
+            } else if cmd == binder::BR_CLEAR_DEATH_NOTIFICATION_DONE {
+                match state.in_parcel.read_cmd::<binder::binder_uintptr_t>() {
+                    Ok(handle) => cleared.push(handle),
+                    Err(_) => break,
+                }
+            } else {
+                let argument = ((cmd >> _IOC_SIZESHIFT) & _IOC_SIZEMASK) as usize;
+                let at = state.in_parcel.data_position();
+                state.in_parcel.set_data_position(at + argument);
+            }
+        }
+        if let Err(e) = state.in_parcel.driver_read_done(0) {
+            log::error!("the commands of a lost connection were not dropped: {e}");
+        }
+        (deliveries, cleared)
+    });
+    if !deliveries.is_empty() {
+        log::warn!(
+            "{} deliveries read from a lost connection are dropped",
+            deliveries.len()
+        );
+    }
+    for tr in deliveries {
+        // SAFETY: a `BR_TRANSACTION` or `BR_REPLY` read from `in_parcel` above, given to nobody.
+        drop(unsafe { driver_parcel(&tr) });
+    }
+    // Listed, not run: this may be a flush under the death lock, which the clear-done takes.
+    ProcessState::owe_death_clears(&cleared);
+}
+
+/// A read's round trip, then the clear-dones lost connections left owed: no lock is held here.
+fn read_from_driver() -> Result<()> {
+    let done = talk_with_driver(true);
+    #[cfg(feature = "broker")]
+    ProcessState::finish_owed_death_clears();
+    done
+}
+
+/// The round trip of [`talk_with_driver`]; module doc "R1 at specific call sites" for its borrow.
+fn write_read_once(do_receive: bool) -> Result<()> {
     use std::io::Write as _;
     THREAD_STATE.with(|thread_state| -> Result<()> {
         let mut thread_state = thread_state.borrow_mut();
@@ -1960,7 +2066,7 @@ fn talk_with_driver(do_receive: bool) -> Result<()> {
 }
 
 fn get_and_execute_command() -> Result<()> {
-    talk_with_driver(true)?;
+    read_from_driver()?;
 
     let cmd = THREAD_STATE.with(|thread_state| -> Result<i32> {
         thread_state.borrow_mut().in_parcel.read_cmd::<i32>()
@@ -2032,6 +2138,16 @@ fn write_without_thread_state_with(
     build(&mut out)?;
     let driver = ProcessState::as_self().driver();
     let write = out.as_bytes()?;
+    #[cfg(feature = "broker")]
+    if let Some(broker) = crate::broker_driver::active() {
+        // SAFETY: one command, and no transaction: nothing is read through an address.
+        let sent = unsafe { broker.write_for_ended_thread(write) };
+        exit_thread(&driver, " after thread-local teardown");
+        return sent.map_err(|errno| {
+            log::error!("a command to the broker after thread-local teardown: {errno}");
+            errno_status(errno)
+        });
+    }
     let mut bwr = empty_write_read();
     // SAFETY: one command; a `BC_FREE_BUFFER` here comes from `free_buffer` (`sys` module doc).
     if let Err(errno) = unsafe { write_read_retrying(&driver, write, &mut [], &mut bwr) } {
@@ -2187,6 +2303,14 @@ pub(crate) fn transact(
     }
 }
 
+/// A flush no wait follows; on a broker, what was made for its commands there is dropped.
+fn flush_unwaited() -> Result<()> {
+    #[cfg(feature = "broker")]
+    return crate::broker_driver::unwaited(|| talk_with_driver(false));
+    #[cfg(not(feature = "broker"))]
+    talk_with_driver(false)
+}
+
 /// Rewinds `out_parcel` to `queued_at`; `retry_flush` is `BC_REPLY` only. See module doc.
 fn discard_unflushed_commands(
     thread_state: &RefCell<ThreadState>,
@@ -2194,7 +2318,7 @@ fn discard_unflushed_commands(
     retry_flush: bool,
 ) {
     if retry_flush {
-        if let Err(e) = talk_with_driver(false) {
+        if let Err(e) = flush_unwaited() {
             log::warn!("flush after failed reply also failed: {e}");
         }
     }
@@ -2306,13 +2430,28 @@ pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
         }
 
         let result;
+        let mut seen = connections_lost();
+        let mut losses = 0;
 
         loop {
             if thread_state.borrow_mut().is_process_pending_derefs() {
                 process_pending_derefs()?;
             }
-            if let Err(e) = get_and_execute_command() {
+            let done = get_and_execute_command();
+            let lost = connections_lost() != seen;
+            seen = connections_lost();
+            // Turns in a row that failed with a connection lost: an `Ok` one ends the row.
+            match (&done, lost) {
+                (Ok(()), _) => losses = 0,
+                (Err(_), true) => losses += 1,
+                (Err(_), false) => {}
+            }
+            if let Err(e) = done {
                 match e {
+                    // On a broker: the next read makes a connection, on which it is a looper again.
+                    _ if lost && losses < 2 => {
+                        log::warn!("the thread's connection to the broker was lost: {e}");
+                    }
                     StatusCode::TimedOut if !is_main => {
                         result = e;
                         break;
@@ -4064,6 +4203,70 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// Commands read from a lost connection are dropped unrun, a delivery's buffer given back.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(binder)]
+    fn the_unread_commands_of_a_lost_connection_are_dropped_and_their_buffers_freed() {
+        ProcessState::init_default().expect("init_default");
+        let mut buffer = [0u8; 8];
+        let mut offsets = [0 as binder_size_t; 1];
+        let mut tr = TransactionData::default();
+        tr.buffer = buffer.as_mut_ptr() as _;
+        tr.offsets = offsets.as_mut_ptr() as _;
+        let address = tr.buffer;
+        let (was_looper, mark) = THREAD_STATE.with(|ts| {
+            let mut ts = ts.borrow_mut();
+            // A looper does not flush: the `BC_FREE_BUFFER` of a forged address stays queued.
+            let was_looper = std::mem::replace(&mut ts.is_looper, true);
+            ts.in_parcel.set_data_size(0).expect("reset in_parcel");
+            ts.in_parcel.set_data_position(0);
+            let done = binder::BR_CLEAR_DEATH_NOTIFICATION_DONE;
+            ts.in_parcel.write_cmd::<u32>(&done).expect("a command");
+            ts.in_parcel.write_cmd::<u64>(&7).expect("its cookie");
+            ts.in_parcel
+                .write_cmd::<u32>(&binder::BR_REPLY)
+                .expect("a command");
+            ts.in_parcel.write_transaction(&tr).expect("its payload");
+            ts.in_parcel.set_data_position(0);
+            (was_looper, ts.unflushed_mark())
+        });
+        let seen = connections_lost();
+        ProcessState::note_death_clear(7);
+
+        discard_commands_of_a_lost_connection(seen);
+        let kept = THREAD_STATE.with(|ts| !ts.borrow().in_parcel.is_empty());
+        let clearing = ProcessState::death_clears_in_flight(7);
+        discard_commands_of_a_lost_connection(seen + 1);
+        // The discard may run under the death lock: it lists the clear-done and runs none.
+        let owed = ProcessState::death_clears_in_flight(7);
+        ProcessState::finish_owed_death_clears();
+        let cleared = ProcessState::death_clears_in_flight(7);
+        let (emptied, queued) = THREAD_STATE.with(|ts| {
+            let queued = {
+                let ts = ts.borrow();
+                let bytes = ts.out_parcel.as_bytes().expect("the queued commands");
+                bytes[mark.1..].to_vec()
+            };
+            discard_unflushed_commands(ts, mark, false);
+            let mut ts = ts.borrow_mut();
+            ts.is_looper = was_looper;
+            (ts.in_parcel.is_empty(), queued)
+        });
+
+        assert!(kept, "no connection lost: the commands stay to be run");
+        let counts = (clearing, owed, cleared);
+        assert_eq!(counts, (1, 1, 0), "a clear's done is recorded later");
+        assert!(
+            emptied,
+            "the reply of the lost connection is nobody's answer"
+        );
+        let mut free = CommandStream::new();
+        free.write_cmd::<u32>(&binder::BC_FREE_BUFFER).unwrap();
+        free.write_cmd::<binder_uintptr_t>(&address).unwrap();
+        assert_eq!(queued, free.as_bytes().unwrap(), "its buffer goes back");
     }
 
     /// A TLS destructor after `THREAD_STATE`'s gets a new one; the proxy it drops is released.

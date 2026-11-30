@@ -13,6 +13,9 @@
 //!      6     2  fd_count   file descriptors sent with the frame's first byte
 //! ```
 //!
+//! On a socket the top bit of `fd_count` says the descriptors were left out
+//! (`socket::strip`); [`Header::decode`] refuses a header that has it.
+//!
 //! The frames follow the binder driver's `BC_*` and `BR_*` commands one for
 //! one where the driver has a command, so that the code above the driver in
 //! rsbinder writes and reads the same commands on either. They differ from

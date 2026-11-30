@@ -676,6 +676,17 @@ impl<D> Broker<D> {
         taken
     }
 
+    /// A connection `process` sent for a thread did not arrive: the system had no number for it
+    /// where the broker reads. The thread may be the one the process was asked for with
+    /// `BR_SPAWN_LOOPER`, which then never registers, so the request counts as not made and the
+    /// next looper short of company is asked again. A thread that was not asked for and is lost
+    /// this way costs one request more than the driver would make.
+    pub fn thread_lost(&mut self, process: ProcessId) {
+        if let Some(process) = self.processes.get_mut(&process) {
+            process.requested = 0;
+        }
+    }
+
     /// A thread's connection closed: the driver's `BINDER_THREAD_EXIT`.
     pub fn thread_closed(&mut self, thread: ThreadId, out: &mut Vec<Action<D>>) {
         if let Some(process) = self.threads.get(&thread).map(|state| state.process) {
@@ -1188,7 +1199,14 @@ impl<D> Broker<D> {
             .is_some_and(|call| call.flags & TF_ACCEPT_FDS != 0);
         let carried = match &descriptors {
             Some(sent) if self.has_room(to, size_of_parcel(&reply), false) => {
-                self.carry(replier, to, &reply, fds, sent.len())?
+                match self.carry(replier, to, &reply, fds, sent.len()) {
+                    Ok(carried) => carried,
+                    // Off the replier's stack already: its thread's end will not answer the call.
+                    Err(violation) => {
+                        self.fail(out, id, FromBroker::DeadReply);
+                        return Err(violation);
+                    }
+                }
             }
             _ => None,
         };
@@ -2569,8 +2587,7 @@ mod tests {
         assert_eq!(net.call(nine, handle, 7, &[0; 9]), []);
         assert_eq!(used(&net), (2072, 2048));
 
-        // A reply without objects takes room of its caller only as it comes: it has to fit, and
-        // once delivered it counts for nothing and is not returned.
+        // A reply without objects has to fit its caller, and once delivered holds no room.
         let tight = net.join_with(40, 1040, false, 4096);
         let asking = net.thread(tight);
         net.wait(hub);
@@ -2696,6 +2713,56 @@ mod tests {
         assert_eq!(out, []);
         assert_eq!(net.broker.nodes.len(), nodes);
         assert!(net.broker.calls.is_empty());
+    }
+
+    /// A reply whose descriptors do not match is a violation, and its caller is still answered.
+    #[test]
+    fn a_reply_with_descriptors_that_do_not_match_ends_its_call() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let client = net.join(30, 1030, false);
+        let caller = net.thread(client);
+        net.wait(hub);
+        let asked = net.call(caller, 0, 1, b"");
+        let call = frames_to(&asked, hub).pop().expect("a call");
+        net.send(hub, ToBroker::FreeBuffer(call.buffer()));
+        let empty = Parcel::default();
+        let reply = ToBroker::Reply(empty.outgoing(0, 0));
+        let mut out = Vec::new();
+        let taken = net.broker.thread_frame(hub, reply, vec![7], &mut out);
+        let mismatch = Violation::Descriptors {
+            objects: 0,
+            sent: 1,
+        };
+        assert_eq!(taken, Err(mismatch));
+        net.broker.check();
+        // The server closes a thread that broke the protocol.
+        net.broker.thread_closed(hub, &mut out);
+        let got = net.seen(out);
+        assert_eq!(frames_to(&got, caller).last(), Some(&Got::Dead), "{got:?}");
+        net.assert_at_rest();
+    }
+
+    /// A thread asked for whose connection was lost on its way is asked for again.
+    #[test]
+    fn a_thread_asked_for_that_was_lost_on_its_way_is_asked_for_again() {
+        let mut net = Net::default();
+        let (manager, first) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        let (mut out, allow) = (Vec::new(), ToBroker::SetMaxThreads(2));
+        assert_eq!(net.broker.process_frame(manager, allow, &mut out), Ok(None));
+        net.send(first, ToBroker::EnterLooper);
+        let asks = |net: &mut Net| {
+            net.wait(first);
+            let asked = net.call(caller, 0, 1, b"")[0].1.contains(&Got::Spawn);
+            net.reply(first, b"");
+            asked
+        };
+        assert!(asks(&mut net));
+        assert!(!asks(&mut net), "one request is out");
+        net.broker.thread_lost(manager);
+        assert!(asks(&mut net));
     }
 
     /// A looper given work that leaves nobody waiting is asked for a thread: one request at a time.

@@ -34,6 +34,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+use crate::socket::{peer_gone, strip};
+
 #[cfg(all(loom, test))]
 use loom::sync::{
     atomic::{AtomicBool, Ordering},
@@ -144,9 +146,22 @@ impl SendQueue {
             let with: Vec<BorrowedFd<'_>> = chunk.descriptors.iter().map(AsFd::as_fd).collect();
             let sent = write(&chunk.bytes[chunk.written..], &with);
             drop(with);
+            // Refused with nothing sent. Logged outside the lock: queuing never waits for a log.
+            let carried = !chunk.descriptors.is_empty();
+            let refused = matches!(&sent, Err(error) if carried && !peer_gone(error));
+            if let (true, Err(error)) = (refused, &sent) {
+                log::warn!("broker: a frame goes without its descriptors: {error}");
+            }
             out = self.lock();
             let sent = match sent {
                 Ok(sent) => sent,
+                // The frame goes without them and fails alone.
+                Err(_) if refused => {
+                    strip(&mut chunk.bytes);
+                    chunk.descriptors.clear();
+                    out.chunks.push_front(chunk);
+                    continue;
+                }
                 Err(error) => {
                     failed = Some(error);
                     alive = false;
@@ -201,7 +216,7 @@ impl Waker {
         }
     }
 
-    /// The woken thread's first step, before it reads the byte: a wake from here on rings again.
+    /// The woken thread's step once it has read the bytes: a wake from here on rings again.
     pub(super) fn heard(&self) {
         self.woken.swap(false, Ordering::SeqCst);
     }
@@ -309,6 +324,33 @@ mod tests {
         queue.lock().queue(vec![4], Vec::new());
         let failed = |_: &[u8], _: &[BorrowedFd<'_>]| Err(io::ErrorKind::BrokenPipe.into());
         assert!(!queue.flush(usize::MAX, failed).alive);
+    }
+
+    /// Descriptors the system refuses are left out and the frame marked; the connection stays.
+    #[test]
+    fn a_frame_whose_descriptors_are_refused_is_written_marked_without_them() {
+        let (_, theirs) = UnixStream::pair().expect("a pair");
+        let queue = SendQueue::new();
+        queue.lock().queue(vec![0; 9], vec![OwnedFd::from(theirs)]);
+        let written = RefCell::new(Vec::new());
+        let write = |bytes: &[u8], with: &[BorrowedFd<'_>]| {
+            if !with.is_empty() {
+                return Err(io::Error::from_raw_os_error(libc::ETOOMANYREFS));
+            }
+            written.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        };
+        let flushed = queue.flush(usize::MAX, write);
+        assert!(flushed.alive && flushed.failed.is_none());
+        let mut marked = vec![0; 9];
+        strip(&mut marked);
+        assert_eq!(*written.borrow(), marked);
+
+        // The peer's end is no refusal: the connection closes.
+        let (_, theirs) = UnixStream::pair().expect("a pair");
+        queue.lock().queue(vec![0; 9], vec![OwnedFd::from(theirs)]);
+        let gone = |_: &[u8], _: &[BorrowedFd<'_>]| Err(io::ErrorKind::BrokenPipe.into());
+        assert!(!queue.flush(usize::MAX, gone).alive);
     }
 }
 
@@ -504,7 +546,7 @@ mod loom_tests {
     #[test]
     fn loom_a_connection_given_and_one_closed_both_reach_their_reader() {
         let mut bounded = loom::model::Builder::new();
-        // Three unless `LOOM_MAX_PREEMPTIONS` sets one: three wakes and a loop are too many for all.
+        // Three unless `LOOM_MAX_PREEMPTIONS` sets one: three wakes and a loop are too many.
         bounded.preemption_bound.get_or_insert(3);
         bounded.check(|| {
             let wire = Wire::with_room(0);

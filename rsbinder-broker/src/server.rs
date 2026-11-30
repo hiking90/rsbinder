@@ -44,7 +44,7 @@
 //!
 //! * The broker and the table of connections are behind one lock. A thread
 //!   holds it while the broker takes the frames it read from one
-//!   connection, and never across a system call.
+//!   connection, and never across a system call that can wait.
 //! * Each connection is read by one I/O thread, the one it was given to
 //!   when it was made, so its frames reach the broker in the order they
 //!   were sent.
@@ -66,13 +66,15 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use rustix::io::Errno;
 
 use self::outbox::{Closed, Post, SendQueue};
 use self::wait::{Ready, Wait, Waiter};
 use crate::broker::ids::IdMap;
 use crate::broker::{Action, Broker, Peer, ProcessId, ThreadId, Violation};
-use crate::socket::{send, Frame, Inbox, StreamError};
+use crate::socket::{peer_gone, send, Frame, Inbox, StreamError};
 use crate::wire::{ToBroker, MAX_RECEIVE_LIMIT};
 
 /// The frames of one connection handled in one turn.
@@ -150,12 +152,13 @@ impl Link {
     }
 }
 
-/// An error that is the peer's end: its process or thread ended, the ordinary way it goes.
-fn peer_gone(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-    )
+/// The listener's rest when out of descriptors: ten tries a second, at most this on a connect.
+const LISTEN_REST: Duration = Duration::from_millis(100);
+
+/// An accept that failed for want of a descriptor or memory: it fails again until some is freed.
+fn short_of_descriptors(error: &io::Error) -> bool {
+    let short = [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM];
+    Errno::from_io_error(error).is_some_and(|errno| short.contains(&errno))
 }
 
 /// What the one lock guards: the broker, and the connections it may write to.
@@ -284,13 +287,23 @@ const LISTEN: usize = 1;
 pub struct Server {
     shared: Arc<Shared>,
     mailbox: Arc<Mailbox>,
+    /// What this thread sleeps on: `wakes`, `listener` and `mine`'s sockets; dropped before them.
+    waiter: Waiter,
     /// The end of the mailbox's socket that is read.
     wakes: UnixStream,
     listener: Option<UnixListener>,
+    /// The listener is out of `waiter` until then: the system had no descriptor for a connection.
+    resting: Option<Instant>,
+    /// The want of descriptors was logged, and no connection was accepted since.
+    short_logged: bool,
+    /// In tests, every accept finds the system out of descriptor numbers.
+    #[cfg(test)]
+    accept_short: bool,
+    /// In tests, how many times the listener was asked for a connection.
+    #[cfg(test)]
+    accept_tries: usize,
     /// The connections this thread reads.
     mine: IdMap<Key, Reader>,
-    /// What this thread sleeps on: `wakes`, `listener` and the sockets of `mine`.
-    waiter: Waiter,
     /// Which connection the waiter means by a number.
     tokens: IdMap<usize, Key>,
     /// The number the last connection got.
@@ -357,10 +370,16 @@ impl Server {
         Ok(Server {
             shared,
             mailbox,
+            waiter,
             wakes,
             listener: None,
+            resting: None,
+            short_logged: false,
+            #[cfg(test)]
+            accept_short: false,
+            #[cfg(test)]
+            accept_tries: 0,
             mine: IdMap::default(),
-            waiter,
             tokens: IdMap::default(),
             last_token: LISTEN,
             backlog: Vec::new(),
@@ -368,14 +387,26 @@ impl Server {
         })
     }
 
-    /// Accepts processes on `listener` from the next turn on.
+    /// Accepts processes on `listener` from the next turn on, in place of one given before.
     ///
     /// # Errors
     ///
-    /// The socket's, on being made not to wait, and the system's on taking it to wait on.
+    /// The socket's, on being made not to wait, and the system's on taking it to wait on. The
+    /// listener given before stays in either case, and is waited on from the next turn.
     pub fn listen(&mut self, listener: UnixListener) -> io::Result<()> {
         listener.set_nonblocking(true)?;
-        self.waiter.add(listener.as_fd(), LISTEN)?;
+        // One given before leaves the wait before it closes, unless it rests out of it.
+        let rested = self.resting.take();
+        if let (Some(old), None) = (&self.listener, rested) {
+            let _ = self.waiter.remove(old.as_fd(), LISTEN, false);
+        }
+        if let Err(error) = self.waiter.add(listener.as_fd(), LISTEN) {
+            // The one given before is kept, out of the wait: as one that rests, it is put back.
+            if self.listener.is_some() {
+                self.resting = Some(rested.unwrap_or_else(Instant::now));
+            }
+            return Err(error);
+        }
         self.listener = Some(listener);
         Ok(())
     }
@@ -404,11 +435,19 @@ impl Server {
     pub fn turn(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let mut work = Work::default();
         self.take_left(&mut work);
+        self.wake_listener();
         // Frames left over are handled without a wait, and before more is read of their connection.
         let timeout = if self.backlog.is_empty() {
             timeout
         } else {
             Some(Duration::ZERO)
+        };
+        let timeout = match self.resting {
+            Some(until) => {
+                let rest = until.saturating_duration_since(Instant::now());
+                Some(timeout.map_or(rest, |timeout| timeout.min(rest)))
+            }
+            None => timeout,
         };
         let mut ready = std::mem::take(&mut self.ready);
         ready.clear();
@@ -488,6 +527,10 @@ impl Server {
                         // Its descriptor may outlive this: another thread may still hold the link.
                         let _ = self.waiter.remove(fd, reader.token, reader.wants_room);
                     }
+                    // A connection that goes may give its descriptor back: the listener tries now.
+                    if let Some(until) = &mut self.resting {
+                        *until = Instant::now();
+                    }
                 }
                 Left::Stalled(key) => self.mind_room(key),
             }
@@ -512,16 +555,29 @@ impl Server {
         let Some(listener) = &self.listener else {
             return;
         };
-        // An error is nothing to accept now, or a system short of descriptors: the next turn tries.
-        loop {
-            let stream = match listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                Err(error) => {
-                    log::warn!("broker: cannot accept a connection: {error}");
-                    return;
+        // An error is nothing to accept now, or one the next turn tries again.
+        let short = loop {
+            #[cfg(test)]
+            let tried = {
+                self.accept_tries += 1;
+                if self.accept_short {
+                    Err(Errno::MFILE.into())
+                } else {
+                    listener.accept()
                 }
             };
+            #[cfg(not(test))]
+            let tried = listener.accept();
+            let stream = match tried {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
+                Err(error) if short_of_descriptors(&error) => break Some(error),
+                Err(error) => {
+                    log::warn!("broker: cannot accept a connection: {error}");
+                    break None;
+                }
+            };
+            self.short_logged = false;
             match (self.shared.credentials)(&stream) {
                 Ok(peer) => {
                     let mut state = self.shared.state();
@@ -530,6 +586,44 @@ impl Server {
                         .attach(&mut state, Key::Process(process), stream);
                 }
                 Err(error) => log::warn!("broker: refusing a connection: no credentials: {error}"),
+            }
+        };
+        if let Some(error) = short {
+            self.rest_listener(&error);
+        }
+    }
+
+    /// Takes the listener out of the wait: by level, its waiting connection ends every wait.
+    fn rest_listener(&mut self, error: &io::Error) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        if !self.short_logged {
+            log::warn!("broker: cannot accept a connection, trying again later: {error}");
+            self.short_logged = true;
+        }
+        match self.waiter.remove(listener.as_fd(), LISTEN, false) {
+            Ok(()) => self.resting = Some(Instant::now() + LISTEN_REST),
+            Err(error) => log::warn!("broker: cannot stop waiting on the listener: {error}"),
+        }
+    }
+
+    /// Puts a resting listener back in the wait once its rest is over.
+    fn wake_listener(&mut self) {
+        let (Some(until), Some(listener)) = (self.resting, &self.listener) else {
+            return;
+        };
+        if Instant::now() < until {
+            return;
+        }
+        match self.waiter.add(listener.as_fd(), LISTEN) {
+            Ok(()) => self.resting = None,
+            Err(error) => {
+                // `Polled::add` takes a descriptor: short of one is the rest already logged.
+                if !(short_of_descriptors(&error) && self.short_logged) {
+                    log::warn!("broker: cannot wait on the listener again: {error}");
+                }
+                self.resting = Some(Instant::now() + LISTEN_REST);
             }
         }
     }
@@ -575,11 +669,11 @@ impl Server {
         }
         reader.backlog = true;
         for _ in 0..FRAMES_A_TURN {
-            let (header, body, descriptors) = match reader.inbox.frame() {
+            let (header, body, descriptors, marked) = match reader.inbox.frame() {
                 Ok(Some(Frame::Whole(header, body, descriptors))) => {
-                    (header, body, Some(descriptors))
+                    (header, body, Some(descriptors), false)
                 }
-                Ok(Some(Frame::Lost(header, body))) => (header, body, None),
+                Ok(Some(Frame::Lost(header, body, marked))) => (header, body, None, marked),
                 Ok(None) => {
                     reader.backlog = false;
                     break;
@@ -599,17 +693,27 @@ impl Server {
                 }
             };
             let Some(mut descriptors) = descriptors else {
-                // This process had no numbers for the frame's descriptors: the frame fails alone.
+                // No numbers here for its descriptors, or its sender left them out: it fails alone.
+                let level = match marked {
+                    // Its sender's failure, which its sender logs; a peer may mark any frame.
+                    true => log::Level::Debug,
+                    false => log::Level::Warn,
+                };
                 let done = match (key, frame) {
                     (Key::Thread(thread), frame) => {
-                        log::warn!("broker: {key:?} lost a frame's descriptors: its call fails");
+                        log::log!(
+                            level,
+                            "broker: {key:?} sent a frame that came without its descriptors"
+                        );
                         state.broker.thread_frame_lost(thread, frame, &mut out)
                     }
                     // The thread's end went with them: the thread's wait for `ThreadOk` ends.
-                    (Key::Process(_), ToBroker::AddThread) => {
-                        log::warn!(
+                    (Key::Process(process), ToBroker::AddThread) => {
+                        log::log!(
+                            level,
                             "broker: {key:?} lost a thread's connection with its descriptor"
                         );
+                        state.broker.thread_lost(process);
                         Ok(())
                     }
                     (Key::Process(_), _) => Err(Violation::WrongConnection),
@@ -1191,6 +1295,32 @@ mod tests {
             .send(ToBroker::FreeBuffer(buffer), &[])
             .expect("sent");
         data
+    }
+
+    /// A system out of descriptors rests the listener, not a try each turn, and takes it after.
+    #[test]
+    fn a_listener_short_of_descriptors_rests_and_accepts_after() {
+        let path = std::env::temp_dir().join(format!("rsbinder-short-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut server = Server::new(peer_credentials).expect("a server");
+        server
+            .listen(UnixListener::bind(&path).expect("bound"))
+            .expect("listening");
+        server.accept_short = true;
+        let _waiting = UnixStream::connect(&path).expect("connected");
+        let started = Instant::now();
+        let turn = Some(Duration::from_millis(50));
+        while started.elapsed() < Duration::from_millis(300) {
+            server.turn(turn).expect("a turn");
+        }
+        assert!(server.accept_tries <= 10, "{} tries", server.accept_tries);
+        server.accept_short = false;
+        let started = Instant::now();
+        while server.connections() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never accepted");
+            server.turn(turn).expect("a turn");
+        }
+        std::fs::remove_file(&path).expect("removed");
     }
 
     /// Processes come and go on every I/O thread at once, and each is greeted: no wake is lost.
