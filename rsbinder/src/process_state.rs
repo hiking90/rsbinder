@@ -8,18 +8,18 @@
 //! # Receive mapping
 //!
 //! The mapping is `PROT_READ`, owned for the whole `ProcessState` lifetime,
-//! and the only access *through `MemoryMap::ptr`* is the single
-//! `munmap(ptr, size)` in `ProcessState::drop` — which is why `MemoryMap` is
-//! `Send + Sync`. The region is the kernel-delivered transaction-buffer area
+//! and `MemoryMap` keeps only its address, as an integer: the single
+//! `munmap(addr, size)` in `ProcessState::drop` is the one use of it as a
+//! pointer. The region is the kernel-delivered transaction-buffer area
 //! and *is* read as Rust data elsewhere (`thread_state` reads inbound
 //! `BR_TRANSACTION`/`BR_REPLY` buffers out of it), but that access goes
-//! through the kernel pointers in the transaction, not `ptr`, and is
+//! through the kernel pointers in the transaction, not `addr`, and is
 //! synchronized by the driver's buffer-lifetime protocol (a buffer stays
 //! valid until `BC_FREE_BUFFER`). The `secctx` of a `BR_TRANSACTION_SEC_CTX`
 //! is not read that way: the kernel does not tell the receiver how long it
 //! is, so `thread_state` copies it with `process_vm_readv` on its own pid,
 //! never with a load, no further than the end of `mapped_range` (which reads
-//! `ptr` only as an address). Because the mapping lives for the singleton's
+//! `addr` only as an address). Because the mapping lives for the singleton's
 //! whole lifetime (an init-race loser never serviced a transaction), no such
 //! read is outstanding at drop.
 //!
@@ -335,7 +335,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{self, Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -722,19 +722,15 @@ const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags =
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const RECEIVE_MAP_FLAGS: rustix::mm::MapFlags = rustix::mm::MapFlags::PRIVATE;
 
+/// The receive mapping; `addr` is 0 on a broker, which maps nothing ("Receive mapping").
 struct MemoryMap {
-    ptr: *mut c_void,
+    addr: usize,
     size: usize,
 }
-// SAFETY: only Drop's `munmap` goes through `ptr`; see module doc "Receive mapping".
-unsafe impl Sync for MemoryMap {}
-unsafe impl Send for MemoryMap {}
 
 pub struct ProcessState {
-    /// The ceiling last given to `BINDER_SET_MAX_THREADS`; written only under `max_threads_set`.
-    max_threads: AtomicU32,
-    /// Serializes `set_max_threads`, so the driver and `max_threads` agree after racing calls.
-    max_threads_set: Mutex<()>,
+    /// The ceiling last given to `BINDER_SET_MAX_THREADS`; held across the ioctl that sets it.
+    max_threads: Mutex<u32>,
     driver_name: PathBuf,
     driver: Arc<File>,
     mmap: MemoryMap,
@@ -867,7 +863,7 @@ impl ProcessState {
                 })?;
             // No mapping: `size` is what the broker holds for this process, the limit it stands for.
             let mmap = MemoryMap {
-                ptr: std::ptr::null_mut(),
+                addr: 0,
                 size: vm_size,
             };
             return Ok(Self::with_driver(
@@ -899,7 +895,7 @@ impl ProcessState {
         })?;
 
         let mmap = MemoryMap {
-            ptr: vm_start,
+            addr: vm_start as usize,
             size: vm_size,
         };
         Ok(Self::with_driver(
@@ -928,8 +924,7 @@ impl ProcessState {
         max_threads: u32,
     ) -> ProcessState {
         ProcessState {
-            max_threads: AtomicU32::new(max_threads),
-            max_threads_set: Mutex::new(()),
+            max_threads: Mutex::new(max_threads),
             driver_name,
             driver: driver.into(),
             mmap,
@@ -1133,10 +1128,7 @@ impl ProcessState {
             log::error!("The handshake with the broker failed: {e}");
             StatusCode::from(e)
         })?;
-        let mmap = MemoryMap {
-            ptr: std::ptr::null_mut(),
-            size,
-        };
+        let mmap = MemoryMap { addr: 0, size };
         let name = PathBuf::from("broker");
         let instance = Self::with_driver(name, driver, mmap, None, max_threads);
         Ok(cell.get_or_init(|| instance))
@@ -1929,7 +1921,10 @@ impl ProcessState {
     /// [`set_max_threads`](Self::set_max_threads) applied. `0` means the
     /// kernel never asks for a pooled thread. See [`init`](Self::init).
     pub fn max_threads(&self) -> u32 {
-        self.max_threads.load(Ordering::Acquire)
+        *self
+            .max_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Change the kernel thread-pool ceiling: `BINDER_SET_MAX_THREADS`
@@ -1954,12 +1949,9 @@ impl ProcessState {
     ///   force after the pool started.
     /// - The status of the failed `ioctl`; the ceiling is unchanged.
     pub fn set_max_threads(&self, max_threads: u32) -> Result<()> {
-        let _serial = self
-            .max_threads_set
-            .lock()
-            .expect("max_threads_set poisoned");
-        let in_force = self.max_threads();
-        if self.thread_pool_started() && max_threads < in_force {
+        // Read through this guard: `max_threads()` would lock it again on this thread.
+        let mut in_force = self.max_threads.lock().expect("max_threads poisoned");
+        if self.thread_pool_started() && max_threads < *in_force {
             log::error!(
                 "ProcessState::set_max_threads({max_threads}): the binder thread pool has \
                  started with a ceiling of {in_force} and cannot be shrunk"
@@ -1967,7 +1959,7 @@ impl ProcessState {
             return Err(StatusCode::InvalidOperation);
         }
         set_max_threads_ioctl(&self.driver, max_threads)?;
-        self.max_threads.store(max_threads, Ordering::Release);
+        *in_force = max_threads;
         Self::log_max_threads(max_threads);
         Ok(())
     }
@@ -1989,7 +1981,7 @@ impl ProcessState {
 
     /// Addresses of the receive mapping; bounds the `calling_sid` copy ("Receive mapping").
     pub(crate) fn mapped_range(&self) -> std::ops::Range<usize> {
-        let start = self.mmap.ptr as usize;
+        let start = self.mmap.addr;
         start..start + self.mmap.size
     }
 
@@ -2219,11 +2211,12 @@ pub(crate) fn selinux_available() -> bool {
 impl Drop for ProcessState {
     fn drop(self: &mut ProcessState) {
         // On a broker there is no mapping.
-        if self.mmap.ptr.is_null() {
+        if self.mmap.addr == 0 {
             return;
         }
+        let ptr = self.mmap.addr as *mut c_void;
         // SAFETY: `inner_init`'s own live mapping, unmapped once here; nothing outlives `self`.
-        if let Err(e) = unsafe { rustix::mm::munmap(self.mmap.ptr, self.mmap.size) } {
+        if let Err(e) = unsafe { rustix::mm::munmap(ptr, self.mmap.size) } {
             log::error!("ProcessState::drop: munmap failed: {e}");
         }
     }

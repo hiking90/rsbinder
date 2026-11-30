@@ -166,7 +166,9 @@ use rsbinder_broker::wire::{FromBroker, Incoming, Node, Offsets, Outgoing, ToBro
 use rsbinder_broker::wire::{NOTHING_TO_RETURN, REPLY_WANTS_COMPLETE, VERSION};
 use rustix::io::Errno;
 
+use crate::binder_object::bytes_at;
 use crate::sys::binder;
+use crate::transaction_data::TransactionData;
 use crate::StatusCode;
 
 /// `sizeof(struct flat_binder_object)`, and of `binder_fd_object`.
@@ -1164,30 +1166,19 @@ fn delivery(
     lent.lock()
         .expect("broker buffer lock poisoned")
         .insert(address, lending);
-    let data = binder::binder_transaction_data {
-        target: binder::binder_transaction_data__bindgen_ty_1 {
-            ptr: parcel.target.ptr,
-        },
-        cookie: parcel.target.cookie,
-        code: parcel.code,
-        flags: parcel.flags,
-        sender_pid: parcel.sender_pid,
-        sender_euid: parcel.sender_euid,
-        data_size: parcel.data.len() as _,
-        offsets_size: offsets.len() as _,
-        data: binder::binder_transaction_data__bindgen_ty_2 {
-            ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
-                buffer: address as _,
-                offsets: (address + offsets_at) as _,
-            },
-        },
-    };
+    let mut data = TransactionData::default();
+    data.set_target_ptr(parcel.target.ptr);
+    data.cookie = parcel.target.cookie;
+    data.code = parcel.code;
+    data.flags = parcel.flags;
+    data.sender_pid = parcel.sender_pid;
+    data.sender_euid = parcel.sender_euid;
+    data.data_size = parcel.data.len() as _;
+    data.offsets_size = offsets.len() as _;
+    data.buffer = address as _;
+    data.offsets = (address + offsets_at) as _;
     out.extend_from_slice(&command.to_ne_bytes());
-    let size = std::mem::size_of::<binder::binder_transaction_data>();
-    // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
-    out.extend_from_slice(unsafe {
-        std::slice::from_raw_parts((&raw const data).cast::<u8>(), size)
-    });
+    out.extend_from_slice(&data.to_bytes());
     Unread {
         address,
         descriptors,
@@ -1207,15 +1198,11 @@ unsafe fn transaction<'a>(
     reply: bool,
     out: &mut Vec<u8>,
 ) -> Result<(Vec<BorrowedFd<'a>>, bool, bool), Errno> {
-    let size = std::mem::size_of::<binder::binder_transaction_data>();
-    if argument.len() < size {
-        return Err(Errno::INVAL);
-    }
-    // SAFETY: `argument` holds `size` bytes, and every bit pattern is a value of the struct.
-    let described: binder::binder_transaction_data =
-        unsafe { std::ptr::read_unaligned(argument.as_ptr().cast()) };
-    // SAFETY: both arms of each union are plain integers of the size read.
-    let (handle, addresses) = unsafe { (described.target.handle, described.data.ptr) };
+    let bytes = argument
+        .first_chunk::<{ TransactionData::SIZE }>()
+        .ok_or(Errno::INVAL)?;
+    let described = TransactionData::from_bytes(bytes);
+    let handle = u32::from_ne_bytes(bytes_at(bytes, 0));
     let slice = |address: u64, len: u64| -> &[u8] {
         if len == 0 {
             return &[];
@@ -1223,9 +1210,9 @@ unsafe fn transaction<'a>(
         // SAFETY: the caller's contract: readable for `len` bytes while this call lasts.
         unsafe { std::slice::from_raw_parts(address as usize as *const u8, len as usize) }
     };
-    let data = slice(addresses.buffer, described.data_size);
+    let data = slice(described.buffer, described.data_size);
     // The offsets are host words in memory and little-endian in the frame.
-    let listed = slice(addresses.offsets, described.offsets_size);
+    let listed = slice(described.offsets, described.offsets_size);
     let listed: Vec<u8> = listed
         .chunks_exact(8)
         .flat_map(|word| u64::from_ne_bytes(*word.first_chunk().unwrap_or(&[0; 8])).to_le_bytes())
@@ -1398,28 +1385,11 @@ mod tests {
             failed: None,
         };
         let data = vec![0u8; rsbinder_broker::wire::MAX_BODY];
-        let described = binder::binder_transaction_data {
-            target: binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 },
-            cookie: 0,
-            code: 0,
-            flags: 0,
-            sender_pid: 0,
-            sender_euid: 0,
-            data_size: data.len() as _,
-            offsets_size: 0,
-            data: binder::binder_transaction_data__bindgen_ty_2 {
-                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
-                    buffer: data.as_ptr() as _,
-                    offsets: 0,
-                },
-            },
-        };
+        let mut described = TransactionData::default();
+        described.data_size = data.len() as _;
+        described.buffer = data.as_ptr() as _;
         let mut write = binder::BC_REPLY.to_ne_bytes().to_vec();
-        let size = std::mem::size_of::<binder::binder_transaction_data>();
-        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
-        write.extend_from_slice(unsafe {
-            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
-        });
+        write.extend_from_slice(&described.to_bytes());
         write.extend_from_slice(&increfs(3));
         let mut consumed = write.len();
         // SAFETY: the reply names `data`, readable for its size, and no descriptor.
@@ -1472,31 +1442,15 @@ mod tests {
         data.extend_from_slice(&u64::from(number).to_ne_bytes());
         data.extend_from_slice(&0u64.to_ne_bytes());
         let offsets = [0u64];
-        // All eight bytes of the union are written before its handle: none is read unset below.
-        let mut target = binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 };
-        target.handle = 1;
-        let described = binder::binder_transaction_data {
-            target,
-            cookie: 0,
-            code: 9,
-            flags: 0,
-            sender_pid: 0,
-            sender_euid: 0,
-            data_size: data.len() as _,
-            offsets_size: 8,
-            data: binder::binder_transaction_data__bindgen_ty_2 {
-                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
-                    buffer: data.as_ptr() as _,
-                    offsets: offsets.as_ptr() as _,
-                },
-            },
-        };
+        let mut described = TransactionData::default();
+        described.set_target_handle(1);
+        described.code = 9;
+        described.data_size = data.len() as _;
+        described.offsets_size = 8;
+        described.buffer = data.as_ptr() as _;
+        described.offsets = offsets.as_ptr() as _;
         let mut write = binder::BC_TRANSACTION.to_ne_bytes().to_vec();
-        let size = std::mem::size_of::<binder::binder_transaction_data>();
-        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
-        write.extend_from_slice(unsafe {
-            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
-        });
+        write.extend_from_slice(&described.to_bytes());
         write.extend_from_slice(&increfs(3));
         let mut consumed = write.len();
         // SAFETY: the data and offsets are readable; the number is only given to `sendmsg`.
@@ -1650,28 +1604,8 @@ mod tests {
 
     /// `BC_REPLY` with no data, as a write buffer.
     fn empty_reply() -> Vec<u8> {
-        let described = binder::binder_transaction_data {
-            target: binder::binder_transaction_data__bindgen_ty_1 { ptr: 0 },
-            cookie: 0,
-            code: 0,
-            flags: 0,
-            sender_pid: 0,
-            sender_euid: 0,
-            data_size: 0,
-            offsets_size: 0,
-            data: binder::binder_transaction_data__bindgen_ty_2 {
-                ptr: binder::binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
-                    buffer: 0,
-                    offsets: 0,
-                },
-            },
-        };
         let mut write = binder::BC_REPLY.to_ne_bytes().to_vec();
-        let size = std::mem::size_of::<binder::binder_transaction_data>();
-        // SAFETY: a `repr(C)` struct of integers with no padding, read as its bytes.
-        write.extend_from_slice(unsafe {
-            std::slice::from_raw_parts((&raw const described).cast::<u8>(), size)
-        });
+        write.extend_from_slice(&TransactionData::default().to_bytes());
         write
     }
 
@@ -2087,11 +2021,7 @@ mod tests {
             let more = Incoming { buffer, ..parcel };
             delivery(binder::BR_REPLY, more, Vec::new(), &lent, &mut Vec::new());
         }
-        // SAFETY: `out` is a command word and then a whole `binder_transaction_data`.
-        let described: binder::binder_transaction_data =
-            unsafe { std::ptr::read_unaligned(out[4..].as_ptr().cast()) };
-        // SAFETY: the union's arms are integers of one size.
-        let address = unsafe { described.data.ptr.buffer } as usize;
+        let address = TransactionData::from_bytes(&bytes_at(&out, 4)).buffer as usize;
         // SAFETY: lent and not yet freed: `lent` holds it for the read.
         let read = unsafe { std::slice::from_raw_parts(address as *const u8, data.len()) };
         assert_eq!(read, &data[..]);

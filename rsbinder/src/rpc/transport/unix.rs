@@ -890,8 +890,13 @@ fn peer_pid(fd: std::os::fd::RawFd) -> i32 {
 /// Peer pid via `LOCAL_PEERCRED`'s `cr_pid` (FreeBSD 13+, 0 before); `-1` (unavailable) on failure.
 #[cfg(target_os = "freebsd")]
 fn peer_pid(fd: std::os::fd::RawFd) -> i32 {
-    // SAFETY: `xucred` is integers and a pid union; all-zero is a value of it.
-    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut cred = libc::xucred {
+        cr_version: 0,
+        cr_uid: 0,
+        cr_ngroups: 0,
+        cr_groups: [0; 16],
+        cr_pid__c_anonymous_union: libc::__c_anonymous_cr_pid { cr_pid: 0 },
+    };
     let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
     // SAFETY: valid socket `fd`; `cred`/`len` are correctly-sized `LOCAL_PEERCRED` out-params.
     let rc = unsafe {
@@ -903,7 +908,7 @@ fn peer_pid(fd: std::os::fd::RawFd) -> i32 {
             &mut len,
         )
     };
-    // SAFETY: `cr_pid` is a `pid_t` in every state of the union, zeroed above.
+    // SAFETY: `cr_pid` is a `pid_t` in every state of the union, set to 0 above.
     let pid = unsafe { cred.cr_pid__c_anonymous_union.cr_pid };
     if rc == 0 && cred.cr_version == libc::XUCRED_VERSION && pid > 0 {
         pid
