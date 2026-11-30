@@ -1343,7 +1343,7 @@ mod tests {
     }
 
     /// Closes as the broker does, by shutdown: a child forked meanwhile holds a copy until `exec`.
-    fn close(stream: UnixStream) {
+    fn hang_up(stream: UnixStream) {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
@@ -1539,7 +1539,7 @@ mod tests {
         let mut inbox = Inbox::new();
         assert_eq!(next_frame(&mut inbox, &first).0, incref(1));
         assert_eq!(next_frame(&mut inbox, &first).0, enter);
-        close(first);
+        hang_up(first);
         ask.send(2).unwrap();
         let failed = (Err(Errno::PIPE), true, 1);
         assert_eq!(
@@ -1679,7 +1679,7 @@ mod tests {
             (did, word(4, &read)),
             (Ok(()), Some(binder::BR_TRANSACTION))
         );
-        close(first);
+        hang_up(first);
         ask.send((increfs(2), false)).unwrap();
         assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
 
@@ -1763,7 +1763,7 @@ mod tests {
         let first = accept(&mut control, &broker);
         assert_eq!(answer(), (Ok(()), Vec::new(), 0));
         // Closed with the thread's `RegisterLooper` unread, as a broker that cannot wait on it.
-        close(first);
+        hang_up(first);
         ask.send((increfs(2), false)).unwrap();
         assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
         ask.send((increfs(3), false)).unwrap();
