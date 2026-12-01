@@ -85,27 +85,48 @@
 //! thread breaks the protocol, when a write to it fails or when too much
 //! waits for it, and has let go of all of that by the time the thread sees
 //! the connection closed. So a connection is never replaced in the middle of
-//! a call. A write or a read that fails costs the thread its connection, and
-//! the `BINDER_WRITE_READ` fails with `EPIPE` (`DeadObject`), every command
-//! of it counted as consumed: those the broker did not read were for a
-//! thread it has let go of, and are not sent again. [`connections_lost`]
-//! counts it, and a wait for a reply that sees the count change ends with
+//! a call. It closes such a connection to writes only and reads it on to its
+//! end: of what the thread writes, before it sees the close and after, the
+//! commands that need a thread (a call, a reply, a looper's) were for the
+//! thread it has let go of and are dropped, and the rest are the process's,
+//! taken as on the process's connection: buffers returned, reference counts,
+//! death notifications and their answers. So a write goes through, each
+//! command of it taken once, and the thread sees the close at its next read.
+//! A read or a write that fails costs the thread its connection, and the
+//! `BINDER_WRITE_READ` fails with `EPIPE` (`DeadObject`), every command of
+//! it counted as consumed.
+//!
+//! A write fails where the broker could not read on and closed the
+//! connection whole: the bytes were no frame, its read failed, or the
+//! process's connection ended. Of the commands it did not read, those that
+//! need a thread are dropped, and when the write failed for the close, the
+//! process's go on the process's connection, as an ended thread's do; the
+//! broker reads no more of the thread's, so none of them overtakes a frame
+//! still to be read. A `BC_FREE_BUFFER` goes again whether the socket took
+//! it or not, since a buffer's number is never given twice and the broker
+//! passes over one it does not hold; any other goes only if the socket took
+//! none of it. Those the socket took and the broker had not read when it
+//! closed the connection are not applied: only an acknowledgment in the
+//! frames could tell which. A write that failed otherwise sends nothing
+//! again, as the broker may yet read what the socket took.
+//!
+//! Either way [`connections_lost`] counts the
+//! loss, and a wait for a reply that sees the count change ends with
 //! `DeadObject`, since the reply would come to a thread that is no more. The
 //! thread's next call makes a new connection, and on it a thread that had
 //! entered the pool says again that it is a looper, by the command it said
 //! it with: one the broker asked for (`BC_REGISTER_LOOPER`) is counted as
-//! started though the broker never read the first. Reference counts and
-//! `BC_FREE_BUFFER` sent on the lost connection that the broker had not read
-//! are not applied: only an acknowledgment in the frames could tell which.
+//! started though the broker never read the first.
 //!
 //! A read that was given commands and then found the stream past reading
 //! returns them as a read that succeeded, so that they are acted on like
-//! any others. Nothing is started on that connection after: the next
-//! `BINDER_WRITE_READ` that reads or holds a `BC_TRANSACTION` fails and
-//! loses the connection before any of it is written, so that no call is made
-//! whose reply could not be read and the broker is not asked for work. One
-//! that only answers for what was given (a reply, counts, buffers returned)
-//! is written.
+//! any others. Nothing is started on that connection after: of the next
+//! `BINDER_WRITE_READ` that reads or holds a `BC_TRANSACTION`, only the
+//! commands that need no thread are written, behind what went before them,
+//! and it fails and loses the connection, so that no call is made whose
+//! reply could not be read and the broker is not asked for work. One that
+//! only answers for what was given (a reply, counts, buffers returned) is
+//! written whole.
 //!
 //! What came on a connection goes with it. The commands the broker had sent
 //! on it that the thread had not acted on are dropped, those still in the
@@ -155,6 +176,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
@@ -188,27 +210,44 @@ impl Channel {
 
     /// Writes `bytes`, frames back to back, the descriptors with the first byte.
     fn write(&self, bytes: &[u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+        self.write_from(bytes, descriptors, &mut 0)
+    }
+
+    /// As [`write`](Self::write) from `sent`, which counts the bytes the socket takes.
+    fn write_from(
+        &self,
+        bytes: &[u8],
+        descriptors: &[BorrowedFd<'_>],
+        sent: &mut usize,
+    ) -> io::Result<()> {
         let mut with = descriptors;
-        let mut sent = 0;
-        while sent < bytes.len() {
-            sent += send(&self.stream, &bytes[sent..], with, true)?;
+        while *sent < bytes.len() {
+            *sent += send(&self.stream, &bytes[*sent..], with, true)?;
             with = &[];
         }
         Ok(())
     }
 
-    /// As [`write`](Self::write), the descriptors the system refuses left out and the frame marked.
-    fn write_frames(&self, frames: &mut [u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+    /// As [`write_from`](Self::write_from) from 0, the descriptors refused left out, frame marked.
+    fn write_frames(
+        &self,
+        frames: &mut [u8],
+        descriptors: &[BorrowedFd<'_>],
+        sent: &mut usize,
+    ) -> io::Result<()> {
         if descriptors.is_empty() {
-            return self.write(frames, &[]);
+            return self.write_from(frames, &[], sent);
         }
         match send(&self.stream, frames, descriptors, true) {
-            Ok(sent) => self.write(&frames[sent..], &[]),
+            Ok(first) => {
+                *sent = first;
+                self.write_from(frames, &[], sent)
+            }
             // Nothing went with them: `BINDER_TYPE_FD` of a number not open, or none to spare.
             Err(error) if !peer_gone(&error) => {
                 log::warn!("a transaction goes without its file descriptors and fails: {error}");
                 strip(frames);
-                self.write(frames, &[])
+                self.write_from(frames, &[], sent)
             }
             Err(error) => Err(error),
         }
@@ -312,7 +351,7 @@ impl Drop for Link {
     fn drop(&mut self) {
         // A clear the broker has done is done whatever read its command: the process's books.
         crate::ProcessState::owe_death_clears(&self.cleared);
-        let (Some(unread), Some(process)) = (self.unread.take(), home()) else {
+        let (Some(unread), Some(process)) = (self.unread.take(), active()) else {
             return;
         };
         // Each lock is let go before the next is taken; a poisoned one is passed over.
@@ -332,15 +371,6 @@ impl Drop for Link {
     }
 }
 
-/// The process a dropped link's delivery goes back to.
-fn home() -> Option<&'static BrokerProcess> {
-    #[cfg(test)]
-    if let Some(process) = tests::HOME.try_with(Cell::get).ok().flatten() {
-        return Some(process);
-    }
-    active()
-}
-
 /// Whether the read after `batch` sends a `Wait`: the module's rule for it.
 fn wait_is_due(link: &Link, batch: &Batch<'_>) -> bool {
     let in_hand = !link.pending.is_empty() || link.channel.inbox.ready();
@@ -354,6 +384,36 @@ struct Batch<'a> {
     descriptors: Vec<BorrowedFd<'a>>,
     /// A call that waits for its reply is among the frames made.
     called: bool,
+    /// Where in `frames` each that needs no thread is, and whether it is a `FreeBuffer`.
+    unthreaded: Vec<(Range<usize>, bool)>,
+    /// Only the commands that need no thread are made: the connection's read failed.
+    threadless: bool,
+    /// A write on the thread's connection failed; `true` if the broker had closed it.
+    lost: Option<bool>,
+}
+
+impl Batch<'_> {
+    /// Whether the commands that need a thread are dropped instead of made.
+    fn threadless(&self) -> bool {
+        self.threadless || self.lost.is_some()
+    }
+}
+
+/// `Some` for a command that needs no thread; `true` for one the broker takes twice as once.
+fn unthreaded(command: u32) -> Option<bool> {
+    match command {
+        binder::BC_FREE_BUFFER => Some(true),
+        binder::BC_INCREFS
+        | binder::BC_ACQUIRE
+        | binder::BC_RELEASE
+        | binder::BC_DECREFS
+        | binder::BC_INCREFS_DONE
+        | binder::BC_ACQUIRE_DONE
+        | binder::BC_REQUEST_DEATH_NOTIFICATION
+        | binder::BC_CLEAR_DEATH_NOTIFICATION
+        | binder::BC_DEAD_BINDER_DONE => Some(false),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -369,6 +429,30 @@ thread_local! {
 /// has nothing left to wait for.
 pub(crate) fn connections_lost() -> u64 {
     LOST.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Has the broker close this thread's connection, and returns once it has: a `Wait` ahead of
+/// the frames it sent, which it takes for a violation. For tests of what a lost connection does.
+///
+/// # Errors
+///
+/// `NotConnected` for a thread with no connection, else the socket's.
+#[doc(hidden)]
+pub fn __break_this_thread() -> io::Result<()> {
+    LINK.with(|slot| {
+        let slot = slot.borrow();
+        let link = slot.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let ahead = ToBroker::Wait { consumed: u64::MAX };
+        link.channel.write(&encoded(ahead)?, &[])?;
+        // A peek that reads nothing is the close; a frame the broker sent before it ends it too.
+        let flags = rustix::net::RecvFlags::PEEK;
+        loop {
+            match rustix::net::recv(&link.channel.stream, &mut [0u8; 1], flags) {
+                Err(Errno::INTR) => {}
+                peeked => return peeked.map(drop).map_err(io::Error::from),
+            }
+        }
+    })
 }
 
 /// Whether a `BC_TRANSACTION` is among the commands of `write`.
@@ -438,6 +522,10 @@ static ACTIVE: OnceLock<BrokerProcess> = OnceLock::new();
 
 /// The broker this process is on, if it is on one.
 pub(crate) fn active() -> Option<&'static BrokerProcess> {
+    #[cfg(test)]
+    if let Some(process) = tests::HOME.try_with(Cell::get).ok().flatten() {
+        return Some(process);
+    }
     ACTIVE.get()
 }
 
@@ -689,6 +777,10 @@ impl BrokerProcess {
             // Nothing is started on a connection whose read failed: it goes before a write.
             let failed = slot.as_ref().and_then(|link| link.failed);
             if let Some(error) = failed.filter(|_| !read.is_empty() || has_transaction(write)) {
+                if let Some(link) = &mut *slot {
+                    // SAFETY: the caller's contract.
+                    let _ = unsafe { self.send_threadless(link, write) };
+                }
                 bwr.write_consumed = write.len() as _;
                 lose(&mut slot);
                 return Err(read_failure(error));
@@ -780,17 +872,48 @@ impl BrokerProcess {
         done.and(sent)
     }
 
+    /// The commands of `write` that need no thread, on `link`, whose read failed.
+    ///
+    /// # Safety
+    ///
+    /// As [`write_read`](Self::write_read).
+    unsafe fn send_threadless(&self, link: &mut Link, write: &[u8]) -> Result<(), Errno> {
+        let mut batch = Batch {
+            threadless: true,
+            ..Batch::default()
+        };
+        let mut link = Some(link);
+        let mut consumed = write.len();
+        // SAFETY: the caller's contract.
+        let done = unsafe { self.frames_of(&mut link, write, &mut consumed, &mut batch) };
+        let sent = self.write_batch(link, &mut batch);
+        done.and(sent)
+    }
+
     /// Writes `batch` in one `sendmsg`, on the process's connection without a `link`; empties it.
     fn write_batch(&self, link: Option<&mut Link>, batch: &mut Batch<'_>) -> Result<(), Errno> {
         let (frames, with) = (&mut batch.frames, &batch.descriptors);
         let written = match link {
+            // Made after a write of the same call failed: none of it went on the connection.
+            Some(_) if batch.lost.is_some() => {
+                if batch.lost == Some(true) {
+                    self.send_unthreaded(frames, &batch.unthreaded, 0);
+                }
+                Err(Errno::PIPE)
+            }
             Some(link) => {
-                let written = link.channel.write_frames(frames, with);
+                let mut sent = 0;
+                let written = link.channel.write_frames(frames, with, &mut sent);
                 if let Err(error) = &written {
-                    if !peer_gone(error) {
+                    let gone = peer_gone(error);
+                    if gone {
+                        // The broker reads no more of it: a frame sent again overtakes none.
+                        self.send_unthreaded(frames, &batch.unthreaded, sent);
+                    } else {
                         log::warn!("a write to the broker failed, the thread's calls end: {error}");
                     }
-                    // What part of a frame went is not known: the stream is past use.
+                    batch.lost = Some(gone);
+                    // A frame may have gone in part: the stream is past use.
                     link.broken = true;
                 }
                 // The broker's thread went with the connection: the driver's `EPIPE`, `DeadObject`.
@@ -801,7 +924,28 @@ impl BrokerProcess {
         };
         batch.frames.clear();
         batch.descriptors.clear();
+        batch.unthreaded.clear();
         written
+    }
+
+    /// Sends the `unthreaded` frames the broker has not had on the process's connection.
+    fn send_unthreaded(&self, frames: &[u8], unthreaded: &[(Range<usize>, bool)], sent: usize) {
+        let mut again = Vec::new();
+        for (at, free) in unthreaded {
+            // A count the socket took part of may have been counted; a `FreeBuffer` twice is once.
+            if *free || at.start >= sent {
+                again.extend_from_slice(&frames[at.clone()]);
+            }
+        }
+        if again.is_empty() {
+            return;
+        }
+        // Best effort, as `Link::drop`'s: a process connection that fails is the process's end.
+        if let Err(error) = self.control().write(&again, &[]) {
+            log::warn!(
+                "the frames of a lost thread connection did not go on the process's: {error}"
+            );
+        }
     }
 
     /// Appends the frames of `write`'s commands to `batch`, written out first where one has fds.
@@ -838,6 +982,11 @@ impl BrokerProcess {
                     cookie: long(8)?,
                 })
             };
+            let kind = unthreaded(command);
+            let is_call = matches!(command, binder::BC_TRANSACTION | binder::BC_REPLY);
+            if is_call && batch.threadless() {
+                continue;
+            }
             let frame = match command {
                 binder::BC_TRANSACTION | binder::BC_REPLY => {
                     let reply = command == binder::BC_REPLY;
@@ -864,8 +1013,13 @@ impl BrokerProcess {
                             batch.called |= waits;
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
-                                self.write_batch(link.as_deref_mut(), batch)?;
-                                batch.descriptors = descriptors;
+                                let flushed = self.write_batch(link.as_deref_mut(), batch);
+                                // On a thread's connection, the rest is made as `lost` has it.
+                                match flushed {
+                                    Err(error) if link.is_none() => return Err(error),
+                                    Err(_) => continue,
+                                    Ok(()) => batch.descriptors = descriptors,
+                                }
                             }
                             batch.frames.extend_from_slice(&frame);
                             // A reply without objects: the broker sends nothing for it.
@@ -947,7 +1101,15 @@ impl BrokerProcess {
                     return Err(Errno::INVAL);
                 }
             };
+            // A looper's command still sets `LOOPER` above: a new connection says what it is.
+            if kind.is_none() && batch.threadless() {
+                continue;
+            }
+            let start = batch.frames.len();
             frame.encode(&mut batch.frames).map_err(|_| Errno::INVAL)?;
+            if let Some(free) = kind {
+                batch.unthreaded.push((start..batch.frames.len(), free));
+            }
         }
         Ok(())
     }
@@ -1542,10 +1704,12 @@ mod tests {
         hang_up(first);
         ask.send(2).unwrap();
         let failed = (Err(Errno::PIPE), true, 1);
+        assert_eq!(answer(), failed, "the call fails");
+        let again = next_frame(&mut control, &broker).0;
         assert_eq!(
-            answer(),
-            failed,
-            "the call fails, with nothing to send again"
+            again,
+            incref(2),
+            "its count goes on the process's connection"
         );
         ask.send(3).unwrap();
         let (_, descriptors) = next_frame(&mut control, &broker);
@@ -1560,6 +1724,118 @@ mod tests {
         assert_eq!(next_frame(&mut inbox, &fourth).0, incref(4));
         drop(ask);
         calling.join().unwrap();
+    }
+
+    /// What needs no thread goes on the process's connection, from before a call and after it.
+    #[test]
+    fn a_write_the_lost_connection_refuses_sends_what_needs_no_thread_on_the_process_connection() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let process = process(ours);
+        let address = 0x1000;
+        let lent = Lent {
+            buffer: 5,
+            _words: Vec::new(),
+        };
+        process.lent.lock().unwrap().insert(address, lent);
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        hang_up(theirs);
+        let mut link = Link {
+            channel: Channel::new(mine),
+            taken: 1,
+            pending: Vec::new(),
+            unread: None,
+            cleared: Vec::new(),
+            owed: 0,
+            broken: false,
+            failed: None,
+        };
+        let mut write = binder::BC_FREE_BUFFER.to_ne_bytes().to_vec();
+        write.extend_from_slice(&(address as u64).to_ne_bytes());
+        write.extend_from_slice(&binder::BC_REQUEST_DEATH_NOTIFICATION.to_ne_bytes());
+        write.extend_from_slice(&4u32.to_ne_bytes());
+        write.extend_from_slice(&9u64.to_ne_bytes());
+        write.extend_from_slice(&increfs(3));
+        // A call with a descriptor: the frames before it are written first, and that write fails.
+        let mut data = binder::BINDER_TYPE_FD.to_ne_bytes().to_vec();
+        data.extend_from_slice(&0u32.to_ne_bytes());
+        data.extend_from_slice(&(broker.as_raw_fd() as u64).to_ne_bytes());
+        data.extend_from_slice(&0u64.to_ne_bytes());
+        let offsets = [0u64];
+        let mut described = TransactionData::default();
+        described.set_target_handle(1);
+        described.data_size = data.len() as _;
+        described.offsets_size = 8;
+        described.buffer = data.as_ptr() as _;
+        described.offsets = offsets.as_ptr() as _;
+        write.extend_from_slice(&binder::BC_TRANSACTION.to_ne_bytes());
+        write.extend_from_slice(&described.to_bytes());
+        write.extend_from_slice(&binder::BC_RELEASE.to_ne_bytes());
+        write.extend_from_slice(&6u32.to_ne_bytes());
+        write.extend_from_slice(&binder::BC_ENTER_LOOPER.to_ne_bytes());
+        let mut consumed = write.len();
+        // SAFETY: the call's data and offsets are readable; its number is only given to `sendmsg`.
+        let sent = unsafe { process.send_commands(Some(&mut link), &write, true, &mut consumed) };
+        assert_eq!(sent, Err(Errno::PIPE));
+        assert_eq!(consumed, write.len());
+        assert!(link.broken);
+        let mut control = Inbox::new();
+        let expected = [
+            ToBroker::FreeBuffer(5),
+            ToBroker::RequestDeathNotification {
+                handle: 4,
+                cookie: 9,
+            },
+            ToBroker::IncRefs(3),
+            // After the call, which is dropped with the looper's command and the read's `Wait`.
+            ToBroker::Release(6),
+        ];
+        for frame in expected {
+            assert_eq!(next_frame(&mut control, &broker).0, frame_to(frame));
+        }
+        assert!(matches!(control.frame(), Ok(None)));
+        assert!(!control.fill(&broker, false).unwrap(), "nothing else");
+        let looper = LOOPER.with(Cell::get);
+        assert_eq!(
+            looper,
+            binder::BC_ENTER_LOOPER,
+            "a new connection says it is a looper"
+        );
+    }
+
+    /// Of a write the socket took part of, a count it took any of stays; a `FreeBuffer` goes.
+    #[test]
+    fn a_count_the_socket_took_part_of_is_not_sent_again_and_a_free_buffer_is() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let process = process(ours);
+        let mut frames = Vec::new();
+        let mut spans = Vec::new();
+        let made = [
+            (binder::BC_FREE_BUFFER, ToBroker::FreeBuffer(5)),
+            (binder::BC_INCREFS, ToBroker::IncRefs(1)),
+            (binder::BC_RELEASE, ToBroker::Release(2)),
+        ];
+        for (command, frame) in made {
+            let start = frames.len();
+            frame.encode(&mut frames).unwrap();
+            let free = unthreaded(command).expect("a command that needs no thread");
+            spans.push((start..frames.len(), free));
+        }
+        // The socket took the first two frames, and none of the third.
+        let sent = spans[2].0.start;
+        process.send_unthreaded(&frames, &spans, sent);
+        let mut control = Inbox::new();
+        let free = frame_to(ToBroker::FreeBuffer(5));
+        assert_eq!(next_frame(&mut control, &broker).0, free);
+        let release = frame_to(ToBroker::Release(2));
+        assert_eq!(next_frame(&mut control, &broker).0, release);
+        assert!(matches!(control.frame(), Ok(None)));
+        assert!(!control.fill(&broker, false).unwrap(), "nothing else");
     }
 
     /// What a `BINDER_WRITE_READ` came to, what it read, and the thread's lost connections.
@@ -1682,6 +1958,12 @@ mod tests {
         hang_up(first);
         ask.send((increfs(2), false)).unwrap();
         assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        let again = next_frame(&mut control, &broker).0;
+        assert_eq!(
+            again,
+            frame_to(ToBroker::IncRefs(2)),
+            "on the process's connection"
+        );
 
         // The reply makes a connection, on which nothing of it is sent.
         let mut write = empty_reply();
@@ -1766,6 +2048,12 @@ mod tests {
         hang_up(first);
         ask.send((increfs(2), false)).unwrap();
         assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        let again = next_frame(&mut control, &broker).0;
+        assert_eq!(
+            again,
+            frame_to(ToBroker::IncRefs(2)),
+            "on the process's connection"
+        );
         ask.send((increfs(3), false)).unwrap();
         let second = accept(&mut control, &broker);
         assert_eq!(answer(), (Ok(()), Vec::new(), 1));
@@ -1801,6 +2089,33 @@ mod tests {
     /// A read keeps the commands it was given before it failed; the next read loses the connection.
     #[test]
     fn a_read_that_fails_after_commands_gives_them_and_the_next_call_fails() {
+        let mut last = increfs(3);
+        last.extend_from_slice(&binder::BC_ENTER_LOOPER.to_ne_bytes());
+        after_a_read_that_failed(last, true, false);
+    }
+
+    /// After such a read, a write that holds a call loses the connection though it reads nothing.
+    #[test]
+    fn a_call_that_does_not_read_after_a_read_that_failed_loses_the_connection() {
+        after_a_read_that_failed(counted_call(), false, false);
+    }
+
+    /// Such a write on a connection the broker has closed sends its count on the process's.
+    #[test]
+    fn a_call_after_a_read_that_failed_on_a_closed_connection_sends_its_count_on_the_process() {
+        after_a_read_that_failed(counted_call(), false, true);
+    }
+
+    /// `BC_INCREFS` of 3, then a `BC_TRANSACTION` of nothing.
+    fn counted_call() -> Vec<u8> {
+        let mut call = increfs(3);
+        call.extend_from_slice(&binder::BC_TRANSACTION.to_ne_bytes());
+        call.extend_from_slice(&TransactionData::default().to_bytes());
+        call
+    }
+
+    /// A read that fails after a command, counts, then `last`, the connection `closed` or not.
+    fn after_a_read_that_failed(last: Vec<u8>, reads: bool, closed: bool) {
         let (ours, broker) = UnixStream::pair().unwrap();
         broker
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1827,11 +2142,9 @@ mod tests {
         let mut given = binder::BR_NOOP.to_ne_bytes().to_vec();
         with_node(binder::BR_INCREFS, node, &mut given);
         assert_eq!(read, given);
-        // Counts go on the connection; a call that reads loses it with nothing of it written.
+        // Counts go on the connection; `last` loses it.
         ask.send((increfs(2), false)).unwrap();
         assert_eq!(answer(), (Ok(()), Vec::new(), 0));
-        ask.send((increfs(3), true)).unwrap();
-        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
         let mut inbox = Inbox::new();
         let mut written = Vec::new();
         while written.len() < 3 {
@@ -1843,9 +2156,59 @@ mod tests {
             ToBroker::IncRefs(2),
         ];
         assert_eq!(written, commands.map(frame_to));
-        // Of the call that read, nothing was written: no `Wait` asked the broker for work.
+        let incref = frame_to(ToBroker::IncRefs(3));
+        if closed {
+            hang_up(first);
+            ask.send((last, reads)).unwrap();
+            assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+            assert_eq!(next_frame(&mut control, &broker).0, incref);
+            return;
+        }
+        ask.send((last, reads)).unwrap();
+        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        // Of `last`, its count alone, behind what went before: no `Wait`, no call.
+        assert_eq!(next_frame(&mut inbox, &first).0, incref);
         assert!(matches!(inbox.frame(), Ok(None)));
         assert!(matches!(inbox.fill(&first, true), Err(StreamError::Closed)));
+    }
+
+    /// A connection closed to writes takes the write whole, nothing is sent again; the read fails.
+    #[test]
+    fn a_connection_closed_to_writes_takes_the_write_and_the_read_after_fails() {
+        let (ours, broker) = UnixStream::pair().unwrap();
+        broker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (ask, answered) = caller(process(ours));
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut control = Inbox::new();
+        ask.send((increfs(1), false)).unwrap();
+        let first = accept(&mut control, &broker);
+        assert_eq!(answer(), (Ok(()), Vec::new(), 0));
+        first.shutdown(std::net::Shutdown::Write).unwrap();
+        ask.send((counted_call(), true)).unwrap();
+        assert_eq!(answer(), (Err(Errno::PIPE), Vec::new(), 1));
+        // All of it on the thread's connection, the call too: the broker reads it to its end.
+        let mut inbox = Inbox::new();
+        assert_eq!(
+            next_frame(&mut inbox, &first).0,
+            frame_to(ToBroker::IncRefs(1))
+        );
+        assert_eq!(
+            next_frame(&mut inbox, &first).0,
+            frame_to(ToBroker::IncRefs(3))
+        );
+        let (call, _) = next_frame(&mut inbox, &first);
+        let (head, body) = call.split_at(rsbinder_broker::wire::HEADER_LEN);
+        let header = rsbinder_broker::wire::Header::decode(head.try_into().unwrap()).unwrap();
+        let call = ToBroker::decode(header, body).unwrap();
+        assert!(matches!(call, ToBroker::Transaction(_)), "{call:?}");
+        assert!(matches!(inbox.fill(&first, true), Err(StreamError::Closed)));
+        assert!(matches!(control.frame(), Ok(None)));
+        assert!(
+            !control.fill(&broker, false).unwrap(),
+            "nothing on the process's"
+        );
     }
 
     /// A walk of the commands finds a transaction behind others, and none in a buffer cut short.
@@ -1859,7 +2222,7 @@ mod tests {
     }
 
     thread_local! {
-        /// The process [`home`] gives a link dropped on this thread.
+        /// The broker [`active`] gives on this thread: its calls and its dropped links go there.
         pub(super) static HOME: Cell<Option<&'static BrokerProcess>> = const { Cell::new(None) };
     }
 
@@ -1996,6 +2359,74 @@ mod tests {
         ProcessState::finish_owed_death_clears();
         let cleared = ProcessState::death_clears_in_flight(HANDLE);
         assert_eq!((owed, cleared), (1, 0), "the clear's done is recorded");
+    }
+
+    /// A flush that loses its link under the death lock leaves the link's clear-done for after it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(binder)]
+    fn a_flush_under_the_death_lock_that_loses_its_connection_leaves_its_clear_done_owed() {
+        use crate::ProcessState;
+        ProcessState::init_default().expect("init_default");
+        const CLEARED: u32 = 0x7fff_ff0a;
+        const LINKED: u32 = 0x7fff_ff0b;
+        let (ours, _broker) = UnixStream::pair().unwrap();
+        let process: &'static BrokerProcess = Box::leak(Box::new(process(ours)));
+        let (done, ended) = mpsc::channel();
+        // A thread of its own: one that took the death lock again would never end.
+        std::thread::spawn(move || {
+            HOME.with(|home| home.set(Some(process)));
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let cookie = u64::from(CLEARED);
+            let mut pending = Vec::new();
+            with_word(
+                binder::BR_CLEAR_DEATH_NOTIFICATION_DONE,
+                cookie,
+                &mut pending,
+            );
+            let link = Link {
+                channel: Channel::new(mine),
+                taken: 1,
+                pending,
+                unread: None,
+                cleared: vec![cookie],
+                owed: 0,
+                broken: false,
+                failed: None,
+            };
+            LINK.with(|slot| *slot.borrow_mut() = Some(link));
+            ProcessState::finish_owed_death_clears();
+            ProcessState::note_death_clear(CLEARED);
+            // The broker's end is gone: the request's write fails, and the link drops in the lock.
+            hang_up(theirs);
+            let linked = ProcessState::as_self().link_death(LINKED, 1);
+            let owed = ProcessState::death_clears_in_flight(CLEARED);
+            ProcessState::finish_owed_death_clears();
+            let cleared = ProcessState::death_clears_in_flight(CLEARED);
+            let _ = done.send((linked, connections_lost(), owed, cleared));
+            HOME.with(|home| home.set(None));
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(10));
+        let (linked, lost, owed, cleared) =
+            ended.expect("the link's drop ran a clear-done in the lock");
+        // The write is counted as consumed, as the module says: the request is taken as sent.
+        assert_eq!(linked, Ok(()));
+        assert_eq!(lost, 1, "the connection was lost in the flush");
+        assert_eq!(
+            (owed, cleared),
+            (1, 0),
+            "the clear-done runs after the lock"
+        );
+    }
+
+    /// A big-endian host is refused a broker: a frame's objects are little-endian (module doc).
+    #[test]
+    #[cfg(target_endian = "big")]
+    fn a_big_endian_host_is_refused_a_broker() {
+        let (ours, _broker) = UnixStream::pair().unwrap();
+        let refused = adopt(ours, 0, 4096).err().and_then(|e| e.raw_os_error());
+        assert_eq!(refused, Some(Errno::NOSYS.raw_os_error()));
+        assert!(active().is_none(), "nothing was set up");
     }
 
     /// A delivery's memory is read at the address it gave after its lending was moved (Miri).

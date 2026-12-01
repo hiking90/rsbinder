@@ -2394,6 +2394,22 @@ pub(crate) fn ping_binder(handle: u32) -> Result<()> {
     Ok(())
 }
 
+/// A looper's turns in a row that failed with its broker connection lost; an `Ok` one ends the row.
+#[derive(Default)]
+struct Losses(u32);
+
+impl Losses {
+    /// Counts a turn: `true` if it failed with a lost connection to make again, not to leave on.
+    fn retry(&mut self, done: &Result<()>, lost: bool) -> bool {
+        match (done, lost) {
+            (Ok(()), _) => self.0 = 0,
+            (Err(_), true) => self.0 += 1,
+            (Err(_), false) => {}
+        }
+        done.is_err() && lost && self.0 < 2
+    }
+}
+
 pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
     THREAD_STATE.with(|thread_state| -> Result<()> {
         log::debug!(
@@ -2431,7 +2447,7 @@ pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
 
         let result;
         let mut seen = connections_lost();
-        let mut losses = 0;
+        let mut losses = Losses::default();
 
         loop {
             if thread_state.borrow_mut().is_process_pending_derefs() {
@@ -2440,16 +2456,11 @@ pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
             let done = get_and_execute_command();
             let lost = connections_lost() != seen;
             seen = connections_lost();
-            // Turns in a row that failed with a connection lost: an `Ok` one ends the row.
-            match (&done, lost) {
-                (Ok(()), _) => losses = 0,
-                (Err(_), true) => losses += 1,
-                (Err(_), false) => {}
-            }
+            let retry = losses.retry(&done, lost);
             if let Err(e) = done {
                 match e {
                     // On a broker: the next read makes a connection, on which it is a looper again.
-                    _ if lost && losses < 2 => {
+                    _ if retry => {
                         log::warn!("the thread's connection to the broker was lost: {e}");
                     }
                     StatusCode::TimedOut if !is_main => {
@@ -3088,6 +3099,25 @@ mod tests {
     //!   `a_sid_copy_crosses_pages_and_keeps_to_its_bound` pins the bound and the SELinux gate.
 
     use super::*;
+
+    /// A looper makes its connection again after one loss, leaves after two in a row.
+    #[test]
+    fn a_looper_retries_a_lost_connection_once_in_a_row() {
+        let (ok, failed) = (Ok(()), Err(StatusCode::DeadObject));
+        let mut losses = Losses::default();
+        assert!(losses.retry(&failed, true));
+        assert!(!losses.retry(&failed, true), "a second loss in a row");
+
+        let mut losses = Losses::default();
+        assert!(losses.retry(&failed, true));
+        assert!(!losses.retry(&ok, false));
+        assert!(
+            losses.retry(&failed, true),
+            "a turn that went through ended the row"
+        );
+        assert!(!losses.retry(&failed, false), "no connection was lost");
+        assert!(!losses.retry(&failed, true));
+    }
 
     /// Accessors read the RPC context, restore and nest with the guard, and fail closed.
     #[cfg(feature = "rpc")]
