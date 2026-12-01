@@ -39,7 +39,8 @@
 //! the process's commands goes with the thread, and none is taken twice: a
 //! write to the connection goes through, and the thread sees the close at
 //! its next read. One whose bytes are no frame or whose read fails cannot be
-//! read on, and is closed whole; so is a thread's whose process ended.
+//! read on, and is closed whole; so is every connection of a process's
+//! threads, read on or not, when the process's own connection ends.
 //!
 //! A process's connection comes from a listening socket
 //! ([`listen`](Server::listen)) or is handed over ([`adopt`](Server::adopt)),
@@ -77,7 +78,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
@@ -190,6 +191,8 @@ fn short_of_descriptors(error: &io::Error) -> bool {
 struct State {
     broker: Broker<OwnedFd>,
     links: IdMap<Key, Arc<Link>>,
+    /// Thread connections read to their end, by process: closed whole when the process ends.
+    draining: IdMap<ProcessId, Vec<Weak<Link>>>,
     /// One for each I/O thread.
     mailboxes: Vec<Arc<Mailbox>>,
 }
@@ -220,8 +223,22 @@ impl State {
         // Nothing more is written to it: what waits, descriptors and all, goes now.
         link.out.lock().discard();
         let _ = link.stream.shutdown(Shutdown::Write);
+        let draining = self.draining.entry(process).or_default();
+        // One whose reader let go of it is gone: only those still read are kept.
+        draining.retain(|other| other.strong_count() > 0);
+        draining.push(Arc::downgrade(&link));
         link.owner.leave(Left::Drain(key));
         Some(link)
+    }
+
+    /// Closes whole the connections of `process`'s threads still read to their end.
+    fn end_drains(&mut self, process: ProcessId) {
+        for link in self.draining.remove(&process).into_iter().flatten() {
+            if let Some(link) = link.upgrade() {
+                // Its reader comes to the end at its next read, and lets go of it.
+                let _ = link.stream.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -367,6 +384,7 @@ impl Server {
         let state = State {
             broker: Broker::new(),
             links: IdMap::default(),
+            draining: IdMap::default(),
             mailboxes: Vec::new(),
         };
         let shared = Arc::new(Shared {
@@ -846,7 +864,10 @@ impl Server {
             }
             let mut out = Vec::new();
             match key {
-                Key::Process(process) => state.broker.process_closed(process, &mut out),
+                Key::Process(process) => {
+                    state.end_drains(process);
+                    state.broker.process_closed(process, &mut out);
+                }
                 Key::Thread(thread) => state.broker.thread_closed(thread, &mut out),
             }
             self.shared.queue(&mut state, out, &mut work);
@@ -1424,6 +1445,59 @@ mod tests {
         }
         server.turn(Some(Duration::from_millis(5))).expect("a turn");
         assert!(!wants_room(&server));
+    }
+
+    /// A thread's connection still read to its end is closed whole when its process's ends.
+    #[test]
+    fn a_drained_thread_is_let_go_of_with_its_process() {
+        let (running, served) = Served::start();
+        let Served {
+            manager: _manager,
+            caller,
+            _client: client,
+        } = served;
+        let ahead = ToBroker::Wait { consumed: u64::MAX };
+        let draining = |server: &Server| -> usize {
+            let state = server.shared.state();
+            state.draining.values().map(Vec::len).sum()
+        };
+        let read_out = |server: &mut Server, more: usize| {
+            let started = Instant::now();
+            while server.mine.len() != server.connections() + more {
+                assert!(started.elapsed() < Duration::from_secs(5), "still read");
+                server.turn(Some(Duration::from_millis(5))).expect("a turn");
+            }
+        };
+
+        // One drained to its end before the next is drained: the list keeps only the next.
+        let other = client.thread();
+        let before = running.connections();
+        other.send(ahead, &[]).expect("sent");
+        eventually("the thread was let go of", || {
+            running.connections() == before - 1
+        });
+        drop(other);
+        let mut server = running.stop();
+        read_out(&mut server, 0);
+        let running = Running::start(server);
+
+        // The caller breaks the protocol, then neither writes nor closes: it is read to no end.
+        caller.send(ahead, &[]).expect("sent");
+        eventually("the thread was let go of", || {
+            running.connections() == before - 2
+        });
+        let server = running.stop();
+        assert_eq!(draining(&server), 1);
+        let running = Running::start(server);
+
+        drop(client);
+        eventually("the process was let go of", || {
+            running.connections() == before - 3
+        });
+        let mut server = running.stop();
+        read_out(&mut server, 0);
+        assert_eq!(draining(&server), 0);
+        drop(caller);
     }
 
     /// A process that connects to the listening socket is who the system says it is.
