@@ -687,6 +687,32 @@ impl<D> Broker<D> {
         }
     }
 
+    /// The process a thread is of, while the broker has the thread.
+    pub fn process_of(&self, thread: ThreadId) -> Option<ProcessId> {
+        self.threads.get(&thread).map(|state| state.process)
+    }
+
+    /// A frame that came on a thread's connection after the broker let go of the thread
+    /// ([`thread_closed`](Self::thread_closed)), as the owner of the sockets reads that
+    /// connection to its end. One that needs no thread (a buffer returned, a reference count, a
+    /// death notification or its answer) is taken as the process's, as on the process's
+    /// connection; any other was for the thread and is dropped, its descriptors with it.
+    ///
+    /// Returns `false` once the process is gone: nothing more on the connection is anyone's.
+    pub fn orphan_frame(
+        &mut self,
+        process: ProcessId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action<D>>,
+    ) -> bool {
+        if !self.processes.contains_key(&process) {
+            return false;
+        }
+        self.on_either(out, process, None, frame);
+        self.settle(out);
+        true
+    }
+
     /// A thread's connection closed: the driver's `BINDER_THREAD_EXIT`.
     pub fn thread_closed(&mut self, thread: ThreadId, out: &mut Vec<Action<D>>) {
         if let Some(process) = self.threads.get(&thread).map(|state| state.process) {

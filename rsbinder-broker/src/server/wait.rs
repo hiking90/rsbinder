@@ -106,6 +106,14 @@ mod epoll {
         set: OwnedFd,
     }
 
+    #[cfg(test)]
+    impl Epoll {
+        /// The set's own descriptor, which epoll refuses to wait on.
+        pub(in super::super) fn set(&self) -> BorrowedFd<'_> {
+            std::os::fd::AsFd::as_fd(&self.set)
+        }
+    }
+
     impl Wait for Epoll {
         fn new() -> io::Result<Self> {
             let set = epoll::create(CreateFlags::CLOEXEC)?;

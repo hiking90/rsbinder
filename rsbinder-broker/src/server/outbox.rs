@@ -82,6 +82,13 @@ impl Outbox {
             descriptors,
         });
     }
+
+    /// Drops what waits in the queue, descriptors and all; a chunk a thread has out stays its own.
+    pub(super) fn discard(&mut self) {
+        for chunk in self.chunks.drain(..) {
+            self.queued -= chunk.bytes.len() - chunk.written;
+        }
+    }
 }
 
 /// What a [`SendQueue::flush`] came to.
@@ -277,6 +284,7 @@ impl Closed {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::io::Read;
     use std::os::unix::net::UnixStream;
 
     #[test]
@@ -324,6 +332,45 @@ mod tests {
         queue.lock().queue(vec![4], Vec::new());
         let failed = |_: &[u8], _: &[BorrowedFd<'_>]| Err(io::ErrorKind::BrokenPipe.into());
         assert!(!queue.flush(usize::MAX, failed).alive);
+    }
+
+    /// A discard drops what waits, part-written or with descriptors, not a chunk out for writing.
+    #[test]
+    fn a_discard_drops_what_waits_and_not_what_is_being_written() {
+        let (mut ours, theirs) = UnixStream::pair().expect("a pair");
+        let queue = SendQueue::new();
+        queue.lock().queue(vec![1, 2, 3], Vec::new());
+        queue.lock().queue(vec![4], vec![OwnedFd::from(theirs)]);
+        let room = Cell::new(1);
+        let write = |_: &[u8], _: &[BorrowedFd<'_>]| {
+            let taken = room.get();
+            room.set(0);
+            Ok(taken)
+        };
+        assert!(queue.flush(usize::MAX, write).alive);
+        assert_eq!(queue.lock().queued, 3, "one byte of the first chunk went");
+        queue.lock().discard();
+        assert_eq!(queue.lock().queued, 0);
+        assert!(queue.lock().chunks.is_empty());
+        let mut byte = [0];
+        assert_eq!(
+            ours.read(&mut byte).expect("a read"),
+            0,
+            "the descriptor went too"
+        );
+
+        queue.lock().queue(vec![5, 6], Vec::new());
+        queue.lock().queue(vec![7], vec![OwnedFd::from(ours)]);
+        let written = RefCell::new(Vec::new());
+        let write = |bytes: &[u8], _: &[BorrowedFd<'_>]| {
+            queue.lock().discard();
+            written.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        };
+        let flushed = queue.flush(usize::MAX, write);
+        assert!(flushed.alive && !queue.is_blocked());
+        assert_eq!(*written.borrow(), [5, 6]);
+        assert_eq!(queue.lock().queued, 0);
     }
 
     /// Descriptors the system refuses are left out and the frame marked; the connection stays.

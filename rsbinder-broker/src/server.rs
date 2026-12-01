@@ -29,6 +29,18 @@
 //! the protocol is closed and reported to the broker as the end of its
 //! thread or process.
 //!
+//! A thread's connection that breaks the protocol, whose write fails or
+//! whose queue passes the limit is closed to writes only. Its queue is
+//! dropped, the broker lets go of the thread at once, and the connection is
+//! read on to its end ([`Broker::orphan_frame`]): of what the thread sent,
+//! before it saw the close and after, a buffer returned, a reference count
+//! or a death notification is its process's, as on the process's
+//! connection, and the rest was for the thread and is dropped. So none of
+//! the process's commands goes with the thread, and none is taken twice: a
+//! write to the connection goes through, and the thread sees the close at
+//! its next read. One whose bytes are no frame or whose read fails cannot be
+//! read on, and is closed whole; so is a thread's whose process ended.
+//!
 //! A process's connection comes from a listening socket
 //! ([`listen`](Server::listen)) or is handed over ([`adopt`](Server::adopt)),
 //! which is how the process the broker runs in connects, and the only way
@@ -65,7 +77,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
@@ -102,8 +114,19 @@ enum Left {
     Given(Key, Arc<Link>),
     /// It is off the table: to be let go of.
     Closed(Key),
+    /// It is off the table and closed to writes: to read to its end, room no longer waited for.
+    Drain(Key),
     /// Its socket had no room for what was queued: to wait for room.
     Stalled(Key),
+}
+
+/// How a connection that is not kept ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Closed, as nothing more can or need be read of it.
+    Close,
+    /// A thread's is drained ([`State::drain_link`]); a process's is closed.
+    Drain,
 }
 
 /// What other threads leave for one I/O thread, and how they wake it.
@@ -129,6 +152,8 @@ struct Link {
     closed: Closed,
     /// The I/O thread that reads it.
     owner: Arc<Mailbox>,
+    /// Set with `closed` under the broker's lock: read to its end, its frames this process's.
+    drains: OnceLock<ProcessId>,
 }
 
 impl Link {
@@ -179,6 +204,25 @@ impl State {
         link.owner.leave(Left::Closed(key));
         Some(link)
     }
+
+    /// As `drop_link` for the thread `key`, its socket closed to writes only: read on to its end.
+    fn drain_link(&mut self, key: Key) -> Option<Arc<Link>> {
+        let process = match key {
+            Key::Thread(thread) => self.broker.process_of(thread),
+            Key::Process(_) => None,
+        };
+        let Some(process) = process else {
+            return self.drop_link(key);
+        };
+        let link = self.links.remove(&key)?;
+        let _ = link.drains.set(process);
+        link.closed.set();
+        // Nothing more is written to it: what waits, descriptors and all, goes now.
+        link.out.lock().discard();
+        let _ = link.stream.shutdown(Shutdown::Write);
+        link.owner.leave(Left::Drain(key));
+        Some(link)
+    }
 }
 
 struct Shared {
@@ -205,6 +249,7 @@ impl Shared {
             out: SendQueue::new(),
             closed: Closed::new(),
             owner: Arc::clone(&owner),
+            drains: OnceLock::new(),
         });
         state.links.insert(key, Arc::clone(&link));
         owner.leave(Left::Given(key, link));
@@ -251,8 +296,8 @@ impl Shared {
 struct Work {
     /// Connections with something queued, to be written once each.
     touched: Vec<(Key, Arc<Link>)>,
-    /// Connections to close and report to the broker.
-    ended: Vec<Key>,
+    /// Connections to close or drain and report to the broker, and drained ones at their end.
+    ended: Vec<(Key, Ending)>,
 }
 
 impl Work {
@@ -475,8 +520,8 @@ impl Server {
         }
         self.ready = ready;
         for (key, readable) in due {
-            if !self.read(key, readable, &mut work) {
-                work.ended.push(key);
+            if let Some(end) = self.read(key, readable, &mut work) {
+                work.ended.push((key, end));
             } else if self.mine.get(&key).is_some_and(|reader| reader.backlog) {
                 self.backlog.push(key);
             }
@@ -495,7 +540,7 @@ impl Server {
                     // One the system will not wait on is never read: it is closed instead.
                     if let Err(error) = self.waiter.add(link.stream.as_fd(), token) {
                         log::warn!("broker: closing {key:?}: cannot wait on it: {error}");
-                        work.ended.push(key);
+                        work.ended.push((key, Ending::Close));
                         continue;
                     }
                     self.tokens.insert(token, key);
@@ -511,21 +556,32 @@ impl Server {
                         },
                     );
                 }
-                Left::Closed(key) => {
-                    if let Some(reader) = self.mine.remove(&key) {
-                        self.tokens.remove(&reader.token);
-                        self.backlog.retain(|other| *other != key);
-                        let fd = reader.link.stream.as_fd();
-                        // Its descriptor may outlive this: another thread may still hold the link.
-                        let _ = self.waiter.remove(fd, reader.token, reader.wants_room);
+                Left::Closed(key) => self.let_go(key),
+                Left::Drain(key) => {
+                    // What was read of it before is handed on in the next turn, as its process's.
+                    if self.mine.contains_key(&key) && !self.backlog.contains(&key) {
+                        self.backlog.push(key);
                     }
-                    // A connection that goes may give its descriptor back: the listener tries now.
-                    if let Some(until) = &mut self.resting {
-                        *until = Instant::now();
-                    }
+                    self.mind_room(key);
                 }
                 Left::Stalled(key) => self.mind_room(key),
             }
+        }
+    }
+
+    /// Stops reading `key` and closes its socket; the descriptor goes with the last hold on it.
+    fn let_go(&mut self, key: Key) {
+        if let Some(reader) = self.mine.remove(&key) {
+            self.tokens.remove(&reader.token);
+            self.backlog.retain(|other| *other != key);
+            let fd = reader.link.stream.as_fd();
+            // Its descriptor may outlive this: another thread may still hold the link.
+            let _ = self.waiter.remove(fd, reader.token, reader.wants_room);
+            let _ = reader.link.stream.shutdown(Shutdown::Both);
+        }
+        // A connection that goes may give its descriptor back: the listener tries now.
+        if let Some(until) = &mut self.resting {
+            *until = Instant::now();
         }
     }
 
@@ -534,7 +590,7 @@ impl Server {
         let Some(reader) = self.mine.get_mut(&key) else {
             return;
         };
-        let wants = reader.link.out.is_blocked();
+        let wants = !reader.link.closed.get() && reader.link.out.is_blocked();
         if wants != reader.wants_room {
             let fd = reader.link.stream.as_fd();
             if self.waiter.writable(fd, reader.token, wants).is_ok() {
@@ -620,10 +676,10 @@ impl Server {
         }
     }
 
-    /// Reads `key` once if `readable` and hands on a turn's worth of frames; `false` is to close.
-    fn read(&mut self, key: Key, readable: bool, work: &mut Work) -> bool {
+    /// Reads `key` once if `readable` and hands on a turn's worth of frames; `Some` if it ends.
+    fn read(&mut self, key: Key, readable: bool, work: &mut Work) -> Option<Ending> {
         let Some(reader) = self.mine.get_mut(&key) else {
-            return false;
+            return Some(Ending::Close);
         };
         let read = readable && !reader.backlog;
         #[cfg(test)]
@@ -640,24 +696,25 @@ impl Server {
                 // A process or thread that ended: the ordinary way a connection goes.
                 Err(StreamError::Closed) => {
                     log::debug!("broker: {key:?} closed its connection");
-                    return false;
+                    return Some(Ending::Close);
                 }
                 Err(StreamError::Io(error)) if peer_gone(&error) => {
                     log::debug!("broker: {key:?} is gone: {error}");
-                    return false;
+                    return Some(Ending::Close);
                 }
                 Err(error) => {
                     log::warn!("broker: closing {key:?}: read failed: {error}");
-                    return false;
+                    return Some(Ending::Close);
                 }
             }
         }
         let mut out = Vec::new();
-        let mut alive = true;
+        let mut end = None;
         let mut state = self.shared.state();
+        let drains = reader.link.drains.get().copied();
         // Closed by another thread since the wait: the broker has been told.
-        if reader.link.closed.get() {
-            return true;
+        if reader.link.closed.get() && drains.is_none() {
+            return None;
         }
         reader.backlog = true;
         for _ in 0..FRAMES_A_TURN {
@@ -672,7 +729,7 @@ impl Server {
                 }
                 Err(error) => {
                     log::warn!("broker: closing {key:?}: {error}");
-                    alive = false;
+                    end = Some(Ending::Close);
                     break;
                 }
             };
@@ -680,10 +737,18 @@ impl Server {
                 Ok(frame) => frame,
                 Err(error) => {
                     log::warn!("broker: closing {key:?}: a frame it cannot decode: {error}");
-                    alive = false;
+                    end = Some(Ending::Close);
                     break;
                 }
             };
+            if let Some(process) = drains {
+                if !state.broker.orphan_frame(process, frame, &mut out) {
+                    log::debug!("broker: closing {key:?}: its process is gone");
+                    end = Some(Ending::Close);
+                    break;
+                }
+                continue;
+            }
             let Some(mut descriptors) = descriptors else {
                 // No numbers here for its descriptors, or its sender left them out: it fails alone.
                 let level = match marked {
@@ -712,7 +777,7 @@ impl Server {
                 };
                 if let Err(violation) = done {
                     log::warn!("broker: closing {key:?}: {violation}");
-                    alive = false;
+                    end = Some(Ending::Drain);
                     break;
                 }
                 continue;
@@ -738,20 +803,15 @@ impl Server {
                     .thread_frame(thread, frame, descriptors, &mut out)
                     .map_err(|violation| violation.to_string()),
             };
-            alive = match done {
-                Ok(()) => true,
-                Err(why) => {
-                    log::warn!("broker: closing {key:?}: {why}");
-                    false
-                }
-            };
-            if !alive {
+            if let Err(why) = done {
+                log::warn!("broker: closing {key:?}: {why}");
+                end = Some(Ending::Drain);
                 break;
             }
         }
         // Under the lock the frames were taken under: the queues get the broker's order.
         self.shared.queue(&mut state, out, work);
-        alive
+        end
     }
 
     /// Writes what was queued and closes what ended, until neither leaves anything.
@@ -759,16 +819,29 @@ impl Server {
         loop {
             for (key, link) in std::mem::take(&mut work.touched) {
                 if !link.closed.get() && !link.flush(key, &self.mailbox) {
-                    work.ended.push(key);
+                    work.ended.push((key, Ending::Drain));
                 }
                 // For one this thread reads: room is waited for while its queue is blocked.
                 self.mind_room(key);
             }
-            let Some(key) = work.ended.pop() else {
+            let Some((key, end)) = work.ended.pop() else {
                 return;
             };
             let mut state = self.shared.state();
-            if state.drop_link(key).is_none() {
+            let link = match end {
+                Ending::Close => state.drop_link(key),
+                Ending::Drain => state.drain_link(key),
+            };
+            if link.is_none() {
+                // Off the table already. One this thread drained has ended: nobody else lets go.
+                let drained = self
+                    .mine
+                    .get(&key)
+                    .and_then(|reader| reader.link.drains.get());
+                if end == Ending::Close && drained.is_some() {
+                    drop(state);
+                    self.let_go(key);
+                }
                 continue;
             }
             let mut out = Vec::new();
@@ -1132,6 +1205,227 @@ mod tests {
         assert_eq!(running.stop().connections(), 5);
     }
 
+    /// How many parcels the broker holds for the context manager's process.
+    fn parcels_held(manager: &mut End) -> usize {
+        manager.send(ToBroker::State, &[]).expect("sent");
+        manager.next(|frame, _| {
+            let FromBroker::State { text, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            let text = std::str::from_utf8(text).expect("text");
+            let line = text.lines().find(|line| line.contains(" manager:"));
+            let held = line.and_then(|line| line.split("parcels held ").nth(1));
+            let held = held.and_then(|held| held.split(',').next());
+            held.expect("parcels held").parse().expect("a count")
+        })
+    }
+
+    /// Waits up to five seconds for `done`.
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A manager with a client, and what makes the manager's threads take the client's calls.
+    struct Served {
+        manager: End,
+        caller: End,
+        /// The client's process: its connection closing would close the caller's.
+        _client: End,
+    }
+
+    impl Served {
+        fn start() -> (Running, Self) {
+            let (mut server, mut manager, _) = with_manager(nobody);
+            let (mine, theirs) = UnixStream::pair().expect("a pair");
+            server.adopt(theirs, Peer { pid: 42, euid: 0 }, false);
+            let mut client = End::new(mine);
+            let running = Running::start(server);
+            manager.hello(true);
+            client.hello(false);
+            let caller = client.thread();
+            let _client = client;
+            let served = Served {
+                manager,
+                caller,
+                _client,
+            };
+            (running, served)
+        }
+
+        /// A new thread of the manager's, given a call from the client: its parcel's number.
+        fn take(&mut self, code: u32) -> (End, u64) {
+            let mut serving = self.manager.thread();
+            serving
+                .send(ToBroker::Wait { consumed: 1 }, &[])
+                .expect("sent");
+            let call = Outgoing {
+                handle: 0,
+                code,
+                flags: 0,
+                data: b"",
+                offsets: Offsets::EMPTY,
+                fd_count: 0,
+            };
+            self.caller
+                .send(ToBroker::Transaction(call), &[])
+                .expect("sent");
+            let buffer = serving.next(|frame, _| match frame {
+                FromBroker::Transaction(call) if call.code == code => call.buffer,
+                other => panic!("{other:?}"),
+            });
+            (serving, buffer)
+        }
+
+        /// The caller's call went with the thread that had it.
+        fn ended(&mut self) {
+            let caller = &mut self.caller;
+            caller.next(|frame, _| assert_eq!(frame, FromBroker::TransactionComplete));
+            caller.next(|frame, _| assert_eq!(frame, FromBroker::DeadReply));
+        }
+    }
+
+    /// A thread that breaks the protocol is drained: its process's frames, behind it or after.
+    #[test]
+    fn a_thread_that_breaks_the_protocol_has_its_process_frames_taken_to_the_end() {
+        let (running, mut served) = Served::start();
+        let ahead = ToBroker::Wait { consumed: u64::MAX };
+
+        // Behind the violation, in the same write.
+        let (mut first, buffer) = served.take(5);
+        let mut frames = Vec::new();
+        ahead.encode(&mut frames).expect("a frame");
+        ToBroker::FreeBuffer(buffer)
+            .encode(&mut frames)
+            .expect("a frame");
+        first.stream.write_all(&frames).expect("written");
+        assert!(matches!(
+            first.inbox.fill(&first.stream, true),
+            Err(StreamError::Closed)
+        ));
+        served.ended();
+        eventually("the parcel went back", || {
+            parcels_held(&mut served.manager) == 0
+        });
+
+        // After the close, as a thread that has not read since writes.
+        let (mut second, buffer) = served.take(6);
+        second.send(ahead, &[]).expect("sent");
+        assert!(matches!(
+            second.inbox.fill(&second.stream, true),
+            Err(StreamError::Closed)
+        ));
+        served.ended();
+        let mut frames = Vec::new();
+        ToBroker::FreeBuffer(buffer)
+            .encode(&mut frames)
+            .expect("a frame");
+        let call = Outgoing {
+            handle: 0,
+            code: 7,
+            flags: 0,
+            data: b"",
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        ToBroker::Transaction(call)
+            .encode(&mut frames)
+            .expect("a frame");
+        second.stream.write_all(&frames).expect("taken");
+        eventually("the parcel went back", || {
+            parcels_held(&mut served.manager) == 0
+        });
+        // The call needed the thread: the next thread is given the caller's, not it.
+        let (_third, _) = served.take(8);
+
+        // Each drained connection is let go of once its thread closes it.
+        drop((first, second));
+        let mut server = running.stop();
+        let started = Instant::now();
+        while server.mine.len() != server.connections() {
+            assert!(started.elapsed() < Duration::from_secs(5), "still read");
+            server.turn(Some(Duration::from_millis(5))).expect("a turn");
+        }
+    }
+
+    /// A thread the broker cannot write to is drained too: what it writes after is its process's.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn a_thread_whose_write_fails_has_its_process_frames_taken_after() {
+        let (running, mut served) = Served::start();
+        let (serving, buffer) = served.take(5);
+        let before = running.connections();
+        // Linux fails a write to a socket whose peer reads no more (`EPIPE`).
+        serving.stream.shutdown(Shutdown::Read).expect("shut down");
+        let nobody = Outgoing {
+            handle: 99,
+            code: 1,
+            flags: 0,
+            data: b"",
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        // Refused at once, to the thread.
+        serving
+            .send(ToBroker::Transaction(nobody), &[])
+            .expect("sent");
+        eventually("the thread was let go of", || {
+            running.connections() == before - 1
+        });
+        served.ended();
+        serving
+            .send(ToBroker::FreeBuffer(buffer), &[])
+            .expect("taken");
+        eventually("the parcel went back", || {
+            parcels_held(&mut served.manager) == 0
+        });
+        running.stop();
+    }
+
+    /// A drained thread's reader stops waiting for room its queue, discarded, no longer wants.
+    #[test]
+    fn a_drained_thread_waits_for_no_room() {
+        let (running, served) = Served::start();
+        let serving = served.manager.thread();
+        serving
+            .send(ToBroker::Wait { consumed: 1 }, &[])
+            .expect("sent");
+        // More than any socket takes: the thread reads none of it.
+        let data = vec![0; 768 * 1024];
+        let call = Outgoing {
+            handle: 0,
+            code: 5,
+            flags: 0,
+            data: &data,
+            offsets: Offsets::EMPTY,
+            fd_count: 0,
+        };
+        served
+            .caller
+            .send(ToBroker::Transaction(call), &[])
+            .expect("sent");
+        let mut server = running.stop();
+        let wants_room = |server: &Server| server.mine.values().any(|reader| reader.wants_room);
+        let started = Instant::now();
+        while !wants_room(&server) {
+            assert!(started.elapsed() < Duration::from_secs(5), "no stall");
+            server.turn(Some(Duration::from_millis(5))).expect("a turn");
+        }
+        let before = server.connections();
+        serving
+            .send(ToBroker::Wait { consumed: u64::MAX }, &[])
+            .expect("sent");
+        while server.connections() == before {
+            assert!(started.elapsed() < Duration::from_secs(5), "not drained");
+            server.turn(Some(Duration::from_millis(5))).expect("a turn");
+        }
+        server.turn(Some(Duration::from_millis(5))).expect("a turn");
+        assert!(!wants_room(&server));
+    }
+
     /// A process that connects to the listening socket is who the system says it is.
     #[test]
     fn a_listening_socket_takes_processes_with_their_credentials() {
@@ -1311,6 +1605,38 @@ mod tests {
         while server.connections() == 0 {
             assert!(started.elapsed() < Duration::from_secs(5), "never accepted");
             server.turn(turn).expect("a turn");
+        }
+        std::fs::remove_file(&path).expect("removed");
+    }
+
+    /// A listener the system will not wait on is refused, and the one before it is waited on again.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn a_listener_the_system_will_not_wait_on_leaves_the_one_before_listening() {
+        let path = std::env::temp_dir().join(format!("rsbinder-relisten-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut server = Server::new(peer_credentials).expect("a server");
+        server
+            .listen(UnixListener::bind(&path).expect("bound"))
+            .expect("listening");
+        // The wait's own set: epoll refuses to wait on itself (`EINVAL`).
+        let own = server
+            .waiter
+            .set()
+            .try_clone_to_owned()
+            .expect("a duplicate");
+        let refused = server
+            .listen(UnixListener::from(own))
+            .map_err(|e| e.raw_os_error());
+        assert_eq!(refused, Err(Some(rustix::io::Errno::INVAL.raw_os_error())));
+        let _waiting = UnixStream::connect(&path).expect("connected");
+        let started = Instant::now();
+        while server.connections() == 0 {
+            let waited = started.elapsed() < Duration::from_secs(5);
+            assert!(waited, "the listener before was not waited on again");
+            server
+                .turn(Some(Duration::from_millis(50)))
+                .expect("a turn");
         }
         std::fs::remove_file(&path).expect("removed");
     }
