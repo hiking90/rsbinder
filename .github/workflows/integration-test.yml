@@ -767,6 +767,17 @@ jobs:
             | sh -s -- -y --profile minimal
           . "$HOME/.cargo/env"
           rustc --version
+          # The release profile's settings (the workspace changes none) on the dev profile, as
+          # the scripts run target/debug/: an unoptimized build in this VM cannot keep up with
+          # the topic fleet's 1 MB records at 10 Hz, and a subscriber that falls behind never
+          # waits, so it never answers the controller's `stats`.
+          cat > "$HOME/ci.env" <<'EOF'
+          . "$HOME/.cargo/env"
+          export CARGO_INCREMENTAL=0 RUST_BACKTRACE=1
+          export CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_DEV_DEBUG=0
+          export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false
+          export CARGO_PROFILE_DEV_CODEGEN_UNITS=16
+          EOF
           mkdir -p "$HOME/src"
           rsync -a --delete --exclude target ./ "$HOME/src/"
           # The broker's socket (DEFAULT_BROKER_PATH); the hub runs as this user.
@@ -776,27 +787,24 @@ jobs:
       - name: Broker unit tests and the three-process test
         shell: cpa.sh {0}
         run: |
-          . "$HOME/.cargo/env"
+          . "$HOME/ci.env"
           cd "$HOME/src"
-          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
           cargo test -p rsbinder-broker --all-features
           cargo test -p rsbinder --features broker --test broker_end_to_end
 
       - name: Broker suite, one I/O thread
         shell: cpa.sh {0}
         run: |
-          . "$HOME/.cargo/env"
+          . "$HOME/ci.env"
           cd "$HOME/src"
-          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
           BROKER_THREADS=1 LOG_DIR=target/broker-suite-1 bash scripts/run_broker_suite.sh
 
       - name: Broker suite, four I/O threads
         # Wakes between I/O threads are a path one thread never takes.
         shell: cpa.sh {0}
         run: |
-          . "$HOME/.cargo/env"
+          . "$HOME/ci.env"
           cd "$HOME/src"
-          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
           BROKER_THREADS=4 LOG_DIR=target/broker-suite-4 bash scripts/run_broker_suite.sh
 
       - name: Collect the suite logs
@@ -805,6 +813,8 @@ jobs:
         run: |
           mkdir -p freebsd-logs
           cp -R "$HOME"/src/target/broker-suite-* freebsd-logs/ 2>/dev/null || true
+          # A failed fleet run keeps its directory: each node's events and the controller's log.
+          cp -R "$HOME"/src/target/tmp/topic-fleet freebsd-logs/ 2>/dev/null || true
 
       - name: Upload logs on failure
         if: failure()
