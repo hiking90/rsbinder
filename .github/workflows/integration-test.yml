@@ -1,7 +1,8 @@
 name: Integration Test
 
 # Combined Linux + Android + macOS RPC integration test suite — manual
-# trigger only. A fourth job runs the topic fleet on the arm64 Linux runner.
+# trigger only. A fourth job runs the topic fleet on the arm64 Linux runner,
+# a fifth the broker suite in a FreeBSD VM.
 #
 # All jobs are cost-sensitive (the Linux binder job builds the workspace
 # and loops cargo test against a live rsb_hub; the Android matrix boots
@@ -10,7 +11,7 @@ name: Integration Test
 # push/pull_request — the maintainer dispatches the workflow when
 # integration coverage is wanted (e.g. before cutting a release, or to
 # validate a fix that touches binder/IPC/RPC paths). A single dispatch
-# runs all four in parallel, which is the "one request runs all tests"
+# runs all five in parallel, which is the "one request runs all tests"
 # entry point.
 #
 # Scope split with `build.yml`:
@@ -51,6 +52,11 @@ on:
         type: boolean
       run_macos:
         description: 'Run the macOS RPC integration test'
+        required: false
+        default: true
+        type: boolean
+      run_freebsd:
+        description: 'Run the broker suite in a FreeBSD VM'
         required: false
         default: true
         type: boolean
@@ -691,6 +697,121 @@ jobs:
           path: |
             rsb_hub.log
             artifacts/
+          if-no-files-found: ignore
+
+  # --------------------------------------------------------------------------
+  # FreeBSD broker suite — the driver-backed suites on the user-space broker
+  # (plan 21), shared memory, FMQ and topics included (plan 22), on a system
+  # with no binder driver
+  # --------------------------------------------------------------------------
+  # There is no FreeBSD runner: cross-platform-actions boots a FreeBSD VM under
+  # the Linux runner's KVM, and every step with `shell: cpa.sh {0}` runs in it,
+  # as its `runner` user (passwordless sudo). The action chosen over others for
+  # `cpa.sh --reboot`: its image is the plain 15.1-RELEASE, whose kernel lacks
+  # the fix of FreeBSD-SA-26:57.unix, and the tests that lower the descriptor
+  # limit (broker_end_to_end, rsbinder-topic two_process) would spin that kernel
+  # with no way to kill the test. The job updates the system and reboots first.
+  #
+  # Each step syncs the checkout to the VM before it runs and back after, so
+  # the build lives in a copy of the tree in the VM's home (~/src): a target/
+  # inside the checkout would be copied back to the runner after every step.
+  freebsd-broker-test:
+    name: FreeBSD Broker Suite
+    if: github.actor == github.repository_owner && github.event.inputs.run_freebsd != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start the FreeBSD VM
+        uses: cross-platform-actions/action@v1.8.0
+        with:
+          operating_system: freebsd
+          version: '15.1'
+          cpu_count: 4
+          memory: 12G
+          shell: bash
+
+      - name: Apply the FreeBSD security updates
+        shell: cpa.sh {0}
+        run: |
+          uname -a
+          # `fetch` finding nothing makes `install` fail; the kernel check after the reboot is
+          # what decides.
+          sudo env PAGER=cat freebsd-update --not-running-from-cron fetch install || true
+
+      - name: Reboot into the updated kernel
+        run: cpa.sh --reboot
+
+      - name: Check the kernel has the fix of FreeBSD-SA-26:57.unix
+        shell: cpa.sh {0}
+        run: |
+          kernel=$(uname -r)
+          echo "running $kernel"
+          case "$kernel" in
+            15.1-RELEASE-p*) [ "${kernel##*-p}" -ge 3 ] ;;
+            *) false ;;
+          esac || {
+            echo "::error::$kernel lacks the fix of FreeBSD-SA-26:57.unix (15.1-RELEASE-p3)"
+            exit 1
+          }
+
+      - name: Install Rust and copy the tree
+        shell: cpa.sh {0}
+        run: |
+          [ -f Cargo.toml ] && [ -d rsbinder-broker ] || {
+            echo "::error::the step does not start in the checkout: $(pwd)"
+            exit 1
+          }
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal
+          . "$HOME/.cargo/env"
+          rustc --version
+          mkdir -p "$HOME/src"
+          rsync -a --delete --exclude target ./ "$HOME/src/"
+          # The broker's socket (DEFAULT_BROKER_PATH); the hub runs as this user.
+          sudo install -d -o "$(id -un)" /var/run/rsbinder
+          df -h "$HOME"
+
+      - name: Broker unit tests and the three-process test
+        shell: cpa.sh {0}
+        run: |
+          . "$HOME/.cargo/env"
+          cd "$HOME/src"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
+          cargo test -p rsbinder-broker --all-features
+          cargo test -p rsbinder --features broker --test broker_end_to_end
+
+      - name: Broker suite, one I/O thread
+        shell: cpa.sh {0}
+        run: |
+          . "$HOME/.cargo/env"
+          cd "$HOME/src"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
+          BROKER_THREADS=1 LOG_DIR=target/broker-suite-1 bash scripts/run_broker_suite.sh
+
+      - name: Broker suite, four I/O threads
+        # Wakes between I/O threads are a path one thread never takes.
+        shell: cpa.sh {0}
+        run: |
+          . "$HOME/.cargo/env"
+          cd "$HOME/src"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
+          BROKER_THREADS=4 LOG_DIR=target/broker-suite-4 bash scripts/run_broker_suite.sh
+
+      - name: Collect the suite logs
+        if: always()
+        shell: cpa.sh {0}
+        run: |
+          mkdir -p freebsd-logs
+          cp -R "$HOME"/src/target/broker-suite-* freebsd-logs/ 2>/dev/null || true
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: freebsd-broker-logs-${{ github.run_attempt }}
+          path: freebsd-logs/
           if-no-files-found: ignore
 
   # --------------------------------------------------------------------------
