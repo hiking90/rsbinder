@@ -74,7 +74,8 @@ impl TransactionData {
         binder_uintptr_t::from_ne_bytes(self.target)
     }
 
-    #[cfg(test)]
+    /// `target.ptr`: the local node an incoming transaction is for.
+    #[cfg(any(test, feature = "broker"))]
     pub(crate) fn set_target_ptr(&mut self, ptr: binder_uintptr_t) {
         self.target = ptr.to_ne_bytes();
     }

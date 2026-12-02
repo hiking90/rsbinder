@@ -1929,19 +1929,19 @@ fn report(level: log::Level, message: std::fmt::Arguments<'_>) {
 const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGTERM, libc::SIGINT];
 
 fn handled_signal_set() -> std::io::Result<libc::sigset_t> {
-    // SAFETY: `sigemptyset` initializes the set before any other use; pointers are to a live local.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut set) != 0 {
+    // SAFETY: `sigset_t` is plain data; `sigemptyset` initializes it before any other use.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a live local.
+    if unsafe { libc::sigemptyset(&mut set) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for signo in HANDLED_SIGNALS {
+        // SAFETY: `set` is a live local, initialized above.
+        if unsafe { libc::sigaddset(&mut set, signo) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        for signo in HANDLED_SIGNALS {
-            if libc::sigaddset(&mut set, signo) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(set)
     }
+    Ok(set)
 }
 
 /// Must run before any spawn: threads inherit the mask, making `sigwait` the sole consumer.
@@ -2212,7 +2212,7 @@ fn requested_socket(
 
 /// Starts the broker on `listener` and makes this process a process of it.
 #[cfg(feature = "broker")]
-fn serve_socket(listener: std::os::unix::net::UnixListener, path: &str, threads: usize) {
+fn serve_socket(listener: rsbinder_tools::broker::Listening, path: &str, threads: usize) {
     let ended = |e| fail(format_args!("rsb_hub: the broker ended: {e}"));
     let stream = rsbinder_tools::broker::start(listener, threads, ended).unwrap_or_else(|e| {
         fail(format_args!(

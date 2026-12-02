@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::error::{pest_error_to_diagnostic, AidlError, ConstExprError, ParseError};
 
@@ -18,9 +19,9 @@ use crate::Namespace;
 
 thread_local! {
     static DECLARATION_MAP: RefCell<HashMap<Namespace, Declaration>> = RefCell::new(HashMap::new());
-    static DECLARATION_DOCUMENT_MAP: RefCell<HashMap<Namespace, DocumentContext>> = RefCell::new(HashMap::new());
+    static DECLARATION_DOCUMENT_MAP: RefCell<HashMap<Namespace, Rc<DocumentContext>>> = RefCell::new(HashMap::new());
     static NAMESPACE_STACK: RefCell<Vec<Namespace>> = const { RefCell::new(Vec::new()) };
-    static DOCUMENT: RefCell<DocumentContext> = RefCell::new(DocumentContext::default());
+    static DOCUMENT: RefCell<Rc<DocumentContext>> = RefCell::new(Rc::default());
 
     // Final value of each constant and enum member by `Symbol::key`; `None` while it is resolving.
     static CONST_VALUES: RefCell<HashMap<String, Option<Result<ConstExpr, String>>>> = RefCell::new(HashMap::new());
@@ -389,22 +390,22 @@ fn reset_const_values() {
 }
 
 pub fn set_current_document(document: &Document) {
-    let context = DocumentContext::from_document(document);
+    let context = Rc::new(DocumentContext::from_document(document));
     set_current_document_context(&context);
 }
 
-fn set_current_document_context(context: &DocumentContext) {
-    DOCUMENT.with(|doc| *doc.borrow_mut() = context.clone())
+fn set_current_document_context(context: &Rc<DocumentContext>) {
+    DOCUMENT.with(|doc| *doc.borrow_mut() = Rc::clone(context))
 }
 
-fn current_document_context() -> DocumentContext {
-    DOCUMENT.with(|doc| doc.borrow().clone())
+fn current_document_context() -> Rc<DocumentContext> {
+    DOCUMENT.with(|doc| Rc::clone(&doc.borrow()))
 }
 
-struct DocumentGuard(DocumentContext);
+struct DocumentGuard(Rc<DocumentContext>);
 
 impl DocumentGuard {
-    fn new(context: &DocumentContext) -> Self {
+    fn new(context: &Rc<DocumentContext>) -> Self {
         let previous = current_document_context();
         set_current_document_context(context);
         Self(previous)
@@ -417,7 +418,7 @@ impl Drop for DocumentGuard {
     }
 }
 
-fn declaration_document_context(ns: &Namespace) -> Option<DocumentContext> {
+fn declaration_document_context(ns: &Namespace) -> Option<Rc<DocumentContext>> {
     DECLARATION_DOCUMENT_MAP.with(|hashmap| hashmap.borrow().get(ns).cloned())
 }
 
@@ -611,14 +612,6 @@ fn is_heap_field(ty: &Type) -> bool {
     ty.array_types.is_empty() && is_heap_nullable(&ty.annotation_list)
 }
 
-fn value_members(ns: &Namespace) -> Option<Vec<Declaration>> {
-    DECLARATION_MAP.with(|map| match map.borrow().get(ns) {
-        Some(Declaration::Parcelable(p)) => Some(p.members.clone()),
-        Some(Declaration::Union(u)) => Some(u.members.clone()),
-        _ => None,
-    })
-}
-
 /// Is the declaration at `ns` `@VintfStability`, directly or by inheritance
 /// from an enclosing declaration?
 ///
@@ -636,7 +629,7 @@ fn value_members(ns: &Namespace) -> Option<Vec<Declaration>> {
 /// hand its annotation to every declaration in that package.
 pub fn is_vintf_scoped(ns: &Namespace) -> bool {
     let floor = declaration_document_context(ns)
-        .and_then(|ctx| ctx.package)
+        .and_then(|ctx| ctx.package.clone())
         .map_or(0, |package| {
             Namespace::new(&package, Namespace::AIDL).ns.len()
         });
@@ -659,7 +652,7 @@ pub fn is_vintf_scoped(ns: &Namespace) -> bool {
     }
 }
 
-/// Whether `ns` stores members by value, without cloning what [`value_members`] returns.
+/// Whether `ns` stores members by value: a parcelable or a union.
 fn is_value_decl(ns: &Namespace) -> bool {
     DECLARATION_MAP.with(|map| {
         matches!(
@@ -708,46 +701,54 @@ pub fn declaration_reaches(start: &Namespace, target: &Namespace, edges: SizingE
         if !seen.insert(ns.clone()) {
             continue;
         }
-        let Some(members) = value_members(&ns) else {
-            continue;
-        };
-
-        // Member type names resolve under their declaring namespace and imports.
-        let _doc = declaration_document_context(&ns).map(|ctx| DocumentGuard::new(&ctx));
-        let _guard = NamespaceGuard::new(&ns);
-        for member in &members {
-            let Some(var) = member.is_variable() else {
-                continue;
+        // Read in place: nothing below takes `DECLARATION_MAP` mutably.
+        let reached = with_decl(&ns, |decl| {
+            let members = match decl {
+                Declaration::Parcelable(p) => &p.members,
+                Declaration::Union(u) => &u.members,
+                _ => return false,
             };
-            if var.constant {
-                continue;
+            // Member type names resolve under their declaring namespace and imports.
+            let _doc = declaration_document_context(&ns).map(|ctx| DocumentGuard::new(&ctx));
+            let _guard = NamespaceGuard::new(&ns);
+            for member in members {
+                let Some(var) = member.is_variable() else {
+                    continue;
+                };
+                if var.constant {
+                    continue;
+                }
+                let Some(name) = by_value_type_name(&var.r#type) else {
+                    continue;
+                };
+                let ty = &var.r#type;
+                let skip = match edges {
+                    SizingEdges::ByValue => is_heap_field(ty),
+                    SizingEdges::Unboxable => is_boxable_nullable(ty),
+                    SizingEdges::Aosp => !ty.array_types.is_empty() || is_heap_field(ty),
+                };
+                if skip {
+                    continue;
+                }
+                let Some(found) = lookup_decl_from_name(name, Namespace::AIDL) else {
+                    continue;
+                };
+                // By decl kind, not ns: a union `Tag` reports its union's ns but is a scalar.
+                if !matches!(
+                    found.decl,
+                    Declaration::Parcelable(_) | Declaration::Union(_)
+                ) {
+                    continue;
+                }
+                if found.ns == *target {
+                    return true;
+                }
+                pending.push(found.ns);
             }
-            let Some(name) = by_value_type_name(&var.r#type) else {
-                continue;
-            };
-            let ty = &var.r#type;
-            let skip = match edges {
-                SizingEdges::ByValue => is_heap_field(ty),
-                SizingEdges::Unboxable => is_boxable_nullable(ty),
-                SizingEdges::Aosp => !ty.array_types.is_empty() || is_heap_field(ty),
-            };
-            if skip {
-                continue;
-            }
-            let Some(found) = lookup_decl_from_name(name, Namespace::AIDL) else {
-                continue;
-            };
-            // Decide by decl kind, not ns: a union `Tag` reports its union's ns but is a scalar.
-            if !matches!(
-                found.decl,
-                Declaration::Parcelable(_) | Declaration::Union(_)
-            ) {
-                continue;
-            }
-            if found.ns == *target {
-                return true;
-            }
-            pending.push(found.ns);
+            false
+        });
+        if reached == Some(true) {
+            return true;
         }
     }
     false
@@ -816,7 +817,11 @@ impl Symbol {
                 let Some(base) = base else {
                     return Ok(member.reference(*offset, RefKind::Int32));
                 };
-                let base = resolve_symbol(base.as_ref().clone()).map_err(|e| e.message)?;
+                // `evaluate` runs once every dependency is stored: read it, not a clone of `base`.
+                let base = match stored_value(&base.key) {
+                    Some(Some(value)) => value?,
+                    _ => resolve_symbol(base.as_ref().clone()).map_err(|e| e.message)?,
+                };
                 match base.value {
                     // AOSP folds `previous + 1` at the promoted type and rejects overflow.
                     ValueType::Reference { value, kind, .. } => {
@@ -961,6 +966,11 @@ fn stored_value(key: &str) -> Option<Option<Result<ConstExpr, String>>> {
     CONST_VALUES.with(|values| values.borrow().get(key).cloned())
 }
 
+/// `stored_value` without the clone: `Some(true)` stored, `Some(false)` resolving, `None` unseen.
+fn stored_state(key: &str) -> Option<bool> {
+    CONST_VALUES.with(|values| values.borrow().get(key).map(Option::is_some))
+}
+
 fn store_value(key: &str, value: Option<Result<ConstExpr, String>>) {
     CONST_VALUES.with(|values| {
         values.borrow_mut().insert(key.to_owned(), value);
@@ -1032,13 +1042,13 @@ fn resolve_symbol(root: Symbol) -> Result<ConstExpr, ConstExprError> {
     let mut stack = vec![Frame::enter(root)];
     while let Some(top) = stack.last_mut() {
         if let Some((name, dep)) = top.deps.pop() {
-            match stored_value(&dep.key) {
-                Some(Some(_)) => {}
+            match stored_state(&dep.key) {
+                Some(true) => {}
                 // A cycle has no value; AOSP rejects it ("Found a circular reference").
-                Some(None) => {
-                    let key = top.symbol.key.clone();
-                    stack.pop();
-                    store_value(&key, Some(Err(circular_reference(&name))));
+                Some(false) => {
+                    if let Some(frame) = stack.pop() {
+                        store_value(&frame.symbol.key, Some(Err(circular_reference(&name))));
+                    }
                 }
                 None => stack.push(Frame::enter(dep)),
             }
@@ -3061,7 +3071,7 @@ fn parse_enum_decl(
     pairs: pest::iterators::Pairs<Rule>,
 ) -> Result<Declaration, AidlError> {
     let mut enum_decl = EnumDecl {
-        annotation_list: annotation_list.clone(),
+        annotation_list,
         ..Default::default()
     };
 
@@ -3134,6 +3144,7 @@ fn parse_decl(pairs: pest::iterators::Pairs<Rule>) -> Result<Vec<Declaration>, A
     let mut annotation_list = Vec::new();
     let mut declarations = Vec::new();
 
+    // `decl = { annotation_list* ~ unannotated_decl }`: one declaration takes the list.
     for pair in pairs {
         match pair.as_rule() {
             Rule::annotation_list => {
@@ -3141,24 +3152,25 @@ fn parse_decl(pairs: pest::iterators::Pairs<Rule>) -> Result<Vec<Declaration>, A
             }
             Rule::interface_decl => {
                 declarations.push(parse_interface_decl(
-                    annotation_list.clone(),
+                    std::mem::take(&mut annotation_list),
                     pair.into_inner(),
                 )?);
             }
 
             Rule::parcelable_decl => {
                 declarations.push(parse_parcelable_decl(
-                    annotation_list.clone(),
+                    std::mem::take(&mut annotation_list),
                     pair.as_str().ends_with(';'),
                     pair.into_inner(),
                 )?);
             }
             Rule::enum_decl => {
-                declarations.push(parse_enum_decl(annotation_list.clone(), pair.into_inner())?);
+                let annotation_list = std::mem::take(&mut annotation_list);
+                declarations.push(parse_enum_decl(annotation_list, pair.into_inner())?);
             }
             Rule::union_decl => {
                 declarations.push(parse_union_decl(
-                    annotation_list.clone(),
+                    std::mem::take(&mut annotation_list),
                     pair.into_inner(),
                 )?);
             }
@@ -3173,7 +3185,7 @@ fn parse_decl(pairs: pest::iterators::Pairs<Rule>) -> Result<Vec<Declaration>, A
 fn calculate_namespace(
     decl: &mut Declaration,
     mut namespace: Namespace,
-    document_context: &DocumentContext,
+    document_context: &Rc<DocumentContext>,
 ) {
     if decl.is_variable().is_some() {
         return;
@@ -3189,7 +3201,7 @@ fn calculate_namespace(
     DECLARATION_DOCUMENT_MAP.with(|hashmap| {
         hashmap
             .borrow_mut()
-            .insert(namespace.clone(), document_context.clone());
+            .insert(namespace.clone(), Rc::clone(document_context));
     });
 
     // Stub `Tag` enum only so `<Union>.Tag` resolves; codegen: see `EnumDecl::tag_of_union`.
@@ -3220,7 +3232,7 @@ fn calculate_namespace(
         DECLARATION_DOCUMENT_MAP.with(|hashmap| {
             hashmap
                 .borrow_mut()
-                .insert(tag_ns, document_context.clone());
+                .insert(tag_ns, Rc::clone(document_context));
         });
     }
 
@@ -3463,7 +3475,7 @@ pub fn parse_document(ctx: &SourceContext) -> Result<Document, AidlError> {
         Namespace::default()
     };
 
-    let document_context = DocumentContext::from_document(&document);
+    let document_context = Rc::new(DocumentContext::from_document(&document));
     for decl in &mut document.decls {
         calculate_namespace(decl, namespace.clone(), &document_context);
     }
@@ -3487,7 +3499,7 @@ pub fn reset() {
         stack.borrow_mut().clear();
     });
     DOCUMENT.with(|doc| {
-        *doc.borrow_mut() = DocumentContext::default();
+        *doc.borrow_mut() = Rc::default();
     });
     CURRENT_WARNINGS.with(|w| {
         w.borrow_mut().clear();

@@ -46,6 +46,13 @@
 //!   before is returned (`binder_proc_transaction`, `binder_free_buf`); a
 //!   receiver that never returns a parcel, or a thread that ends with one
 //!   unread, holds up that object's oneway calls for good, as on the driver.
+//!   A parcel whose descriptors the receiver had no numbers for is returned
+//!   at once, as the driver frees its buffer, and holds up nothing.
+//! * A transaction or a reply whose descriptors the broker's own process
+//!   had no numbers for fails alone ([`Broker::thread_frame_lost`]): its
+//!   sender, or the caller a reply was for, gets `BR_FAILED_REPLY`, and the
+//!   connection stays. The driver has no such failure: it moves the files
+//!   without numbers of its own.
 //! * A process receives at most the bytes it asked for at a time, counted
 //!   from when a parcel is taken for it until it returns the parcel, each
 //!   parcel rounded as the driver sizes its buffer; oneway calls have half
@@ -547,6 +554,9 @@ impl<D> Broker<D> {
             ToBroker::Acquire(handle) => self.count(process, handle, true, true),
             ToBroker::Release(handle) => self.count(process, handle, false, true),
             ToBroker::DecRefs(handle) => self.count(process, handle, false, false),
+            // From any thread, as on the driver: one with no connection uses its process's.
+            ToBroker::IncRefsDone(node) => self.count_done(process, node, false),
+            ToBroker::AcquireDone(node) => self.count_done(process, node, true),
             _ => return false,
         }
         true
@@ -618,25 +628,19 @@ impl<D> Broker<D> {
                 self.offer(out, thread);
                 Ok(())
             }
-            ToBroker::Transaction(call) => self.call(out, thread, call, descriptors),
-            ToBroker::Reply(reply) => self.reply(out, thread, reply, descriptors),
+            ToBroker::Transaction(call) => self.call(out, thread, call, Some(descriptors)),
+            ToBroker::Reply(reply) => self.reply(out, thread, reply, Some(descriptors)),
             ToBroker::FreeBuffer(_)
             | ToBroker::IncRefs(_)
             | ToBroker::Acquire(_)
             | ToBroker::Release(_)
             | ToBroker::DecRefs(_)
+            | ToBroker::IncRefsDone(_)
+            | ToBroker::AcquireDone(_)
             | ToBroker::RequestDeathNotification { .. }
             | ToBroker::ClearDeathNotification { .. }
             | ToBroker::DeadBinderDone { .. } => {
                 self.on_either(out, process, Some(thread), frame);
-                Ok(())
-            }
-            ToBroker::IncRefsDone(node) => {
-                self.count_done(process, node, false);
-                Ok(())
-            }
-            ToBroker::AcquireDone(node) => {
-                self.count_done(process, node, true);
                 Ok(())
             }
             ToBroker::Hello { .. }
@@ -646,6 +650,67 @@ impl<D> Broker<D> {
             | ToBroker::NodeInfoForRef { .. }
             | ToBroker::State => Err(Violation::WrongConnection),
         }
+    }
+
+    /// A transaction or a reply arrived on a thread's connection without the file descriptors
+    /// its header counts: the system had no numbers for them where the broker reads. It fails as
+    /// one whose descriptors were refused (`BR_FAILED_REPLY` to the thread that waits on it) and
+    /// the connection stays, as a delivery the driver cannot install fails alone (plan 23).
+    ///
+    /// # Errors
+    ///
+    /// A [`Violation`] for any other frame, which carries no descriptors on a thread's connection;
+    /// the caller closes the connection and reports it with [`thread_closed`](Self::thread_closed).
+    pub fn thread_frame_lost(
+        &mut self,
+        thread: ThreadId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action<D>>,
+    ) -> Result<(), Violation> {
+        let taken = match frame {
+            ToBroker::Transaction(call) => self.call(out, thread, call, None),
+            ToBroker::Reply(reply) => self.reply(out, thread, reply, None),
+            _ => Err(Violation::WrongConnection),
+        };
+        self.settle(out);
+        taken
+    }
+
+    /// A connection `process` sent for a thread did not arrive: the system had no number for it
+    /// where the broker reads. The thread may be the one the process was asked for with
+    /// `BR_SPAWN_LOOPER`, which then never registers, so the request counts as not made and the
+    /// next looper short of company is asked again. A thread that was not asked for and is lost
+    /// this way costs one request more than the driver would make.
+    pub fn thread_lost(&mut self, process: ProcessId) {
+        if let Some(process) = self.processes.get_mut(&process) {
+            process.requested = 0;
+        }
+    }
+
+    /// The process a thread is of, while the broker has the thread.
+    pub fn process_of(&self, thread: ThreadId) -> Option<ProcessId> {
+        self.threads.get(&thread).map(|state| state.process)
+    }
+
+    /// A frame that came on a thread's connection after the broker let go of the thread
+    /// ([`thread_closed`](Self::thread_closed)), as the owner of the sockets reads that
+    /// connection to its end. One that needs no thread (a buffer returned, a reference count, a
+    /// death notification or its answer) is taken as the process's, as on the process's
+    /// connection; any other was for the thread and is dropped, its descriptors with it.
+    ///
+    /// Returns `false` once the process is gone: nothing more on the connection is anyone's.
+    pub fn orphan_frame(
+        &mut self,
+        process: ProcessId,
+        frame: ToBroker<'_>,
+        out: &mut Vec<Action<D>>,
+    ) -> bool {
+        if !self.processes.contains_key(&process) {
+            return false;
+        }
+        self.on_either(out, process, None, frame);
+        self.settle(out);
+        true
     }
 
     /// A thread's connection closed: the driver's `BINDER_THREAD_EXIT`.
@@ -974,13 +1039,13 @@ impl<D> Broker<D> {
         }
     }
 
-    /// `BC_TRANSACTION`. A call that is not taken is answered to its caller, as the driver does.
+    /// `BC_TRANSACTION`; `descriptors` `None` if lost. A call not taken is answered to its caller.
     fn call(
         &mut self,
         out: &mut Vec<Action<D>>,
         caller: ThreadId,
         call: Outgoing<'_>,
-        descriptors: Vec<D>,
+        descriptors: Option<Vec<D>>,
     ) -> Result<(), Violation> {
         let oneway = call.flags & TF_ONE_WAY != 0;
         let state = self
@@ -1017,6 +1082,11 @@ impl<D> Broker<D> {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
+        // Where the driver would fail a descriptor it cannot take (`binder_translate_fd`).
+        let Some(descriptors) = descriptors else {
+            self.write(out, caller, FromBroker::FailedReply);
+            return Ok(());
+        };
         let carried = self.carry(caller, target, &call, fds, descriptors.len())?;
         let Some((data, mut held)) = carried else {
             self.write(out, caller, FromBroker::FailedReply);
@@ -1112,13 +1182,13 @@ impl<D> Broker<D> {
         }
     }
 
-    /// `BC_REPLY`: from the thread handling the call on top of its stack to the one that made it.
+    /// `BC_REPLY`: from the call's handler to its caller; `descriptors` `None` if lost.
     fn reply(
         &mut self,
         out: &mut Vec<Action<D>>,
         replier: ThreadId,
         reply: Outgoing<'_>,
-        descriptors: Vec<D>,
+        descriptors: Option<Vec<D>>,
     ) -> Result<(), Violation> {
         let wants = reply.flags & REPLY_WANTS_COMPLETE != 0;
         let state = self
@@ -1153,10 +1223,18 @@ impl<D> Broker<D> {
             .calls
             .get(&id)
             .is_some_and(|call| call.flags & TF_ACCEPT_FDS != 0);
-        let carried = if self.has_room(to, size_of_parcel(&reply), false) {
-            self.carry(replier, to, &reply, fds, descriptors.len())?
-        } else {
-            None
+        let carried = match &descriptors {
+            Some(sent) if self.has_room(to, size_of_parcel(&reply), false) => {
+                match self.carry(replier, to, &reply, fds, sent.len()) {
+                    Ok(carried) => carried,
+                    // Off the replier's stack already: its thread's end will not answer the call.
+                    Err(violation) => {
+                        self.fail(out, id, FromBroker::DeadReply);
+                        return Err(violation);
+                    }
+                }
+            }
+            _ => None,
         };
         self.reply_taken(out, replier, wants);
         let Some((data, mut held)) = carried else {
@@ -1191,6 +1269,7 @@ impl<D> Broker<D> {
             offsets: reply.offsets,
             fd_count: reply.fd_count,
         };
+        let descriptors = descriptors.unwrap_or_default();
         self.write_parcel(out, caller, FromBroker::Reply(incoming), descriptors);
         Ok(())
     }
@@ -1823,6 +1902,11 @@ mod tests {
             })
         );
         assert!(out.is_empty());
+        // What any thread may answer for its process comes on the process's connection too.
+        let done = ToBroker::IncRefsDone(Node { ptr: 1, cookie: 2 });
+        assert_eq!(net.broker.process_frame(process, done, &mut out), Ok(None));
+        let done = ToBroker::AcquireDone(Node { ptr: 1, cookie: 2 });
+        assert_eq!(net.broker.process_frame(process, done, &mut out), Ok(None));
     }
 
     #[test]
@@ -2529,8 +2613,7 @@ mod tests {
         assert_eq!(net.call(nine, handle, 7, &[0; 9]), []);
         assert_eq!(used(&net), (2072, 2048));
 
-        // A reply without objects takes room of its caller only as it comes: it has to fit, and
-        // once delivered it counts for nothing and is not returned.
+        // A reply without objects has to fit its caller, and once delivered holds no room.
         let tight = net.join_with(40, 1040, false, 4096);
         let asking = net.thread(tight);
         net.wait(hub);
@@ -2656,6 +2739,56 @@ mod tests {
         assert_eq!(out, []);
         assert_eq!(net.broker.nodes.len(), nodes);
         assert!(net.broker.calls.is_empty());
+    }
+
+    /// A reply whose descriptors do not match is a violation, and its caller is still answered.
+    #[test]
+    fn a_reply_with_descriptors_that_do_not_match_ends_its_call() {
+        let mut net = Net::default();
+        let (_manager, hub) = net.manager();
+        let client = net.join(30, 1030, false);
+        let caller = net.thread(client);
+        net.wait(hub);
+        let asked = net.call(caller, 0, 1, b"");
+        let call = frames_to(&asked, hub).pop().expect("a call");
+        net.send(hub, ToBroker::FreeBuffer(call.buffer()));
+        let empty = Parcel::default();
+        let reply = ToBroker::Reply(empty.outgoing(0, 0));
+        let mut out = Vec::new();
+        let taken = net.broker.thread_frame(hub, reply, vec![7], &mut out);
+        let mismatch = Violation::Descriptors {
+            objects: 0,
+            sent: 1,
+        };
+        assert_eq!(taken, Err(mismatch));
+        net.broker.check();
+        // The server closes a thread that broke the protocol.
+        net.broker.thread_closed(hub, &mut out);
+        let got = net.seen(out);
+        assert_eq!(frames_to(&got, caller).last(), Some(&Got::Dead), "{got:?}");
+        net.assert_at_rest();
+    }
+
+    /// A thread asked for whose connection was lost on its way is asked for again.
+    #[test]
+    fn a_thread_asked_for_that_was_lost_on_its_way_is_asked_for_again() {
+        let mut net = Net::default();
+        let (manager, first) = net.manager();
+        let client = net.join(4242, 1000, false);
+        let caller = net.thread(client);
+        let (mut out, allow) = (Vec::new(), ToBroker::SetMaxThreads(2));
+        assert_eq!(net.broker.process_frame(manager, allow, &mut out), Ok(None));
+        net.send(first, ToBroker::EnterLooper);
+        let asks = |net: &mut Net| {
+            net.wait(first);
+            let asked = net.call(caller, 0, 1, b"")[0].1.contains(&Got::Spawn);
+            net.reply(first, b"");
+            asked
+        };
+        assert!(asks(&mut net));
+        assert!(!asks(&mut net), "one request is out");
+        net.broker.thread_lost(manager);
+        assert!(asks(&mut net));
     }
 
     /// A looper given work that leaves nobody waiting is asked for a thread: one request at a time.

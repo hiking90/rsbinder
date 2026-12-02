@@ -40,6 +40,7 @@ binder_device=(
     thread_state::tests::test_get_calling_sid_null_secctx_returns_none
     thread_state::tests::test_process_pending_derefs_handles_reentrant_push_from_drop
     thread_state::tests::test_strict_mode_policy_round_trip
+    thread_state::tests::the_unread_commands_of_a_lost_connection_are_dropped_and_their_buffers_freed
 )
 
 skip=()

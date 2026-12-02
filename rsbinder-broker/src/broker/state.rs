@@ -13,6 +13,7 @@
 use std::fmt::Write;
 
 use super::{Broker, ProcessId, EPERM};
+use crate::wire::MAX_BODY;
 
 impl<D> Broker<D> {
     /// The text for `asker`, with 0; or `-EPERM` and nothing for a process that is not the manager.
@@ -68,14 +69,35 @@ impl<D> Broker<D> {
                 state.delivered.len(),
             );
         }
-        (0, text)
+        (0, fit(text, STATE_ROOM))
     }
+}
+
+/// The text one `FromBroker::State` frame holds: its body less the status and the length.
+const STATE_ROOM: usize = MAX_BODY - 8;
+
+/// What the cut text ends with.
+const CUT: &str = "  (cut: the rest is more than one frame holds)\n";
+
+/// `text`, cut at a line's end to fit `room` bytes with a last line that says so.
+fn fit(mut text: String, room: usize) -> String {
+    if text.len() <= room {
+        return text;
+    }
+    let mut end = room.saturating_sub(CUT.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').map_or(0, |at| at + 1);
+    text.truncate(end);
+    text.push_str(CUT);
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Got, Net};
-    use crate::wire::ToBroker;
+    use crate::wire::{FromBroker, ToBroker};
 
     #[test]
     fn the_manager_reads_the_state_and_no_other_process_does() {
@@ -95,5 +117,21 @@ mod tests {
             net.ask(client, ToBroker::State),
             [Got::State(-super::EPERM, String::new())]
         );
+    }
+
+    /// A text over a frame is cut at a line's end, says so, and is a frame at its longest.
+    #[test]
+    fn a_state_over_one_frame_is_cut_to_fit_it() {
+        let line = format!("{}\n", "x".repeat(super::CUT.len()));
+        let text = line.repeat(3);
+        assert_eq!(super::fit(text.clone(), text.len()), text);
+        let cut = super::fit(text, super::CUT.len() + line.len() + 5);
+        assert_eq!(cut, format!("{line}{}", super::CUT));
+        let mut bytes = Vec::new();
+        let longest = vec![b'x'; super::STATE_ROOM];
+        let state = |text| FromBroker::State { status: 0, text };
+        assert!(state(&longest).encode(&mut bytes).is_ok());
+        let over = vec![b'x'; super::STATE_ROOM + 1];
+        assert!(state(&over).encode(&mut bytes).is_err());
     }
 }

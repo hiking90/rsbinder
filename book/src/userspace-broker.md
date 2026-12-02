@@ -36,6 +36,20 @@ another path. The value needs the `=`.
 
 The socket's mode and owner are what a device node's are on kernel binder: a
 process that cannot connect to the socket cannot speak binder to this hub.
+What of the parent directory is absent the hub creates, `0755` whatever its
+umask; a directory that exists is left as it is. The directory is trusted: a
+user who can write to it can replace the socket.
+
+One hub serves a path at a time. A hub holds a lock (`flock`) on
+`<path>.lock`, a file it creates beside the socket and never removes, and the
+system lets go of the lock when the hub's process ends, however it ends. A
+second hub on the same path fails with `AddrInUse`; a hub that finds the lock
+free replaces the socket left there. The lock is on the file, so it holds
+between containers that share the directory. After a hub that ran as another
+user, the lock file is that user's and the next hub fails with
+`PermissionDenied` until the file is removed. In a directory with the sticky
+bit, replacing another user's socket needs `CAP_FOWNER`; elsewhere
+`--socket-owner` needs `CAP_CHOWN` alone.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -99,18 +113,71 @@ as it does when a device is missing.
   through the sockets.
 - **A process that does not read is cut off** once about 4 MB of frames wait
   for it, where the driver would fail the calls and leave the process be.
-- **A thread with no file descriptor numbers to take a call's or a reply's
-  descriptors loses its connection.** The system drops the descriptors
-  (FreeBSD's `recvmsg` fails with `EMFILE`, Linux truncates them), and the
-  stream cannot be read on past them: the call fails with `Errno(-24)`
-  (`EMFILE`), the broker sees the thread end, and its next call connects
-  anew. A thread of the pool leaves it. The driver fails that one delivery
-  (`BR_FAILED_REPLY`) and the thread goes on as it was.
+- **A reply too large for a frame fails, as on the driver.** A reply of more
+  than 64 file descriptors, or a parcel over 4 MB, is `FailedTransaction` to
+  its caller and complete to the thread that sent it
+  (`BR_TRANSACTION_COMPLETE`); the thread keeps its connection and the call it
+  waits on.
+- **The broker can end one thread of a process**, which the driver never
+  does: it closes the thread's connection when the thread breaks the
+  protocol, when a write to it fails, or when too much waits for it. What the
+  broker held for that thread is gone, as after `BINDER_THREAD_EXIT`. The call
+  that finds the connection closed fails with `DeadObject`, and so does every
+  call the thread still waits on; the thread's next call makes a new
+  connection. A thread of the pool goes on as one on the new connection, and
+  leaves the pool when two turns of its loop in a row fail with a connection
+  lost: a turn that did not fail starts the count again, whatever was lost
+  during it. One
+  the hub had asked the process to start registers again on it, and is
+  counted as started. Reference counts and buffers the thread returned on the
+  lost connection that the broker had not read are not applied, so the counts
+  of those handles are off until the process ends. What the broker had sent
+  on the lost connection and the thread had not yet acted on is dropped: a
+  call among it is not run, a reply among it answers no later call, a death
+  notification among it is not delivered, and a release of one of the
+  process's own objects among it leaves that object's count off. The parcel of
+  a call or reply among it that the process had read is returned to the hub
+  and its file descriptors are closed. The end of an `unlink_to_death` among
+  it is recorded if the process had read it; if not, a death link made on that
+  handle afterwards is not requested. A handler
+  that was running when its thread's connection was lost sends no reply; its
+  caller gets `DeadObject` as soon as no call the handler made is still
+  waiting for its reply.
+- **A connection that sends file descriptors no frame counts is closed.**
+  While the hub waits for the rest of a frame it keeps the descriptors of one
+  read of that connection at most (128), so a process cannot fill the hub's
+  descriptor table by sending them.
+- **A hub with no descriptor numbers left stops accepting** connections for a
+  tenth of a second at a time and logs it once; a process that connects in
+  that time waits until a number is free (on Linux; elsewhere a connect past
+  the listen backlog is refused).
+- **A delivery whose file descriptors the receiver has no numbers for fails
+  alone, as on the driver.** The system drops the descriptors (FreeBSD's
+  `recvmsg` fails with `EMFILE`, Linux truncates them). A lost reply fails its
+  call with `FailedTransaction`; a lost call's caller gets `FailedTransaction`
+  too, and a lost oneway call is dropped. The parcel is returned at once, so
+  the next oneway call for the same object comes, and the thread that could
+  not take it goes on reading. The same holds where the hub's process is the
+  one short of numbers: the frame it could not take fails the call it belongs
+  to with `FailedTransaction` (a call's sender, or the caller a reply was
+  for), and the connection stays. Descriptors the system will not send fail
+  the same way: a parcel with a file descriptor that is not open, or on Linux
+  more descriptors in flight than the hub's user may have (`ETOOMANYREFS`),
+  goes without them and fails alone. On macOS a thread still loses its
+  connection on such a delivery: the call fails with `Errno(-24)` (`EMFILE`)
+  and the thread's next call connects anew. Where the hub runs on macOS, the
+  connection whose frame it could not take is closed; for a process's
+  connection that ends the process.
+- **FreeBSD 15.0 and 15.1 need the fix of FreeBSD-SA-26:57.unix**
+  (15.1-RELEASE-p3, 15.0-RELEASE-p13 or later). Without it a `recvmsg` that
+  cannot install a descriptor, with more bytes waiting behind it, never
+  returns: the thread spins in the kernel and cannot be killed.
 - **The hub logs why the broker closed a connection**, at `warn` (the hub's
   default), when the reason is not that the process or thread ended: a read
   or write that failed, descriptors lost, a frame it could not read, a frame
   the protocol does not allow, more than about 4 MB waiting. A process or
-  thread that ended is logged at `debug`.
+  thread that ended is logged at `debug`, and so is a frame whose sender left
+  its descriptors out: that failure is the sender's to log.
 
 A [stream](./streaming.md)'s shared-memory ring, FMQ (`rsbinder::fmq`),
 [shared memory](./shared-memory.md) and [topics](./topics.md) work on a broker
@@ -153,7 +220,8 @@ for a thread of it. A process whose `queued` grows while no thread of it is
 
 Only the context manager may read it (`ProcessState::broker_state`), and the
 hub shows it to a caller its policy lets `list`. The wording is for a person
-and changes without notice.
+and changes without notice. A text longer than one frame (4 MB) is cut at the
+end of a line, with a last line that says so.
 
 ## Where it has run
 
@@ -163,3 +231,6 @@ and changes without notice.
 | FreeBSD 15.1 | The same, shared memory included, but the freeze tests (they read binderfs's feature files), with the hub's policy in force |
 
 `scripts/run_broker_suite.sh` is that run.
+
+A big-endian host is not supported: `ProcessState::init` on a broker's socket
+fails there with `InvalidOperation`.

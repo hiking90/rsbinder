@@ -27,9 +27,30 @@ pub fn this_process() -> Peer {
     }
 }
 
+/// A type `option` may read: integers, raw pointers, and what is made of them alone.
+///
+/// # Safety
+///
+/// Every byte pattern of the type's size is a value of it: `option`'s `assume_init` relies on it.
+#[expect(unsafe_code, reason = "each impl makes the promise `option` relies on")]
+unsafe trait Plain: Copy {}
+
+// SAFETY: `pid_t`, `uid_t`, `gid_t`: integers.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[expect(unsafe_code, reason = "the promise of `Plain`")]
+unsafe impl Plain for libc::ucred {}
+// SAFETY: integers, an integer array, and a union of an integer and a raw pointer.
+#[cfg(target_os = "freebsd")]
+#[expect(unsafe_code, reason = "the promise of `Plain`")]
+unsafe impl Plain for libc::xucred {}
+// SAFETY: an integer.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the promise of `Plain`")]
+unsafe impl Plain for libc::pid_t {}
+
 /// Reads `option` of `stream` into a zeroed `T`.
 #[expect(unsafe_code, reason = "getsockopt has no safe form for these options")]
-fn option<T: Copy>(stream: &UnixStream, level: libc::c_int, option: libc::c_int) -> io::Result<T> {
+fn option<T: Plain>(stream: &UnixStream, level: libc::c_int, option: libc::c_int) -> io::Result<T> {
     let mut value = std::mem::MaybeUninit::<T>::zeroed();
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<T>())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -46,7 +67,7 @@ fn option<T: Copy>(stream: &UnixStream, level: libc::c_int, option: libc::c_int)
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: zeroed above, and every caller's `T` is integers for which all-zero is a value.
+    // SAFETY: zeroed, then bytes the system wrote; every byte pattern is a value of a `T: Plain`.
     Ok(unsafe { value.assume_init() })
 }
 

@@ -245,7 +245,9 @@ peers; peers of either release still subscribe to each other.
   rsbinder's own path: Android's libbinder cannot connect to a broker.
   Not there: freezing, extended errors, the oneway spam report, SELinux
   contexts and priority inheritance, which `TransportCaps` reports by
-  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1.
+  leaving `KERNEL_KNOBS` out. Tested on Linux and on FreeBSD 15.1. Not on a
+  big-endian host: `ProcessState::init` on a broker's socket fails there
+  with `InvalidOperation`.
   - `rsb_hub --socket[=PATH]` (rsbinder-tools feature `broker`) runs the
     broker on a thread of the service manager and serves on the socket in
     place of a binder device; `--socket-mode`, `--socket-owner` and
@@ -253,25 +255,91 @@ peers; peers of either release still subscribe to each other.
     `--owner` and `--group` do for a device node (default `0600`).
     `--socket-threads N` spreads the reading and writing of the broker's
     sockets over N threads (default 1); what the broker decides stays behind
-    one lock. `rsb_service --socket[=PATH]` reaches it.
+    one lock. `rsb_service --socket[=PATH]` reaches it. One hub serves a
+    path at a time: it holds a lock (`flock`) on `<path>.lock`, a file it
+    creates beside the socket and leaves there, so a second hub fails with
+    `AddrInUse` and the socket of a hub that ended, however it ended, is
+    replaced. After a hub that ran as another user the lock file is that
+    user's and has to be removed by hand. `--socket-owner` needs `CAP_CHOWN`
+    alone; replacing another user's socket in a directory with the sticky
+    bit needs `CAP_FOWNER`. What of the socket's parent directory is absent
+    the hub creates, `0755` whatever its umask. A hub with
+    no descriptor numbers left stops accepting connections for a tenth of a
+    second at a time, and logs it once.
   - `DEFAULT_BROKER_PATH` (`/var/run/rsbinder/broker`) is where both look
     without a path, and where `ProcessState::init_default` goes on a
-    machine with no binder device. A device that exists is always the
-    choice, also one this process may not open.
+    machine with no binder device (on Linux and Android only when the
+    socket exists, so the error otherwise names the device). A device that
+    exists is always the choice, also one this process may not open.
   - A stream's ring and a topic are set up on a broker as on the kernel
     driver: both need file descriptors passed on one host and death
     notifications, which a broker has.
-  - A thread that has no file descriptor numbers for a frame's descriptors
-    loses its connection: the call fails with `EMFILE`, the broker takes it
-    as the thread's end, and the thread's next call connects anew, where the
-    driver fails only that delivery. The hub logs at `warn` why the broker
-    closed a connection when the process or thread did not end it.
+  - A delivery whose file descriptors the receiver has no numbers for fails
+    alone, as on the kernel C driver: a lost reply or call fails with
+    `FailedTransaction`, a lost oneway call is dropped, its parcel is
+    returned at once, and the thread reads on. A frame the hub's process
+    could not take the descriptors of fails the call it belongs to the same
+    way (a call's sender, or the caller a reply was for) and keeps the
+    connection. So does one whose descriptors the system will not send, from
+    a process (a `BINDER_TYPE_FD` of a number that is not open) or from the
+    hub (Linux's `ETOOMANYREFS`, too many in flight for its user): the frame
+    goes without them, marked, and fails alone at its receiver.
+    On macOS the thread loses its connection instead
+    (`EMFILE`), and where the hub runs on macOS the connection whose frame
+    it could not take is closed; for a process's connection that ends the
+    process. FreeBSD 15.0 and 15.1 need the fix of FreeBSD-SA-26:57.unix:
+    without it such a `recvmsg` can spin in the kernel. The hub logs at
+    `warn` why the broker closed a connection when the process or thread
+    did not end it, and a frame whose descriptors it lost; a frame whose
+    sender left them out is the sender's to log, and is logged by the hub at
+    `debug`.
+  - A reply too large for a frame (more than 64 file descriptors, or a
+    parcel over 4 MB) is `FailedTransaction` to its caller and complete to
+    the thread that sent it, as the driver fails a reply it has no room
+    for; the thread keeps its connection and the call it waits on.
+  - A thread whose connection the broker closed, or whose write to it
+    failed, has lost what the broker held for it, as a thread after
+    `BINDER_THREAD_EXIT`: the call that finds out fails with `DeadObject`,
+    whether a write or a read found it,
+    and so does every call the thread still waits on. Its next call makes a
+    new connection. A looper goes on as one on the new connection, and
+    leaves the pool when two turns of its loop in a row fail with a
+    connection lost: a turn that did not fail starts the count again,
+    whatever was lost during it;
+    one the hub had asked for (`BR_SPAWN_LOOPER`) registers again there, so
+    it is counted as started. Reference counts and buffers returned on the
+    lost connection that the broker had not read are not applied: the counts
+    of those handles are off until the process ends. What the broker had
+    sent on the lost connection and the thread had not yet acted on is
+    dropped: a call among it is not run, a reply among it answers no later
+    call, a death notification among it is not delivered, and a release of
+    one of the process's own objects among it leaves that object's count
+    off. The parcel of a call or reply among it that the process had read
+    is returned to the hub and its file descriptors are closed. The end of
+    an `unlink_to_death` among it is recorded if the process had read it;
+    if not, a death link made on that handle afterwards is not requested.
+    A handler that was running when its thread's connection was lost
+    sends no reply: its caller gets `DeadObject` as soon as no call the
+    handler made is still waiting for its reply.
+  - A thread whose thread-locals are gone (it is ending) has no connection
+    of its own: its reference counts and returned buffers go on its
+    process's connection, it sends no looper commands, and a call it makes
+    fails (`EINVAL`).
+    `BC_INCREFS_DONE` and `BC_ACQUIRE_DONE`
+    are taken on either connection, as the driver takes them from any
+    thread. A thread the hub asked a process for (`BR_SPAWN_LOOPER`) whose
+    connection the hub then could not take, for want of a descriptor number,
+    is asked for again.
+  - A connection that sends file descriptors no frame counts is closed:
+    while the hub waits for the rest of a frame it keeps the descriptors of
+    one read of that connection at most (128).
   - `ProcessState::broker_state` is what the broker holds, as text: its
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this
     path. Only the context manager may read it, and
     `rsb_service --socket dump manager` prints it after the hub's own
-    dump.
+    dump. A text longer than one frame (4 MB) is cut at the end of a line,
+    with a last line that says so.
   - The book has a chapter, *Without a Binder Driver (broker)*.
   - `scripts/run_broker_suite.sh` runs the driver-backed test suites
     against `rsb_hub --socket`: on Linux in a namespace with no binder

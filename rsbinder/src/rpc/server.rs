@@ -385,6 +385,9 @@ const TX_GET_SERVICE: TransactionCode = crate::binder::FIRST_CALL_TRANSACTION;
 /// Default `set_handshake_timeout`: a silent peer cannot hold its slot or the server `Arc` forever.
 const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// `wire_max_version` before `set_android13plus`: no supported version is `u32::MAX`.
+const NO_WIRE_MAX: u32 = u32::MAX;
+
 /// The single root (android RPC has one) behind `add_service`; its map is `RpcServer::named`.
 struct ServiceDirectory {
     services: Arc<Mutex<HashMap<String, SIBinder>>>,
@@ -451,10 +454,10 @@ pub struct RpcServer {
     fd_unix_supported: AtomicBool,
     /// `set_receive_fds(false)`: its sessions read with no room for the fds a peer sends.
     discard_peer_fds: AtomicBool,
-    /// `None` ⇒ android-12 r34 wire; `Some(max)` ⇒ AOSP handshake negotiating `min(max, client)`.
-    wire_max_version: Mutex<Option<u32>>,
-    /// Cap on live connection workers (`None` = none); see module doc "Admission and deadlines".
-    max_connections: Mutex<Option<usize>>,
+    /// `NO_WIRE_MAX` ⇒ android-12 r34 wire; else AOSP handshake negotiating `min(max, client)`.
+    wire_max_version: AtomicU32,
+    /// Cap on live connection workers (0 = none); see module doc "Admission and deadlines".
+    max_connections: AtomicUsize,
     /// Deadline through the handshake / r34 first frame (10 s); see `set_handshake_timeout`.
     handshake_timeout: Mutex<Option<std::time::Duration>>,
     /// Serve-phase deadline after the android-13+ handshake (default none); see `set_idle_timeout`.
@@ -689,8 +692,8 @@ impl RpcServer {
             max_threads: AtomicU32::new(1),
             fd_unix_supported: AtomicBool::new(false),
             discard_peer_fds: AtomicBool::new(false),
-            wire_max_version: Mutex::new(None),
-            max_connections: Mutex::new(None),
+            wire_max_version: AtomicU32::new(NO_WIRE_MAX),
+            max_connections: AtomicUsize::new(0),
             handshake_timeout: Mutex::new(Some(DEFAULT_HANDSHAKE_TIMEOUT)),
             idle_timeout: Mutex::new(None),
             reply_timeout: Mutex::new(None),
@@ -944,10 +947,7 @@ impl RpcServer {
     /// against this; do not set it to `None` together with a small `n`
     /// unless the peer set is trusted.
     pub fn set_max_connections(&self, n: usize) {
-        *self
-            .max_connections
-            .lock()
-            .expect("max_connections poisoned") = Some(n.max(1));
+        self.max_connections.store(n.max(1), Ordering::SeqCst);
     }
 
     /// Set (or disable) the **handshake/admission read deadline** applied
@@ -1345,10 +1345,7 @@ impl RpcServer {
             log::error!("set_android13plus({max_version}): unsupported version, using {max}");
             max
         };
-        *self
-            .wire_max_version
-            .lock()
-            .expect("wire_max_version poisoned") = Some(max_version);
+        self.wire_max_version.store(max_version, Ordering::SeqCst);
     }
 
     /// Apply root, max threads, reply timeout and FD policy to a new r34 or android-13+ session.
@@ -1726,10 +1723,8 @@ impl RpcServer {
                 log::debug!("RPC: failed to arm handshake write timeout: {e:?}");
             }
         }
-        let a13_max = *server
-            .wire_max_version
-            .lock()
-            .expect("wire_max_version poisoned");
+        let a13_max =
+            Some(server.wire_max_version.load(Ordering::SeqCst)).filter(|&max| max != NO_WIRE_MAX);
         match a13_max {
             Some(max) => {
                 // A new session requesting `Unix` without `set_supported_fd_modes` is refused.
@@ -2056,12 +2051,9 @@ impl RpcServer {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            // Cap copied out (guard dropped before sleep); at capacity clients wait in the backlog.
-            let max_connections = *self
-                .max_connections
-                .lock()
-                .expect("max_connections poisoned");
-            if let Some(max) = max_connections {
+            // At capacity clients wait in the backlog.
+            let max_connections = self.max_connections.load(Ordering::SeqCst);
+            if let Some(max) = Some(max_connections).filter(|&max| max != 0) {
                 if self.live_worker_count() >= max {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;

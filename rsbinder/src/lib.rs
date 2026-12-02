@@ -405,6 +405,10 @@ pub use binder_async::{BinderAsyncPool, BinderAsyncRuntime, BoxFuture};
 #[cfg(feature = "async")]
 #[doc(hidden)]
 pub use binder_async::__spawn_transact;
+// `tests/broker_end_to_end.rs` has the broker close a thread's connection through it.
+#[cfg(feature = "broker")]
+#[doc(hidden)]
+pub use broker_driver::__break_this_thread;
 pub use death::DeathLink;
 pub use dump::DumpWriter;
 pub use error::{Result, StatusCode};
