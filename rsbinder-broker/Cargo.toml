@@ -9,8 +9,6 @@ repository = { workspace = true }
 readme = "README.md"
 rust-version = { workspace = true }
 keywords = ["binder", "ipc", "broker", "freebsd", "linux"]
-# Not published while the frames can still change (plan 21).
-publish = false
 
 [package.metadata.docs.rs]
 all-features = true

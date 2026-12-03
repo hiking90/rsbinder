@@ -1,6 +1,9 @@
 # rsbinder-broker
 
-**Experimental, unpublished.** A user-space stand-in for the binder driver, for
+[![crates.io](https://img.shields.io/crates/v/rsbinder-broker.svg)](https://crates.io/crates/rsbinder-broker)
+[![Docs.rs](https://docs.rs/rsbinder-broker/badge.svg)](https://docs.rs/rsbinder-broker)
+
+**Experimental.** A user-space stand-in for the binder driver, for
 systems that have none (FreeBSD first). An rsbinder process connects to the
 broker over a Unix stream socket and sends it the commands it would write to
 `/dev/binder`; the broker does what the driver does between processes:
@@ -10,6 +13,11 @@ routes each transaction to a thread of its target.
 This path is rsbinder's own. Android's libbinder speaks to the kernel driver
 and cannot connect to the broker; `Parcel` contents and AIDL are the same on
 both.
+
+The frames may change in any release. A release that changes them raises
+`wire::VERSION`, and the broker refuses a process that speaks another one, so
+build the broker (`rsb_hub`) and the processes that connect to it from one
+release.
 
 What is here:
 
