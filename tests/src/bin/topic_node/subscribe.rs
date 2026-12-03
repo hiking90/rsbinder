@@ -657,7 +657,9 @@ fn run_one(out: Out, mut sub: Sub, requested: mpsc::Receiver<Request>) {
             continue;
         }
         let received = sub.source.receive(sub.spec.recv);
-        if sub.handle(&out, received) == Flow::Look && serve_one(&out, &mut sub, &requested) {
+        sub.handle(&out, received);
+        // After every receive: one that falls behind always has a record unread and never waits.
+        if serve_one(&out, &mut sub, &requested) {
             break;
         }
     }
@@ -683,6 +685,33 @@ fn group_command(
     }
 }
 
+fn group_stats(subs: &[Sub], extra: &Option<Extra>) -> Vec<Kind> {
+    let mut kinds: Vec<Kind> = subs.iter().flat_map(Sub::stats).collect();
+    if let Some(extra) = extra {
+        kinds.extend((extra.stats)());
+    }
+    kinds
+}
+
+/// Whether `requests` held a `Stop`.
+fn serve_group(
+    out: &Out,
+    subs: &mut [Sub],
+    extra: &Option<Extra>,
+    requests: &mpsc::Receiver<Request>,
+) -> bool {
+    let mut commands = Vec::new();
+    let stop = serve(
+        requests,
+        || group_stats(subs, extra),
+        |command, topic| commands.push((command, topic)),
+    );
+    for (command, topic) in commands {
+        group_command(out, subs, extra, command, &topic);
+    }
+    stop
+}
+
 /// Subscriptions with `Wake::Fd` that one thread waits on with `wait_any`.
 fn run_group(
     out: Out,
@@ -690,28 +719,12 @@ fn run_group(
     requested: mpsc::Receiver<Request>,
     extra: Option<Extra>,
 ) {
-    let stats = |subs: &[Sub], extra: &Option<Extra>| -> Vec<Kind> {
-        let mut kinds: Vec<Kind> = subs.iter().flat_map(Sub::stats).collect();
-        if let Some(extra) = extra {
-            kinds.extend((extra.stats)());
-        }
-        kinds
-    };
-    loop {
+    'turns: loop {
         for sub in subs.iter_mut().filter(|sub| sub.resubscribe) {
             sub.try_resubscribe(&out);
         }
         // After the resubscriptions: a `Stop` sent meanwhile interrupted an old subscription.
-        let mut commands = Vec::new();
-        let stop = serve(
-            &requested,
-            || stats(&subs, &extra),
-            |command, topic| commands.push((command, topic)),
-        );
-        for (command, topic) in commands {
-            group_command(&out, &mut subs, &extra, command, &topic);
-        }
-        if stop {
+        if serve_group(&out, &mut subs, &extra, &requested) {
             break;
         }
         let mut waits: Vec<&mut dyn Wait> = subs
@@ -723,7 +736,7 @@ fn run_group(
             drop(waits);
             match requested.recv_timeout(RETRY) {
                 Ok(Request::Stats(answer)) => {
-                    let _ = answer.send(stats(&subs, &extra));
+                    let _ = answer.send(group_stats(&subs, &extra));
                 }
                 Ok(Request::Command(command, topic)) => {
                     group_command(&out, &mut subs, &extra, command, &topic)
@@ -740,10 +753,20 @@ fn run_group(
             continue;
         }
         drop(waits);
-        for sub in subs.iter_mut().filter(|sub| !sub.idle && !sub.resubscribe) {
+        for at in 0..subs.len() {
             loop {
+                let sub = &mut subs[at];
+                if sub.idle || sub.resubscribe {
+                    break;
+                }
                 let received = sub.source.try_receive(sub.spec.recv);
-                match sub.handle(&out, received) {
+                let flow = sub.handle(&out, received);
+                // After every receive: one that falls behind is never empty, and a request would
+                // wait until it is.
+                if serve_group(&out, &mut subs, &extra, &requested) {
+                    break 'turns;
+                }
+                match flow {
                     Flow::Next => {}
                     Flow::Empty | Flow::Look | Flow::Resubscribe | Flow::Idle => break,
                 }
