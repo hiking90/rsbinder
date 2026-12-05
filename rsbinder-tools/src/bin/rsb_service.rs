@@ -363,6 +363,77 @@ fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCo
     }
 }
 
+/// What `cmd` exits with when the failure is its own, as `ssh` does; 0..=254 are the handler's.
+const CMD_FAILED: u8 = 255;
+
+/// The exit status for what [`rsbinder::shell::run`] returned, with the line stderr gets.
+fn cmd_exit(name: &str, outcome: rsbinder::Result<i32>) -> (u8, Option<String>) {
+    use rsbinder::StatusCode;
+
+    let said = match outcome {
+        Ok(code) => match u8::try_from(code) {
+            Ok(code) if code != CMD_FAILED => return (code, None),
+            _ if code < 0 => {
+                let status = StatusCode::from(code);
+                format!("{name} returned status {code} ({status:?})")
+            }
+            _ => format!("{name} returned status {code}, which is outside 0..=254"),
+        },
+        Err(StatusCode::DeadObject) => format!("{name} died"),
+        Err(StatusCode::PermissionDenied) => format!(
+            "{name} refused the command: a service runs one for root and for its own uid \
+             (on Android, root and shell)"
+        ),
+        Err(StatusCode::FdsNotAllowed) => format!(
+            "{name} is reached over an RPC session that carries no file descriptors, \
+             so it cannot be given stdin, stdout and stderr"
+        ),
+        Err(status) => format!("calling {name} failed: {status:?}"),
+    };
+    (CMD_FAILED, Some(said))
+}
+
+fn cmd_cmd(name: &str, args: &[String], allow_open: bool) -> ExitCode {
+    use rsbinder::shell::{FileOpener, OpenRefusal, Stdio};
+
+    let Some(binder) = hub::check_service(name) else {
+        eprintln!("rsb_service: {name}: not registered (or not visible to this caller)");
+        return ExitCode::from(CMD_FAILED);
+    };
+    let opener = if allow_open {
+        FileOpener::any_uid()
+    } else {
+        FileOpener::same_uid()
+    };
+    let service = name.to_owned();
+    let opener = opener.on_refusal(move |path, why| {
+        eprintln!("rsb_service: {service} asked to open {path:?}: {why}");
+        if matches!(why, OpenRefusal::OtherUid(_)) {
+            eprintln!(
+                "  The file would be opened with this user's access. \
+                 `rsb_service cmd --allow-open` opens it."
+            );
+        }
+    });
+    // The service reads and writes the three directly: a command may be interactive.
+    let outcome = rsbinder::shell::run(&binder, args, Stdio::inherit(), Some(&opener));
+    let (code, said) = cmd_exit(name, outcome);
+    if let Some(said) = said {
+        eprintln!("rsb_service: {said}");
+    }
+    ExitCode::from(code)
+}
+
+/// `cmd`'s service name and the arguments the service is passed.
+fn cmd_line(m: &clap::ArgMatches) -> (String, Vec<String>) {
+    let mut line = m
+        .get_many::<String>("line")
+        .expect("line is a required argument")
+        .cloned();
+    let name = line.next().expect("line takes one value or more");
+    (name, line.collect())
+}
+
 /// Separate from `main` so a test can run clap's `debug_assert` on it.
 fn cli() -> clap::Command {
     let cli = commands();
@@ -494,6 +565,45 @@ fn commands() -> clap::Command {
                         .num_args(0..)
                         .allow_hyphen_values(true)
                         .help("Arguments passed through to the service's dump handler"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("cmd")
+                .about("Run a shell command of a service (Android's `cmd`)")
+                .long_about(
+                    "Run a shell command of a service, as Android's `cmd` does: the service \
+                     interprets ARGS in its own process, reading this terminal's stdin and \
+                     writing its stdout and stderr.\n\n\
+                     Exit status: the service's own, 0 to 254. 255 when the command could \
+                     not be run or did not end with such a status (the service is not \
+                     registered, refused the caller, has no shell command, or died); stderr \
+                     then says which. The other commands' 1 and 2 are not used here, as a \
+                     service returns them itself.\n\n\
+                     There is no timeout: a service that does not answer is left with \
+                     Ctrl-C, or by running this under timeout(1).",
+                )
+                .arg(
+                    clap::Arg::new("allow-open")
+                        .long("allow-open")
+                        .action(clap::ArgAction::SetTrue)
+                        .help(
+                            "Open the files the service asks for even when it runs as \
+                             another uid. They are opened with this user's access: as root, \
+                             the service reads, creates and truncates what root can",
+                        ),
+                )
+                .arg(
+                    clap::Arg::new("line")
+                        .value_name("NAME [ARGS]...")
+                        .required(true)
+                        .index(1)
+                        .num_args(1..)
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true)
+                        .help(
+                            "The service, then its arguments. Everything after NAME is the \
+                             service's, options of rsb_service included",
+                        ),
                 ),
         )
         .after_help(
@@ -681,15 +791,20 @@ fn main() -> ExitCode {
     };
     #[cfg(not(feature = "broker"))]
     let what = "open the binder device";
-    // 0 threads: none the kernel asks for; a topic subscription starts the pool thread it needs.
+    // `cmd` keeps 1 and 2 for the service's own status.
+    let unanswerable = match matches.subcommand_name() {
+        Some("cmd") => CMD_FAILED,
+        _ => exit::ERR,
+    };
+    // 0 threads: none the kernel asks for; `cmd` and a topic subscription start the one they need.
     if let Err(e) = ProcessState::init(&path, 0) {
         eprintln!("rsb_service: cannot {what} {path}: {e:?}");
-        return ExitCode::from(exit::ERR);
+        return ExitCode::from(unanswerable);
     }
     // `check_service` maps a missing hub to None, which would read as exit 1, not 2.
     if let Err(e) = hub::default() {
         eprintln!("rsb_service: no service manager on {path}: {e}");
-        return ExitCode::from(exit::ERR);
+        return ExitCode::from(unanswerable);
     }
 
     fn name_of(m: &clap::ArgMatches) -> &str {
@@ -763,6 +878,10 @@ fn main() -> ExitCode {
             };
             cmd_dump(name_of(m), &args, timeout)
         }
+        Some(("cmd", m)) => {
+            let (name, args) = cmd_line(m);
+            cmd_cmd(&name, &args, m.get_flag("allow-open"))
+        }
         // Unreachable: `subcommand_required` rejects this before we get here.
         _ => ExitCode::from(exit::ERR),
     }
@@ -802,6 +921,65 @@ mod tests {
         );
         let (timeout, args) = dump_line(&["rsb_service", "dump", "manager", "-a", "x"]);
         assert_eq!((timeout, args), (10.0, vec!["-a".into(), "x".into()]));
+    }
+
+    /// Plan 24 AC-24.12: after NAME nothing is `rsb_service`'s, its own options included.
+    #[test]
+    fn cmd_passes_everything_after_the_name_to_the_service() {
+        let parse = |line: &[&str]| {
+            let matches = cli().try_get_matches_from(line).expect("parses");
+            let (_, m) = matches.subcommand().expect("a subcommand");
+            let (name, args) = cmd_line(m);
+            (m.get_flag("allow-open"), name, args)
+        };
+        let words = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse(&["rsb_service", "cmd", "svc"]),
+            (false, "svc".into(), vec![])
+        );
+        let line = ["rsb_service", "cmd", "--allow-open", "svc", "-a", "--", "x"];
+        assert_eq!(
+            parse(&line),
+            (true, "svc".into(), words(&["-a", "--", "x"]))
+        );
+        let theirs = [
+            "--allow-open",
+            "--help",
+            "-V",
+            "--device",
+            "d",
+            "--timeout=1",
+        ];
+        let line = [&["rsb_service", "cmd", "svc"][..], &theirs[..]].concat();
+        assert_eq!(parse(&line), (false, "svc".into(), words(&theirs)));
+        assert!(cli().try_get_matches_from(["rsb_service", "cmd"]).is_err());
+    }
+
+    /// Plan 24 D7: 0..=254 are the handler's; everything else is 255 and a line on stderr.
+    #[test]
+    fn cmd_exits_with_the_handlers_status_or_255() {
+        use rsbinder::StatusCode;
+
+        for code in [0, 1, 2, 254] {
+            assert_eq!(cmd_exit("svc", Ok(code)), (code as u8, None));
+        }
+        let failed = |outcome| {
+            let (code, said) = cmd_exit("svc", outcome);
+            assert_eq!(code, CMD_FAILED);
+            said.expect("a failure says why")
+        };
+        assert_eq!(
+            failed(Ok(-38)),
+            "svc returned status -38 (InvalidOperation)"
+        );
+        assert_eq!(
+            failed(Ok(255)),
+            "svc returned status 255, which is outside 0..=254"
+        );
+        assert!(failed(Ok(256)).contains("256"));
+        assert_eq!(failed(Err(StatusCode::DeadObject)), "svc died");
+        assert!(failed(Err(StatusCode::PermissionDenied)).contains("refused the command"));
+        assert!(failed(Err(StatusCode::BadValue)).contains("BadValue"));
     }
 
     /// The reader's timeout ends a dump whose writer keeps the pipe open and writes no more.

@@ -341,8 +341,7 @@ impl<T: Remotable> Inner<T> {
                 self.remotable.on_dump_fd(fd, argv.as_slice())
             }
             SHELL_COMMAND_TRANSACTION => {
-                log::error!("SHELL_COMMAND_TRANSACTION is not supported.");
-                Err(StatusCode::InvalidOperation)
+                crate::shell::dispatch(_reader, |cmd| self.remotable.on_shell_command(cmd))
             }
             SYSPROPS_TRANSACTION => {
                 log::error!("SYSPROPS_TRANSACTION is not supported.");

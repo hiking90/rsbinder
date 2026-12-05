@@ -39,6 +39,18 @@ The additions and fixes themselves are listed in
 - `end` after an awaited ring `send_async` whose record failed other than by
   timing out sends the caller's end. In 0.13.0 it sent `EX_ILLEGAL_STATE` naming
   that item.
+- An interface method named `shell_command` is refused, by `rsbinder-aidl` and
+  by `#[rsbinder::interface]`: `Interface` now has an item of that name, and a
+  second one on the interface's trait is ambiguous on `dyn IFoo` (E0034), as
+  `dump` already was. Rename the method. AIDL's own spelling, `shellCommand`,
+  is another name and is unaffected.
+- A service sent `SHELL_COMMAND_TRANSACTION` (`adb shell cmd <service>`)
+  answers it. In 0.13.0 the transaction failed with `INVALID_OPERATION`, and
+  `cmd` printed `Failure calling service`. Now the transaction succeeds, the
+  caller's stderr gets `No shell command implementation.`, and the result
+  receiver gets `INVALID_OPERATION`, unless the service implements
+  [`Interface::shell_command`](./service-manager.md#shell-commands). A caller
+  that is neither root nor the allowed uid is refused with `PERMISSION_DENIED`.
 - `hub::ServiceManager` is `#[non_exhaustive]`. A `match` on the value
   `hub::default()` returns needs a `_` arm; one that names every variant of
   your build no longer compiles. An `if let` on one variant is unchanged.

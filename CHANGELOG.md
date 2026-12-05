@@ -49,6 +49,13 @@ peers; peers of either release still subscribe to each other.
   recipients have run: those run on the session's reaper thread.
 - `end` after an awaited ring `send_async` whose record failed other than by
   timing out sends the caller's end, where it sent `EX_ILLEGAL_STATE`.
+- An interface method named `shell_command` is refused by `rsbinder-aidl` and
+  `#[rsbinder::interface]` ("collides with an item of the generated Rust
+  trait"), as `dump` is: `Interface::shell_command` is new. AIDL's
+  `shellCommand` is unaffected.
+- `SHELL_COMMAND_TRANSACTION` is answered, where it failed with
+  `INVALID_OPERATION`: see "Shell commands" under Added for what a service
+  without a handler now answers.
 - `hub::ServiceManager` is `#[non_exhaustive]`: a `match` on it outside
   rsbinder needs a wildcard arm. A later `IServiceManager` generation, such as
   the one that appends `checkServiceAccess` (`android-16.0.0_r3`), is then a
@@ -221,6 +228,30 @@ peers; peers of either release still subscribe to each other.
 
 ### Added
 
+- Shell commands (plan 24): AOSP's `SHELL_COMMAND_TRANSACTION`, the
+  transaction under `adb shell cmd <service> <args>`, on kernel binder, the
+  broker and Unix RPC sessions that carry file descriptors.
+  - Service: `Interface::shell_command(&self, &shell::ShellCommand) ->
+    Result<i32>` receives the command line and the caller's stdin, stdout and
+    stderr, and returns the exit code; `ShellCommand::open_file` asks the
+    caller to open a file (`IShellCallback`). `Remotable::on_shell_command`
+    is what the transaction calls; generated `Bn*` types, `Strong<I>` and
+    `bridge::Delegating` forward it. Before the handler runs rsbinder refuses
+    a caller that is neither root nor, on Android, `AID_SHELL`, and elsewhere
+    the service's own effective uid. A service without a handler writes `No
+    shell command implementation.` to the caller's stderr and answers
+    `INVALID_OPERATION` through the result receiver. A handler's `Err`
+    reaches the caller through the receiver and does not fail the
+    transaction; a handler that panics still answers, with `-1`.
+  - Caller: `shell::run` sends the command and waits for the exit code or
+    the service's death; `RemoteProxy::shell_command` is the transaction
+    alone. `shell::FileOpener` opens the files a service asks for, for a
+    service of the caller's own uid (`same_uid`) or of any (`any_uid`).
+  - `rsb_service cmd [--allow-open] NAME [ARGS]...` runs a command with the
+    terminal's stdin, stdout and stderr. It exits with the handler's status,
+    0 to 254, and with 255 and a line on stderr for everything else: a
+    service that is not registered, refused the caller, has no handler, died,
+    or returned a status outside that range.
 - FreeBSD: shared memory heaps (`MemoryHeapBase`, `SharedMemory`, large
   blobs), FMQ, a stream's ring and topics, over the broker below (plan 22).
   `rsbinder_fmq::shm` makes memfds and waits on a shared word with

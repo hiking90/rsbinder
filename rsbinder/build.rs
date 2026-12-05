@@ -81,6 +81,14 @@ fn main() {
         &["aidl/cancel/android/os/ICancellationSignal.aidl"],
         "cancellation_signal.rs",
     );
+    // Plan 24: the two binders a `SHELL_COMMAND_TRANSACTION` carries; rsbinder is both sides.
+    generate(
+        &[
+            "aidl/shell/com/android/internal/os/IResultReceiver.aidl",
+            "aidl/shell/com/android/internal/os/IShellCallback.aidl",
+        ],
+        "shell.rs",
+    );
     // AOSP FMQ AIDL (plans/12-fmq.md): rsbinder-aidl maps user imports to it, so built once here.
     generate(
         &[

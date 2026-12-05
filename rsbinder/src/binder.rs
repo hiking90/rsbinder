@@ -179,6 +179,29 @@ pub trait Interface: Send + Sync {
     fn dump_fd(&self, fd: std::os::fd::OwnedFd, args: &[String]) -> Result<()> {
         self.dump(&mut std::fs::File::from(fd), args)
     }
+
+    /// Shell command handler for this Binder object: what
+    /// `adb shell cmd <service> <args>` and `rsb_service cmd <name> <args>`
+    /// run (AOSP `SHELL_COMMAND_TRANSACTION`).
+    ///
+    /// `cmd` holds the command line and the caller's stdin, stdout and
+    /// stderr. `Ok(code)` is the exit code the caller's shell sees. An `Err`
+    /// reaches the caller as that status's number in place of an exit code;
+    /// it does not fail the transaction unless the caller passed no result
+    /// receiver.
+    ///
+    /// Return a code in `0..=254`: `rsb_service cmd` exits with 255 for its
+    /// own failures and for a result outside that range.
+    ///
+    /// The default writes `No shell command implementation.` to the caller's
+    /// stderr and returns [`StatusCode::InvalidOperation`].
+    ///
+    /// rsbinder has already refused a caller whose uid is not allowed before
+    /// this runs, and the call holds a binder thread until it returns; see
+    /// the [`shell`](crate::shell) module.
+    fn shell_command(&self, cmd: &crate::shell::ShellCommand) -> Result<i32> {
+        crate::shell::not_implemented(cmd)
+    }
 }
 
 /// Trait for converting a generic Binder object into a specific Binder
@@ -687,6 +710,40 @@ pub trait RemoteProxy {
         self.submit_transact(DUMP_TRANSACTION, &send, FLAG_CLEAR_BUF)?;
         Ok(())
     }
+
+    /// Send `SHELL_COMMAND_TRANSACTION` to the remote binder: AOSP
+    /// `IBinder::shellCommand`, the transaction under `adb shell cmd`. The
+    /// remote's handler is [`Remotable::on_shell_command`], which the AIDL
+    /// backend routes to [`Interface::shell_command`].
+    /// [`shell::run`](crate::shell::run) is this call plus the result
+    /// receiver and the wait for its answer.
+    ///
+    /// The descriptors in `io` are borrowed: the request carries duplicates,
+    /// as AOSP's `writeFileDescriptor` does. `callback` is an
+    /// `IShellCallback` binder the service may ask to open files, `result`
+    /// an `IResultReceiver` binder the exit code is sent to as a oneway
+    /// call; either may be absent.
+    ///
+    /// The call returns when the remote handler has returned. Its `Ok` says
+    /// the command was run, not that it succeeded: the exit code goes to
+    /// `result`. Without `result`, a handler's `Err` is this call's error.
+    ///
+    /// Over RPC the descriptors travel in the session's file descriptor
+    /// table, as for [`dump`](Self::dump): a session without
+    /// `FileDescriptorTransportMode::Unix` fails with
+    /// [`StatusCode::FdsNotAllowed`] before anything is sent.
+    fn shell_command(
+        &self,
+        io: crate::shell::Stdio<'_>,
+        args: &[String],
+        callback: Option<&SIBinder>,
+        result: Option<&SIBinder>,
+    ) -> Result<()> {
+        let mut send = self.prepare_transact(false)?;
+        crate::shell::write_request(&mut send, io, args, callback, result)?;
+        self.submit_transact(SHELL_COMMAND_TRANSACTION, &send, 0)?;
+        Ok(())
+    }
 }
 
 /// Where a generated proxy sends a call: a remote binder through its
@@ -888,6 +945,14 @@ pub trait Remotable: Send + Sync {
     /// it to [`Interface::dump_fd`], so a service can keep the fd past the call.
     fn on_dump_fd(&self, fd: std::os::fd::OwnedFd, args: &[String]) -> Result<()> {
         self.on_dump(&mut std::fs::File::from(fd), args)
+    }
+
+    /// What a `SHELL_COMMAND_TRANSACTION` calls, once rsbinder has read the
+    /// request and accepted the caller. Generated `Bn*` types forward it to
+    /// [`Interface::shell_command`], whose documentation states what the
+    /// return value means; the default is the same as that method's.
+    fn on_shell_command(&self, cmd: &crate::shell::ShellCommand) -> Result<i32> {
+        crate::shell::not_implemented(cmd)
     }
 
     /// The AIDL method name for a transaction code, for tracing and
@@ -2029,6 +2094,10 @@ impl<I: FromIBinder + ?Sized> Interface for Strong<I> {
 
     fn dump_fd(&self, fd: std::os::fd::OwnedFd, args: &[String]) -> Result<()> {
         (**self).dump_fd(fd, args)
+    }
+
+    fn shell_command(&self, cmd: &crate::shell::ShellCommand) -> Result<i32> {
+        (**self).shell_command(cmd)
     }
 }
 

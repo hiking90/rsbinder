@@ -144,6 +144,7 @@ $ rsb_service declared com.example.IFoo/default     # is it even configured?
 $ rsb_service instances com.example.IFoo            # every declared instance
 $ rsb_service connection com.example.IFoo/default   # declared ip:port, if any
 $ rsb_service dump manager                          # rsb_hub's own registry
+$ rsb_service cmd com.example.IFoo/default status   # a service's own command line
 ```
 
 `dump manager` is the one with no Android equivalent — AOSP's
@@ -218,6 +219,63 @@ each name's fields; the totals — the rule and declaration counts,
 `death subscriptions`, `hidden by policy`, and the
 [topic registry](#topic-names)'s line with its counters — go to every
 caller that holds `list`.
+
+### Shell commands
+
+`rsb_service cmd NAME ARGS...` is Android's `cmd`: it hands the service a
+command line and this terminal's stdin, stdout and stderr, the service
+interprets the arguments inside its own process, and its answer is the exit
+status. A service gets an operator's command line this way without a method
+in its AIDL interface. The service implements `Interface::shell_command`:
+
+```rust,ignore
+use std::io::Write;
+use rsbinder::shell::ShellCommand;
+
+impl rsbinder::Interface for MyService {
+    fn shell_command(&self, cmd: &ShellCommand) -> rsbinder::Result<i32> {
+        match cmd.args().first().map(String::as_str) {
+            Some("status") => {
+                writeln!(cmd.stdout(), "connections: {}", self.connections())?;
+                Ok(0)
+            }
+            _ => {
+                writeln!(cmd.stderr(), "usage: status")?;
+                Ok(1)
+            }
+        }
+    }
+}
+```
+
+The same handler answers `adb shell cmd <name> status` on Android, and
+`rsbinder::shell::run` is the caller's side for a program of your own,
+against rsbinder, C++, NDK and Java services alike.
+
+- **Who may call.** rsbinder refuses a caller before the handler runs unless
+  it is root or, on Android, the shell uid (2000), and elsewhere the uid the
+  service runs as. The handler can narrow that with
+  `cmd.calling_uid()`. The handler runs with the service's privileges on
+  arguments the caller chose, so treat them as input.
+- **Exit status.** `rsb_service cmd` exits with the handler's `Ok(code)` for
+  0 to 254. Everything else is 255 with a line on stderr saying which: the
+  name is not registered, the service refused the caller, it has no shell
+  command, it died, or it returned an error or a code outside that range.
+  This differs from the other commands' `1` and `2`, which a handler returns
+  itself.
+- **Everything after `NAME` is the service's**, options of `rsb_service`
+  included: `rsb_service cmd foo --help` asks `foo` for help.
+- **The handler holds a binder thread** until it returns, and reads the
+  terminal directly, so a command may prompt. Leaving the caller with Ctrl-C
+  does not stop the handler. There is no timeout: run the command under
+  `timeout(1)` where one is needed.
+- **Files.** A handler that takes a file name asks the caller to open it
+  (`cmd.open_file(path, "r")`), so the path is the operator's, relative to
+  the operator's directory, and opened with the operator's access.
+  `rsb_service cmd` does that for a service running as the same uid. For a
+  service of another uid it refuses and says so, since the service would be
+  reading or truncating files with the caller's access (as root, any file);
+  `--allow-open` before `NAME` permits it.
 
 ## Registering a Service
 

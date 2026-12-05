@@ -271,6 +271,10 @@ macro_rules! __declare_binder_interface_adapter {
                 self.0.as_sync().dump_fd(_fd, _args)
             }
 
+            fn on_shell_command(&self, _cmd: &$crate::shell::ShellCommand) -> $crate::Result<i32> {
+                self.0.as_sync().shell_command(_cmd)
+            }
+
             fn transaction_name(code: $crate::TransactionCode) -> ::core::option::Option<&'static str> where Self: Sized {
                 Self::__TRANSACTION_NAMES.and_then(|names| $crate::__transaction_name(names, code))
             }
@@ -409,6 +413,10 @@ macro_rules! __declare_binder_interface_sync {
 
             fn on_dump_fd(&self, _fd: ::std::os::fd::OwnedFd, _args: &[::std::string::String]) -> $crate::Result<()> {
                 self.0.dump_fd(_fd, _args)
+            }
+
+            fn on_shell_command(&self, _cmd: &$crate::shell::ShellCommand) -> $crate::Result<i32> {
+                self.0.shell_command(_cmd)
             }
 
             fn transaction_name(code: $crate::TransactionCode) -> ::core::option::Option<&'static str> where Self: Sized {

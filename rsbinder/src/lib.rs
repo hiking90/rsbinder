@@ -344,6 +344,9 @@ pub mod blob;
 // Cooperative cancellation (`android.os.ICancellationSignal`); plain comment, as for `entry`.
 pub mod cancel;
 
+// Shell commands (`SHELL_COMMAND_TRANSACTION`); plain comment, same reason as `cancel` above.
+pub mod shell;
+
 // Streaming with credit-based back-pressure; plain comment, same reason as `cancel` above.
 pub mod stream;
 
