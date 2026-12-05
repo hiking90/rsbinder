@@ -586,7 +586,12 @@ fn render_source_with(args: &Args, item: &ItemTrait, enabled_async: bool) -> syn
         let bare = strip_raw(&ident);
         if matches!(
             bare,
-            "descriptor" | "getDefaultImpl" | "setDefaultImpl" | "dump" | "as_binder"
+            "descriptor"
+                | "getDefaultImpl"
+                | "setDefaultImpl"
+                | "dump"
+                | "as_binder"
+                | "shell_command"
         ) {
             return Err(syn::Error::new_spanned(
                 &f.sig.ident,
@@ -2689,6 +2694,7 @@ interface IGolden11 {
             "setDefaultImpl",
             "dump",
             "as_binder",
+            "shell_command",
         ] {
             let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
             let err = reject(quote! {

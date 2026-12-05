@@ -125,6 +125,10 @@ impl<I: FromIBinder + ?Sized, H: Send + Sync> Interface for Delegating<I, H> {
     fn dump_fd(&self, fd: std::os::fd::OwnedFd, args: &[String]) -> crate::Result<()> {
         self.upstream.dump_fd(fd, args)
     }
+
+    fn shell_command(&self, cmd: &crate::shell::ShellCommand) -> crate::Result<i32> {
+        self.upstream.shell_command(cmd)
+    }
 }
 
 impl<I: FromIBinder + std::fmt::Debug + ?Sized, H: std::fmt::Debug> std::fmt::Debug
