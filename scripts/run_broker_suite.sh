@@ -161,7 +161,7 @@ if $LINUX; then
     stop
     SVC_PID=
     HUB_PID=
-    for ac in pipe cancel observer work_source mmap_size stream; do
+    for ac in pipe cancel observer work_source mmap_size stream shell_cmd; do
         log="$LOG_DIR/ac_$ac.log"
         if RSB_HUB_ARGS="${SOCKET[*]}" bash "tests/scripts/run_${ac}_ac.sh" \
             > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then

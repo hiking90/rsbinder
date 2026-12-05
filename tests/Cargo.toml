@@ -79,6 +79,11 @@ path = "tests/observer_rpc.rs"
 required-features = ["rpc"]
 
 [[test]]
+name = "shell_rpc"
+path = "tests/shell_rpc.rs"
+required-features = ["rpc"]
+
+[[test]]
 name = "stream_rpc"
 path = "tests/stream_rpc.rs"
 required-features = ["rpc"]
