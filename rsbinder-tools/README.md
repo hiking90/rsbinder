@@ -25,8 +25,8 @@ built with rsbinder's `broker` feature reach it with `ProcessState::init` on
 that path, or with `init_default` on a machine that has no binder device.
 `--socket-mode`, `--socket-owner` and `--socket-group` decide who may connect
 (default `0600`), and `--socket-threads` how many threads read and write the
-broker's sockets (default 1). Android's libbinder cannot connect to it. It builds from the
-repository only: the broker's crate is not published yet.
+broker's sockets (default 1). Android's libbinder cannot connect to it. The
+broker is the crate [`rsbinder-broker`](https://crates.io/crates/rsbinder-broker).
 
 ### From source
 ```bash

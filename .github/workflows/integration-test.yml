@@ -2,7 +2,7 @@ name: Integration Test
 
 # Combined Linux + Android + macOS RPC integration test suite — manual
 # trigger only. A fourth job runs the topic fleet on the arm64 Linux runner,
-# a fifth the broker suite in a FreeBSD VM.
+# a fifth and a sixth the broker suite on Linux and in a FreeBSD VM.
 #
 # All jobs are cost-sensitive (the Linux binder job builds the workspace
 # and loops cargo test against a live rsb_hub; the Android matrix boots
@@ -11,7 +11,7 @@ name: Integration Test
 # push/pull_request — the maintainer dispatches the workflow when
 # integration coverage is wanted (e.g. before cutting a release, or to
 # validate a fix that touches binder/IPC/RPC paths). A single dispatch
-# runs all five in parallel, which is the "one request runs all tests"
+# runs all six in parallel, which is the "one request runs all tests"
 # entry point.
 #
 # Scope split with `build.yml`:
@@ -52,6 +52,11 @@ on:
         type: boolean
       run_macos:
         description: 'Run the macOS RPC integration test'
+        required: false
+        default: true
+        type: boolean
+      run_linux_broker:
+        description: 'Run the broker suite on Linux'
         required: false
         default: true
         type: boolean
@@ -700,6 +705,68 @@ jobs:
           if-no-files-found: ignore
 
   # --------------------------------------------------------------------------
+  # Linux broker suite — the driver-backed suites on the user-space broker
+  # (plan 21), in a user and mount namespace that hides any binder device
+  # --------------------------------------------------------------------------
+  linux-broker-test:
+    name: Linux Broker Suite
+    if: github.actor == github.repository_owner && github.event.inputs.run_linux_broker != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUST_BACKTRACE: 1
+      # The release profile's settings on the dev profile, as in the FreeBSD job: the scripts
+      # run target/debug/, and the topic fleet's nodes, unoptimized, take about three of the
+      # runner's four cores.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 3
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: false
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: false
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Allow unprivileged user namespaces
+        # run_broker_suite.sh re-executes itself under `unshare -Urm`; Ubuntu's AppArmor
+        # refuses that to an unconfined process unless this is 0.
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -Urm true || {
+            echo "::error::unprivileged user namespaces are unavailable on this runner"
+            exit 1
+          }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Broker suite, one I/O thread
+        run: BROKER_THREADS=1 LOG_DIR=target/broker-suite-1 bash scripts/run_broker_suite.sh
+
+      - name: Broker suite, four I/O threads
+        # Wakes between I/O threads are a path one thread never takes.
+        run: BROKER_THREADS=4 LOG_DIR=target/broker-suite-4 bash scripts/run_broker_suite.sh
+
+      - name: Collect the suite logs
+        if: always()
+        run: |
+          mkdir -p linux-broker-logs
+          cp -R target/broker-suite-* linux-broker-logs/ 2>/dev/null || true
+          # A failed fleet run keeps its directory: each node's events and the controller's log.
+          cp -R target/tmp/topic-fleet linux-broker-logs/ 2>/dev/null || true
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-broker-logs-${{ github.run_attempt }}
+          path: linux-broker-logs/
+          if-no-files-found: ignore
+
+  # --------------------------------------------------------------------------
   # FreeBSD broker suite — the driver-backed suites on the user-space broker
   # (plan 21), shared memory, FMQ and topics included (plan 22), on a system
   # with no binder driver
@@ -719,7 +786,8 @@ jobs:
     name: FreeBSD Broker Suite
     if: github.actor == github.repository_owner && github.event.inputs.run_freebsd != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Two passing runs took 19 minutes, 3 of them updating and rebooting the VM.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -769,8 +837,7 @@ jobs:
           rustc --version
           # The release profile's settings (the workspace changes none) on the dev profile, as
           # the scripts run target/debug/: an unoptimized build in this VM cannot keep up with
-          # the topic fleet's 1 MB records at 10 Hz, and a subscriber that falls behind never
-          # waits, so it never answers the controller's `stats`.
+          # the topic fleet's 1 MB records at 10 Hz.
           cat > "$HOME/ci.env" <<'EOF'
           . "$HOME/.cargo/env"
           export CARGO_INCREMENTAL=0 RUST_BACKTRACE=1

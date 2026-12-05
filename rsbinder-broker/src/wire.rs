@@ -56,6 +56,10 @@
 use std::fmt;
 
 /// The version [`ToBroker::Hello`] and [`FromBroker::HelloOk`] carry.
+///
+/// A release that changes any frame raises it. The broker refuses a
+/// `Hello` of another version, so a process and its broker come from one
+/// release.
 pub const VERSION: u32 = 1;
 
 /// In the `flags` of a [`ToBroker::Reply`]: the sender waits for

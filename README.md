@@ -23,6 +23,7 @@ Compatibility holds at each layer: the kernel driver protocol, the parcel wire, 
 | [rsbinder-macros](rsbinder-macros/README.md) | [![](https://img.shields.io/crates/v/rsbinder-macros.svg)](https://crates.io/crates/rsbinder-macros) | `#[rsbinder::interface]`: an interface as a Rust trait, without `.aidl` |
 | [rsbinder-fmq](rsbinder-fmq/README.md) | [![](https://img.shields.io/crates/v/rsbinder-fmq.svg)](https://crates.io/crates/rsbinder-fmq) | Android's Fast Message Queue (`libfmq`) and the shared-memory primitives under it |
 | [rsbinder-topic](rsbinder-topic/README.md) | [![](https://img.shields.io/crates/v/rsbinder-topic.svg)](https://crates.io/crates/rsbinder-topic) | One publisher, many subscribers, records in shared memory (experimental) |
+| [rsbinder-broker](rsbinder-broker/README.md) | [![](https://img.shields.io/crates/v/rsbinder-broker.svg)](https://crates.io/crates/rsbinder-broker) | A user-space broker in the binder driver's place, for systems without one, such as FreeBSD (experimental) |
 | [rsbinder-tools](rsbinder-tools/README.md) | [![](https://img.shields.io/crates/v/rsbinder-tools.svg)](https://crates.io/crates/rsbinder-tools) | `rsb_hub` (service manager for Linux), `rsb_device`, `rsb_service` |
 
 ## Platform Support

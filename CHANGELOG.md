@@ -236,9 +236,9 @@ peers; peers of either release still subscribe to each other.
   `write_refused`; `shared_memory::is_supported()` is `true` on FreeBSD.
 - **Experimental:** feature `broker` (off by default, plan 21). On a system
   without the binder driver, `ProcessState::init` on the path of a Unix
-  socket connects to a user-space broker (`rsbinder-broker`, unpublished)
-  that does the driver's work between processes; a device node is the
-  driver as before. Everything above the driver is the same code: proxies,
+  socket connects to a user-space broker (the new crate `rsbinder-broker`,
+  published at the workspace version) that does the driver's work between
+  processes; a device node is the driver as before. Everything above the driver is the same code: proxies,
   native objects, `Parcel`, death notifications, file descriptors, the
   thread pool. `ProcessState::init_on_broker` is for the process the broker
   runs in, the only one that can become the context manager. This is

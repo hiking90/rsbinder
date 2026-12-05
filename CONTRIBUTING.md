@@ -227,13 +227,15 @@ workspace version. All of them are published in dependency order, since
 each must already be on crates.io before the next one can resolve it:
 
 1. `rsbinder-fmq` — depends on no other crate here.
-2. `rsbinder-aidl`
-3. `rsbinder-macros` — depends on `rsbinder-aidl`.
-4. `rsbinder` — requires `rsbinder-fmq`, and names `rsbinder-macros` behind
-   the `macros` feature with a version requirement.
-5. `rsbinder-topic` — depends on `rsbinder` and builds its AIDL with
+2. `rsbinder-broker` — depends on no other crate here.
+3. `rsbinder-aidl`
+4. `rsbinder-macros` — depends on `rsbinder-aidl`.
+5. `rsbinder` — requires `rsbinder-fmq`, and names `rsbinder-macros` behind
+   the `macros` feature and `rsbinder-broker` behind the `broker` feature,
+   each with a version requirement.
+6. `rsbinder-topic` — depends on `rsbinder` and builds its AIDL with
    `rsbinder-aidl`.
-6. `rsbinder-tools`
+7. `rsbinder-tools` — names `rsbinder-broker` behind its `broker` feature.
 
 The workspace requires `rsbinder-aidl` with `=` (generated code calls
 hidden items of the `rsbinder` it was generated for), so a version bump
