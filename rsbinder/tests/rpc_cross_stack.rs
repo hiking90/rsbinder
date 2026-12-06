@@ -281,19 +281,11 @@ fn registration_refuses_a_remote_binder() {
 /// Socket path that unlinks itself on drop, even after a failed assertion.
 struct SockPath(std::path::PathBuf);
 
+mod common;
+
 impl SockPath {
     fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rsb_xstack_{}_{}_{}.sock",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        SockPath(p)
+        SockPath(common::sock_path(&format!("rsb_xstack_{tag}")))
     }
 }
 

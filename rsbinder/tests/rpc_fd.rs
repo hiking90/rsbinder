@@ -153,18 +153,10 @@ fn call_len_of(root: &SIBinder, pfd: &ParcelFileDescriptor) -> Result<i32> {
     r.read::<i32>()
 }
 
+mod common;
+
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "rsb_rpcfd_{}_{}_{}.sock",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    p
+    common::sock_path(&format!("rsb_rpcfd_{tag}"))
 }
 
 /// Both peers opt in over UDS ⇒ fd passes both ways, valid + O_CLOEXEC at the receiver.

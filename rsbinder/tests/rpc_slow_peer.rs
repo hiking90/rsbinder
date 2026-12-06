@@ -47,7 +47,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,14 +107,10 @@ fn client_config() -> Arc<ClientConfig> {
     tls_fixtures::client_config_trusting(tls_fixtures::CA)
 }
 
-/// Named by a counter: the tests share `tag`s, and macOS `SystemTime` is µs.
+mod common;
+
 fn tmp_sock(tag: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "rsb_slow_{tag}_{}_{}.sock",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    common::sock_path(&format!("rsb_slow_{tag}"))
 }
 
 fn root_proxy(root: &SIBinder) -> &RpcProxy {

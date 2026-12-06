@@ -326,18 +326,10 @@ fn read_status(reply: &mut Parcel) -> Result<()> {
 
 // ---- harness --------------------------------------------------------
 
+mod common;
+
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "rsb_rpc_scn_{}_{}_{}.sock",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    p
+    common::sock_path(&format!("rsb_rpc_scn_{tag}"))
 }
 
 /// RAII teardown: stop, join, terminate and remove the socket on any drop path.

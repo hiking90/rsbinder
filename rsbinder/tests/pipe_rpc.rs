@@ -92,16 +92,11 @@ struct Bound {
     name: Vec<u8>,
 }
 
+mod common;
+
 impl Bound {
     fn new() -> Self {
-        let uniq = format!(
-            "rsb_pipe_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let uniq = format!("rsb_pipe_{}", common::unique());
         #[cfg(not(target_os = "android"))]
         {
             let mut path = std::env::temp_dir();

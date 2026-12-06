@@ -85,6 +85,7 @@ use rsbinder::{
     StatusCode, TransactionCode, Uri, FIRST_CALL_TRANSACTION,
 };
 
+mod common;
 mod tls_fixtures;
 use tls_fixtures::{
     certs, client_config_trusting, key, server_config, CA, ROGUE_CRT, ROGUE_KEY, SRV_CRT, SRV_KEY,
@@ -782,18 +783,7 @@ fn vsock_tls_loopback_e2e() {
 fn setup_unix_server_tls_e2e() {
     use rsbinder::rpc::RpcServer;
 
-    let path = {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rsb_rpc_unix_tls_{}_{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        p
-    };
+    let path = common::sock_path("rsb_rpc_unix_tls");
     let srv_cfg = server_config(SRV_CRT, SRV_KEY);
     let server = RpcServer::setup_unix_server_tls(&path, srv_cfg).expect("setup_unix_server_tls");
     server

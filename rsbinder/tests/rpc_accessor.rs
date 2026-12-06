@@ -172,18 +172,11 @@ fn make_mock_accessor(mock: MockAccessor) -> SIBinder {
 
 // ---- harness helpers ------------------------------------------------
 
+mod common;
+
 fn tmp_sock(tag: &str) -> PathBuf {
-    // Unique per test, PID and time; short prefix for macOS's 104-byte `sun_path`.
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "rsb_acc_{tag}_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    p
+    // A short prefix, for macOS's 104-byte `sun_path`.
+    common::sock_path(&format!("rsb_acc_{tag}"))
 }
 
 /// `RpcServer` (android-13+ wire, max=2 ⇒ android-16 v2) serving `EchoSvc`; drop stops it.

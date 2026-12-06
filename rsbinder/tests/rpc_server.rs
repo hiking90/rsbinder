@@ -505,18 +505,10 @@ impl EchoProxy {
     }
 }
 
+mod common;
+
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "rsb_rpc_{}_{}_{}.sock",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    p
+    common::sock_path(&format!("rsb_rpc_{tag}"))
 }
 
 /// Send a v1 outgoing attach header with `id` from no `RpcSession`; true if the server closes it.
