@@ -175,8 +175,8 @@ impl DumpWriter {
     /// call, which has returned by then.
     pub fn send_with(&self, fd: OwnedFd, render: impl FnOnce() -> Result<Vec<u8>>) -> Result<()> {
         let caller = CallingContext::current();
-        let who = format!("uid={} (pid={})", caller.uid, caller.pid);
-        {
+        let who = || format!("uid={} (pid={})", caller.uid, caller.pid);
+        let who = {
             let mut state = lock(&self.state);
             let State {
                 holder,
@@ -194,13 +194,16 @@ impl DumpWriter {
                     *refused_at = Some(now);
                     log::warn!(
                         "dump: refused {who}, the dump of {holder} is still being written \
-                         ({more} more refused since the last line)"
+                         ({more} more refused since the last line)",
+                        who = who()
                     );
                 }
                 return Err(StatusCode::WouldBlock);
             }
+            let who = who();
             *holder = Some(who.clone());
-        }
+            who
+        };
         let held = Held(Arc::clone(&self.state));
         let text = render()?;
         let stall = self.stall;

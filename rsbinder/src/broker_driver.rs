@@ -999,9 +999,9 @@ impl BrokerProcess {
                         link.pending.extend_from_slice(&failed);
                         continue;
                     }
-                    let mut frame = Vec::new();
+                    let start = batch.frames.len();
                     // SAFETY: the caller's contract.
-                    let made = unsafe { transaction(argument, reply, &mut frame) };
+                    let made = unsafe { transaction(argument, reply, &mut batch.frames) };
                     // A reply goes for it, this one or the failure in its place below.
                     if let (true, Ok(_) | Err(Errno::MSGSIZE), Some(link)) =
                         (reply, &made, &mut *link)
@@ -1013,15 +1013,18 @@ impl BrokerProcess {
                             batch.called |= waits;
                             // Descriptors go with the first byte of a write: this frame starts one.
                             if !descriptors.is_empty() {
+                                let frame = batch.frames.split_off(start);
                                 let flushed = self.write_batch(link.as_deref_mut(), batch);
                                 // On a thread's connection, the rest is made as `lost` has it.
                                 match flushed {
                                     Err(error) if link.is_none() => return Err(error),
                                     Err(_) => continue,
-                                    Ok(()) => batch.descriptors = descriptors,
+                                    Ok(()) => {
+                                        batch.descriptors = descriptors;
+                                        batch.frames.extend_from_slice(&frame);
+                                    }
                                 }
                             }
-                            batch.frames.extend_from_slice(&frame);
                             // A reply without objects: the broker sends nothing for it.
                             if let (true, Some(link)) = (completes, &mut *link) {
                                 let complete = binder::BR_TRANSACTION_COMPLETE.to_ne_bytes();

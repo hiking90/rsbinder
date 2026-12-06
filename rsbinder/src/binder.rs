@@ -1453,8 +1453,6 @@ impl SIBinder {
             // Identity from the `ProxyHandle`, not the cache (retired before `binder_died`).
             WIBinder {
                 inner: WIBinderInner::Proxy {
-                    handle: proxy_handle.handle(),
-                    generation: proxy_handle.generation(),
                     weak,
                     pin: Arc::clone(proxy_handle.pin()),
                 },
@@ -1687,11 +1685,10 @@ pub struct WIBinder {
     inner: WIBinderInner,
 }
 
+#[derive(Clone)]
 pub(crate) enum WIBinderInner {
-    /// `weak` upgrades; `(handle, generation)` is the identity, stable across a re-resolve.
+    /// `weak` upgrades; `pin`'s `(handle, generation)` is the identity, stable across a re-resolve.
     Proxy {
-        handle: u32,
-        generation: u64,
         weak: sync::Weak<dyn IBinder>,
         /// Keeps the cache entry and its `BC_INCREFS`, as a `wp<BpBinder>` keeps the `BpBinder`.
         pin: Arc<crate::process_state::HandlePin>,
@@ -1755,17 +1752,12 @@ impl Debug for WIBinder {
                 .field("strong_count", &weak.strong_count())
                 .field("weak_count", &weak.weak_count())
                 .finish(),
-            WIBinderInner::Proxy {
-                handle,
-                generation,
-                weak,
-                pin,
-            } => f
+            WIBinderInner::Proxy { weak, pin } => f
                 .debug_struct("WIBinder::Proxy")
-                .field("handle", handle)
+                .field("handle", &pin.handle())
                 // Read from the pin, which a later parcel read of the handle may have filled.
                 .field("stability", &pin.received_stability().get())
-                .field("generation", generation)
+                .field("generation", &pin.generation())
                 // Not the revived proxy's count, which `upgrade()` also reaches; reading it locks.
                 .field("downgraded_from_strong_count", &weak.strong_count())
                 .finish(),
@@ -1775,21 +1767,9 @@ impl Debug for WIBinder {
 
 impl Clone for WIBinder {
     fn clone(&self) -> Self {
-        let inner = match &self.inner {
-            WIBinderInner::Native(weak) => WIBinderInner::Native(sync::Weak::clone(weak)),
-            WIBinderInner::Proxy {
-                handle,
-                generation,
-                weak,
-                pin,
-            } => WIBinderInner::Proxy {
-                handle: *handle,
-                generation: *generation,
-                weak: sync::Weak::clone(weak),
-                pin: Arc::clone(pin),
-            },
-        };
-        Self { inner }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -1804,18 +1784,9 @@ impl PartialEq for WIBinder {
     fn eq(&self, other: &Self) -> bool {
         match (&self.inner, &other.inner) {
             (WIBinderInner::Native(a), WIBinderInner::Native(b)) => sync::Weak::ptr_eq(a, b),
-            (
-                WIBinderInner::Proxy {
-                    handle: ha,
-                    generation: ga,
-                    ..
-                },
-                WIBinderInner::Proxy {
-                    handle: hb,
-                    generation: gb,
-                    ..
-                },
-            ) => ha == hb && ga == gb,
+            (WIBinderInner::Proxy { pin: a, .. }, WIBinderInner::Proxy { pin: b, .. }) => {
+                a.handle() == b.handle() && a.generation() == b.generation()
+            }
             _ => false,
         }
     }

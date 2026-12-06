@@ -442,8 +442,8 @@ impl Drop for HandlePin {
 enum SlowPathPlan {
     /// Case (a): this thread's fresh pin; dropping it unused releases its `BC_INCREFS`.
     CaseA { pin: Arc<HandlePin> },
-    /// Case (b): the entry's pin, held through P3 so its `BC_INCREFS` stays.
-    CaseB { pin: Arc<HandlePin> },
+    /// Case (b): the entry's pin, only held so its `BC_INCREFS` stays; P3 reads the live entry's.
+    CaseB { _pin: Arc<HandlePin> },
 }
 
 /// Outcome of P1: a live entry (slow path done) or a [`SlowPathPlan`] for P2/P3.
@@ -452,14 +452,6 @@ enum SlowPathDecision {
     Cached(Arc<ProxyHandle>),
     /// Sub-cases (a)/(b) — proceed to P2 (IPC) and P3 (commit).
     NeedIpc(SlowPathPlan),
-}
-
-/// P2 output; each case carries its pin into P3.
-enum SlowPathReady {
-    /// Case (a): this thread's fresh pin, past P2's ping.
-    CaseA { pin: Arc<HandlePin> },
-    /// Case (b): only held, not read; P3 commits on the entry's live pin, this one or newer.
-    CaseB { _pin: Arc<HandlePin> },
 }
 
 /// Restores the thread's [`CallRestriction`] on drop, so P2's internal IPC cannot leak it.
@@ -1291,7 +1283,7 @@ impl ProcessState {
             }
             // Case (b): a `WIBinder` keeps the pin; it backs P3's BC_ACQUIRE (`attemptIncWeak`).
             if let Some(pin) = entry.pin.upgrade() {
-                return Ok(SlowPathDecision::NeedIpc(SlowPathPlan::CaseB { pin }));
+                return Ok(SlowPathDecision::NeedIpc(SlowPathPlan::CaseB { _pin: pin }));
             }
             // The pin is in its `Drop`, which leaves a replacing entry alone: case (a).
         }
@@ -1309,7 +1301,7 @@ impl ProcessState {
     }
 
     /// P2, lock released: `ping_binder(0)` (sdk >= 30).
-    fn slow_path_p2(&self, handle: u32, plan: SlowPathPlan) -> Result<SlowPathReady> {
+    fn slow_path_p2(&self, handle: u32, plan: SlowPathPlan) -> Result<SlowPathPlan> {
         // Test-only: the same-thread obituary test re-enters the cache here, lock released.
         #[cfg(test)]
         slow_path_p2_test_hook(handle);
@@ -1321,14 +1313,11 @@ impl ProcessState {
             // An error drops `plan` here, unlocked; a case-(a) pin's `Drop` then releases it.
             thread_state::ping_binder(handle)?;
         }
-        match plan {
-            SlowPathPlan::CaseA { pin } => Ok(SlowPathReady::CaseA { pin }),
-            SlowPathPlan::CaseB { pin } => Ok(SlowPathReady::CaseB { _pin: pin }),
-        }
+        Ok(plan)
     }
 
     /// P3: re-check races from P2 and commit; `None` re-runs P1.
-    fn slow_path_p3(&self, handle: u32, ready: SlowPathReady) -> Result<Option<Arc<ProxyHandle>>> {
+    fn slow_path_p3(&self, handle: u32, ready: SlowPathPlan) -> Result<Option<Arc<ProxyHandle>>> {
         // Declared first so it drops after the lock: watermark callbacks may re-enter the cache.
         let _proxy_count_defer = crate::proxy_count::CallbackDeferGuard::new();
         // Declared before the guard (and `ready` is a parameter) so every pin drops after the lock.
@@ -1346,9 +1335,9 @@ impl ProcessState {
             // Case (b), or another thread's commit during P2: revive the entry on its live pin.
             (_, Some(pin)) => pin,
             // Standard case (a), replacing an entry whose pin is in its `Drop`, if any.
-            (SlowPathReady::CaseA { pin }, _) => pin,
+            (SlowPathPlan::CaseA { pin }, _) => pin,
             // An obituary removed the entry, or replaced it with a dying pin: redo P1.
-            (SlowPathReady::CaseB { .. }, _) => return Ok(None),
+            (SlowPathPlan::CaseB { .. }, _) => return Ok(None),
         };
         commit_new_acquired(&mut handle_to_proxy, pin).map(Some)
     }

@@ -1029,10 +1029,6 @@ impl ThreadState {
         Some(queued - len)
     }
 
-    pub(crate) fn _strict_mode_policy(&self) -> i32 {
-        self.strict_mode_policy
-    }
-
     pub(crate) fn last_transaction_binder_flags(&self) -> u32 {
         match &self.transaction {
             Some(tr) => tr.last_transaction_binder_flags,
@@ -1289,17 +1285,6 @@ pub fn clear_propagate_work_source() {
 /// `IPCThreadState::shouldPropagateWorkSource` (`IPCThreadState.cpp:609`).
 pub fn should_propagate_work_source() -> bool {
     work_source().propagate
-}
-
-pub(crate) fn _setup_polling() -> Result<()> {
-    THREAD_STATE.with(|thread_state| -> Result<()> {
-        thread_state
-            .borrow_mut()
-            .out_parcel
-            .write_cmd::<u32>(&binder::BC_ENTER_LOOPER)
-    })?;
-    flush_commands()?;
-    Ok(())
 }
 
 enum UntilResponse {
@@ -2109,6 +2094,14 @@ fn queue_cmd(fallback: bool, build: impl Fn(&mut CommandStream) -> Result<()>) -
     }
 }
 
+/// [`queue_cmd`] with the thread-exit fallback, then a flush of what stayed in `out_parcel`.
+fn queue_then_flush(build: impl Fn(&mut CommandStream) -> Result<()>) -> Result<()> {
+    if let Queued::InThreadState = queue_cmd(true, build)? {
+        flush_if_needed()?;
+    }
+    Ok(())
+}
+
 /// One command of two words, as `inc_*` and `dec_*` write them.
 fn write_handle_cmd(out: &mut CommandStream, cmd: u32, handle: u32) -> Result<()> {
     out.write_cmd::<u32>(&cmd)?;
@@ -2161,25 +2154,13 @@ fn write_without_thread_state_with(
 /// Queues `BC_RELEASE`; after `THREAD_STATE`'s teardown, sends it on its own.
 pub(crate) fn dec_strong_handle(handle: u32) -> Result<()> {
     log::trace!("dec_strong_handle: {handle}");
-    let queued = queue_cmd(true, |out| {
-        write_handle_cmd(out, binder::BC_RELEASE, handle)
-    })?;
-    if let Queued::InThreadState = queued {
-        flush_if_needed()?;
-    }
-    Ok(())
+    queue_then_flush(|out| write_handle_cmd(out, binder::BC_RELEASE, handle))
 }
 
 /// Queues `BC_DECREFS`; after `THREAD_STATE`'s teardown, sends it on its own.
 pub(crate) fn dec_weak_handle(handle: u32) -> Result<()> {
     log::trace!("dec_weak_handle: {handle}");
-    let queued = queue_cmd(true, |out| {
-        write_handle_cmd(out, binder::BC_DECREFS, handle)
-    })?;
-    if let Queued::InThreadState = queued {
-        flush_if_needed()?;
-    }
-    Ok(())
+    queue_then_flush(|out| write_handle_cmd(out, binder::BC_DECREFS, handle))
 }
 
 pub(crate) fn flush_if_needed() -> Result<bool> {
@@ -2205,17 +2186,6 @@ pub(crate) fn flush_if_needed() -> Result<bool> {
 
         Ok(true)
     })
-}
-
-pub(crate) fn _handle_commands() -> Result<()> {
-    while {
-        get_and_execute_command()?;
-
-        THREAD_STATE.with(|thread_state| -> bool { !thread_state.borrow().in_parcel.is_empty() })
-    } {
-        flush_commands()?;
-    }
-    Ok(())
 }
 
 pub(crate) fn check_interface(reader: &mut Parcel, descriptor: &str) -> Result<bool> {
@@ -2367,14 +2337,10 @@ fn free_buffer(
     _: binder_uintptr_t,
     _: usize,
 ) -> Result<()> {
-    let queued = queue_cmd(true, |out| {
+    queue_then_flush(|out| {
         out.write_cmd::<u32>(&binder::BC_FREE_BUFFER)?;
         out.write_cmd::<binder_uintptr_t>(&data)
-    })?;
-    if let Queued::InThreadState = queued {
-        flush_if_needed()?;
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn query_interface(handle: u32) -> Result<String> {
@@ -2445,11 +2411,10 @@ pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
             thread_state.is_looper = true;
         }
 
-        let result;
         let mut seen = connections_lost();
         let mut losses = Losses::default();
 
-        loop {
+        let result = loop {
             if thread_state.borrow_mut().is_process_pending_derefs() {
                 process_pending_derefs()?;
             }
@@ -2457,34 +2422,25 @@ pub(crate) fn join_thread_pool(is_main: bool) -> Result<()> {
             let lost = connections_lost() != seen;
             seen = connections_lost();
             let retry = losses.retry(&done, lost);
-            if let Err(e) = done {
-                match e {
-                    // On a broker: the next read makes a connection, on which it is a looper again.
-                    _ if retry => {
-                        log::warn!("the thread's connection to the broker was lost: {e}");
-                    }
-                    StatusCode::TimedOut if !is_main => {
-                        result = e;
-                        break;
-                    }
-                    StatusCode::Errno(errno)
-                        if errno == -(rustix::io::Errno::CONNREFUSED.raw_os_error()) =>
-                    {
-                        result = e;
-                        break;
-                    }
-                    _ => {
-                        // Other errors leave too, not abort: the pool can spawn a replacement.
-                        log::error!(
-                            "get_and_execute_command() returned unexpected error {e}; \
-                             leaving the thread pool"
-                        );
-                        result = e;
-                        break;
-                    }
-                }
+            let Err(e) = done else {
+                continue;
+            };
+            if retry {
+                // On a broker: the next read makes a connection, on which it is a looper again.
+                log::warn!("the thread's connection to the broker was lost: {e}");
+                continue;
             }
-        }
+            let expected = (e == StatusCode::TimedOut && !is_main)
+                || e == StatusCode::Errno(-(rustix::io::Errno::CONNREFUSED.raw_os_error()));
+            if !expected {
+                // Other errors leave too, not abort: the pool can spawn a replacement.
+                log::error!(
+                    "get_and_execute_command() returned unexpected error {e}; \
+                     leaving the thread pool"
+                );
+            }
+            break e;
+        };
         log::debug!(
             "**** THREAD {:?} (PID {}) IS LEAVING THE THREAD POOL err={}\n",
             std::thread::current().id(),
@@ -2577,10 +2533,7 @@ pub(crate) fn send_freeze_request(handle: u32) -> Result<()> {
 /// "Proxy cache slow path". `Err` only if the kernel never got it, so no pin is owed.
 pub(crate) fn send_weak_pin(handle: u32) -> Result<()> {
     let cmd = binder::BC_INCREFS;
-    send_flushed(cmd, handle, |out| {
-        out.write_cmd::<u32>(&cmd)?;
-        out.write_cmd::<u32>(&handle)
-    })
+    send_flushed(cmd, handle, |out| write_handle_cmd(out, cmd, handle))
 }
 
 /// [`flush_commands`] unless `THREAD_STATE` is torn down; the fallback writer already sent.

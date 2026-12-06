@@ -2224,14 +2224,12 @@ impl Parcel {
             log::error!("Parcel::write_object: an fd goes through `write_kernel_fd`");
             return Err(StatusCode::BadType);
         }
-        // RPC mode: no offset-table entry and no kernel `acquire()`; RPC keeps its own refcount.
-        if self.rpc.is_some() {
-            self.write_aligned_data(&obj.to_bytes())?;
-            return Ok(());
-        }
-
         let data_pos = self.pos;
         self.write_aligned_data(&obj.to_bytes())?;
+        // RPC mode: no offset-table entry and no kernel `acquire()`; RPC keeps its own refcount.
+        if self.rpc.is_some() {
+            return Ok(());
+        }
 
         if null_meta || obj.pointer() != 0 {
             // The pin is the HANDLE's strong ref (module doc "Kernel proxies"); `acquire` skips it.
@@ -2534,10 +2532,8 @@ impl Parcel {
             rpc.pinned.extend(staged.binders.pinned);
         }
 
-        // In RPC mode `num_objects > 0` returned above, so nothing is left to relocate.
-        let skip_objects = self.rpc.is_some();
-
-        if num_objects > 0 && !skip_objects {
+        // In RPC mode `num_objects > 0` returned above, so these are kernel objects.
+        if num_objects > 0 {
             self.objects.reserve(num_objects as usize);
 
             // Push an offset only after acquire and FD dup succeed; see module doc "append_from".
@@ -2705,10 +2701,6 @@ impl Parcel {
     fn release_objects(&self) {
         // RPC objects live by DecStrong; kernel `release()` must never run on them.
         if self.rpc.is_some() {
-            return;
-        }
-
-        if self.objects.len() == 0 {
             return;
         }
 

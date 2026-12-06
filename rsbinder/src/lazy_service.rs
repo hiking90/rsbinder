@@ -159,8 +159,6 @@ struct RegisteredService {
 /// `BTreeMap`: unregister order is observable and AOSP's `std::map` is ordered.
 struct Inner {
     services: BTreeMap<String, RegisteredService>,
-    /// AOSP `mNumConnectedServices`: how many services have clients.
-    num_connected_services: usize,
     /// AOSP `mPreviousHasClients`: last value given to the active-services callback.
     previous_has_clients: Option<bool>,
     active_services_callback: Option<ActiveServicesCallback>,
@@ -169,9 +167,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// AOSP `updateCacheClientCount`.
-    fn update_cache_client_count(&mut self) {
-        self.num_connected_services = self.services.values().filter(|e| e.has_clients).count();
+    /// AOSP `mNumConnectedServices`: how many services have clients.
+    fn connected_services(&self) -> usize {
+        self.services.values().filter(|e| e.has_clients).count()
     }
 }
 
@@ -240,10 +238,9 @@ impl Shared {
                 log::debug!("{name}: onClients({has_clients}) matched what we already believed");
             }
             entry.has_clients = has_clients;
-            inner.update_cache_client_count();
             log::info!(
                 "Process has {} (of {} available) client(s) in use after notification {name} has clients: {has_clients}",
-                inner.num_connected_services,
+                inner.connected_services(),
                 inner.services.len(),
             );
         }
@@ -263,7 +260,7 @@ impl Shared {
         // Fire on change only (`mPreviousHasClients`), outside `inner`; `ops` stays held (rustdoc).
         let to_fire = {
             let mut inner = self.lock();
-            let has_clients = inner.num_connected_services != 0;
+            let has_clients = inner.connected_services() != 0;
             match &inner.active_services_callback {
                 Some(cb) if inner.previous_has_clients != Some(has_clients) => {
                     let cb = cb.clone();
@@ -280,7 +277,7 @@ impl Shared {
         };
 
         // Advisory re-read: the service manager refuses an unregister while clients hold it.
-        if !handled && self.lock().num_connected_services == 0 {
+        if !handled && self.lock().connected_services() == 0 {
             self.try_shutdown();
         }
     }
@@ -362,7 +359,6 @@ impl Shared {
             }
             None => inner.services.remove(name),
         };
-        inner.update_cache_client_count();
     }
 
     /// AOSP `reRegisterLocked`; keeps `has_clients`: a failed unregister changes no SM client view.
@@ -439,7 +435,6 @@ impl LazyServiceRegistrar {
                 ops: Mutex::new(()),
                 inner: Mutex::new(Inner {
                     services: BTreeMap::new(),
-                    num_connected_services: 0,
                     previous_has_clients: None,
                     active_services_callback: None,
                     callback: None,
@@ -512,16 +507,14 @@ impl LazyServiceRegistrar {
         let previous = {
             let mut inner = self.shared.lock();
             let has_clients = inner.services.get(name).is_some_and(|e| e.has_clients);
-            let previous = inner.services.insert(
+            inner.services.insert(
                 name.to_string(),
                 RegisteredService {
                     binder: binder.clone(),
                     has_clients,
                     registered: true,
                 },
-            );
-            inner.update_cache_client_count();
-            previous
+            )
         };
         // Keyed on the *name*: the service manager keys client callbacks on the name alone.
         let tracked = previous.is_some();
@@ -675,7 +668,7 @@ impl std::fmt::Debug for LazyServiceRegistrar {
         match inner {
             Some(inner) => d
                 .field("services", &inner.services.len())
-                .field("connected_services", &inner.num_connected_services),
+                .field("connected_services", &inner.connected_services()),
             None => d.field("state", &"<locked>"),
         };
         d.finish_non_exhaustive()
