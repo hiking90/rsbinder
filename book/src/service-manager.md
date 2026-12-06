@@ -659,6 +659,55 @@ The two `list` calls apply *both* gates: the caller must be allowed to
 enumerate at all, and each name it would learn about must be one it may
 `find`. A name you cannot look up is a name you do not get told about.
 
+### Asking for another process
+
+A process that calls the service manager on behalf of others, a proxy or a
+gateway, can ask what one of them may do before it acts for it. This is
+AOSP's `checkServiceAccess`, in `servicemanager` from `android-16.0.0_r3`:
+
+```rust,ignore
+use rsbinder::hub::{self, CallerContext, ServicePermission};
+
+let client = CallerContext { sidName: String::new(), debugPid: pid, uid: uid as i32 };
+match hub::try_check_service_access(&client, "com.example.IFoo/default", ServicePermission::Find) {
+    Ok(true) => { /* the client may look the name up */ }
+    Ok(false) => unreachable!("a refusal is an error"),
+    Err(status) => eprintln!("{status}"),
+}
+```
+
+```bash
+$ rsb access 1000 find com.example.IFoo/default
+uid 1000 find com.example.IFoo/default: allowed
+```
+
+`rsb access` exits 0 when the uid may, 1 when it may not, and 2 when the
+question got no answer.
+
+The answer is `true` or an error, never `false`. Three refusals share
+`ExceptionCode::Security` and differ in their message:
+
+| Refusal | `rsb access` |
+|---|---|
+| The identity asked about does not hold the permission | exit 1 |
+| The asking process does not hold the permission on that name itself, so it may not ask | exit 2 |
+| An argument is empty | exit 2 |
+
+The second is what keeps the call from being a way to read the policy: a
+process learns only about permissions it holds. AOSP has no separate
+permission for asking and neither has `rsb_hub`.
+
+`rsb_hub` judges the **uid**, by the same rules as the call asked about: a
+`find` or `add` also needs the name's declared accessor, a reserved name is no
+`add`, and a uid with no mapping is refused. `debugPid` is written to the log
+and not judged, as in AOSP. `sidName`, which AOSP judges and requires, is
+required by `rsb_hub` only on a host with SELinux, where callers have one, and
+is not judged. For `list` the name is required and plays no part.
+
+An Android 16 `servicemanager` of `r1` or `r2` does not have the method and the
+call fails with `StatusCode::UnknownTransaction`. The two releases share SDK
+version 36, so the call itself is how a client tells.
+
 ### Policy files
 
 `rsb_hub --config <PATH>` takes a `.toml` file or a directory of them

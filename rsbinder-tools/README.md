@@ -204,6 +204,7 @@ $ rsb check com.example.IFoo/default        # is it up yet?
 $ rsb declared com.example.IFoo/default     # is it even configured?
 $ rsb instances com.example.IFoo            # every declared instance
 $ rsb connection com.example.IFoo/default   # declared ip:port, if any
+$ rsb access 1000 find com.example.IFoo/default  # may uid 1000 look it up?
 $ rsb dump manager                          # rsb_hub's own registry
 $ rsb dump manager com.example              # ... narrowed by substring
 $ rsb cmd com.example.IFoo/default status   # a service's own command line

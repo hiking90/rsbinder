@@ -62,9 +62,14 @@ peers; peers of either release still subscribe to each other.
   `INVALID_OPERATION`: see "Shell commands" under Added for what a service
   without a handler now answers.
 - `hub::ServiceManager` is `#[non_exhaustive]`: a `match` on it outside
-  rsbinder needs a wildcard arm. A later `IServiceManager` generation, such as
-  the one that appends `checkServiceAccess` (`android-16.0.0_r3`), is then a
-  new variant without a breaking release.
+  rsbinder needs a wildcard arm. A later `IServiceManager` generation is then
+  a new variant without a breaking release.
+- The generated `hub::android_16::IServiceManager`, `IServiceManagerAsync`
+  and `IServiceManagerAsyncService` have the method `checkServiceAccess`,
+  which `android-16.0.0_r3` appended: a type that implements one of the
+  three, a service manager of its own, has to implement it. Returning
+  `StatusCode::UnknownTransaction` is what a service manager without the
+  method answers. The transaction codes of the other methods are unchanged.
 - `blob::Blob` is a struct, where it was an enum with the variants `Inline`
   and `Shared { heap, len, mutable }`, and `Blob::mapped` returns
   `Result<Option<&Arc<MappedHeap>>>`, where it returned the `Option`.
@@ -230,6 +235,23 @@ peers; peers of either release still subscribe to each other.
   names every variant of either needs an arm for it.
   `config::Policy::group_could_grant` and `config::TopicPolicy::group_could_grant`
   take the caller's uid as a third argument.
+- `rsbinder-tools`: `nss::GroupCache` holds at most `GroupCache::MAX_ENTRIES`
+  (4096) uids. A read for a uid it does not hold, when it holds that many,
+  empties it first: every uid checked after that has its groups read from the
+  name service again, once, and its `MIN_REVALIDATE` interval starts over. In
+  0.13.0 an entry stayed until `clear`, which `rsb_hub` calls on `SIGHUP`.
+  While the name service fails for a uid, or answers with part of its groups,
+  the set read again is empty or smaller than the one emptied, and `rsb_hub`
+  denies a caller that only a `group` grant allows, where in 0.13.0 the set
+  read before the outage went on allowing it. A denial of that caller reads
+  its groups again, at most once per `MIN_REVALIDATE` (15 s), and the caller
+  is allowed from the read that returns the group. A `user` or `uid` grant
+  does not depend on the read. This takes more than 4096 distinct uids judged
+  between two `SIGHUP`s: calling uids, and the uids a caller that holds the
+  permission names to `checkServiceAccess`. An `rsb_hub` that judges no more
+  than that reads the name service as it did; a resolver given to
+  `GroupCache::with_resolver` is otherwise called again for a uid it had
+  answered for.
 
 ### Added
 
@@ -237,6 +259,31 @@ peers; peers of either release still subscribe to each other.
   and `rsb_device ARGS`, replacing the `rsb` process with the program
   installed beside it or found on `PATH`. The two programs keep their own
   names as well.
+- `checkServiceAccess` (plan 6-6), the `IServiceManager` method of
+  `android-16.0.0_r3` and later by which a process asks whether another
+  process may `add`, `find` or `list`.
+  - Caller: `hub::try_check_service_access(&CallerContext, name,
+    ServicePermission)` and the same method on `hub::ServiceManager`. It
+    returns the service manager's `Status`: a refusal is `EX_SECURITY`, and
+    its message alone tells an identity that lacks the permission from a
+    question that was refused. An Android 16 service manager of `r1` or `r2`
+    answers `UnknownTransaction`; earlier protocols are refused without a
+    transaction.
+  - `rsb_hub` answers it from its policy. As AOSP, the asking process must
+    hold the permission on the name itself, a refusal is never `false`, and
+    `debugPid` is not judged. Unlike AOSP, the uid is what is judged, and an
+    empty `sidName` is refused only on a host with SELinux
+    (`rsbinder::selinux_available`, now public). The answer applies the rules
+    of the calls it stands for: the declared accessor, the reserved names,
+    and the refusal of a uid with no mapping.
+  - `rsb access [--sid CONTEXT] [--pid PID] UID add|find|list NAME` asks it:
+    exit 0 the uid may, 1 it may not, 2 the question got no answer.
+    `rsbinder_tools::config::CHECK_ACCESS_DENIED` is the message of
+    `rsb_hub`'s denial of the identity asked about, and `config::Permission`
+    implements `FromStr`.
+  - `rsbinder_tools::nss::GroupCache` holds at most `MAX_ENTRIES` (4096)
+    uids and starts over when one more arrives, since the uids it reads
+    groups for are no longer only those of callers.
 - Shell commands (plan 24): AOSP's `SHELL_COMMAND_TRANSACTION`, the
   transaction under `adb shell cmd <service> <args>`, on kernel binder, the
   broker and Unix RPC sessions that carry file descriptors.
