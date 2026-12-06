@@ -590,6 +590,7 @@ fn render_source_with(args: &Args, item: &ItemTrait, enabled_async: bool) -> syn
                 | "getDefaultImpl"
                 | "setDefaultImpl"
                 | "dump"
+                | "dump_fd"
                 | "as_binder"
                 | "shell_command"
         ) {
@@ -2693,6 +2694,7 @@ interface IGolden11 {
             "getDefaultImpl",
             "setDefaultImpl",
             "dump",
+            "dump_fd",
             "as_binder",
             "shell_command",
         ] {

@@ -2135,9 +2135,9 @@ impl Generator {
             }
             // Rust has no overloading: a generated trait item takes its name for every signature.
             let generated = match method.identifier.as_str() {
-                // The last three: supertrait `rsbinder::Interface` items, E0034 on `dyn IFoo`.
-                "descriptor" | "getDefaultImpl" | "setDefaultImpl" | "dump" | "as_binder"
-                | "shell_command" => true,
+                // The last four: supertrait `rsbinder::Interface` items, E0034 on `dyn IFoo`.
+                "descriptor" | "getDefaultImpl" | "setDefaultImpl" | "dump" | "dump_fd"
+                | "as_binder" | "shell_command" => true,
                 "getInterfaceVersion" => version.is_some(),
                 "getInterfaceHash" => self.hash.is_some(),
                 _ => false,
@@ -2975,6 +2975,7 @@ mod tests {
             "package t; interface IFoo { void getDefaultImpl(int x); }",
             "package t; interface IFoo { void setDefaultImpl(); }",
             "package t; interface IFoo { void dump(); }",
+            "package t; interface IFoo { void dump_fd(); }",
             "package t; interface IFoo { void as_binder(int x); }",
             "package t; interface IFoo { int shell_command(); }",
         ] {
