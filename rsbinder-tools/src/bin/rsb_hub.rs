@@ -9,6 +9,7 @@ use hub::android_16::{
 use rsbinder::*;
 use rsbinder_tools::config::{self, Activator, Enforcer, Permission, SystemResolver, SystemRunner};
 use rsbinder_tools::notify::Notifier;
+use rsbinder_tools::nss::Origin;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -588,14 +589,29 @@ impl ServiceManager {
         permission: Permission,
         name: &str,
     ) -> bool {
+        self.allows_of(config, caller, Origin::Caller, permission, name)
+    }
+
+    /// [`Self::allows_in`] for a caller or an identity one asked about: one rule, two cache kinds.
+    fn allows_of(
+        &self,
+        config: &config::Config,
+        identity: Option<&rsbinder::Caller>,
+        origin: Origin,
+        permission: Permission,
+        name: &str,
+    ) -> bool {
         let add = permission == Permission::Add;
-        match caller {
+        match (identity, origin) {
             // A reserved name taken over would hand every client the taker's binder.
-            Some(_) if add && is_reserved(name) => false,
-            Some(caller) => self
+            (Some(_), _) if add && is_reserved(name) => false,
+            (Some(caller), Origin::Caller) => self
                 .enforcer
                 .check_caller_in(config, permission, name, caller),
-            None => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
+            (Some(asked), Origin::Asked) => self
+                .enforcer
+                .check_asked_in(config, permission, name, asked),
+            (None, _) => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
         }
     }
 
@@ -618,13 +634,25 @@ impl ServiceManager {
         permission: Permission,
         name: &'a str,
     ) -> Option<&'a str> {
-        if !self.allows_in(config, caller, permission, name) {
+        self.refused_of(config, caller, Origin::Caller, permission, name)
+    }
+
+    /// [`Self::refused_in`] for a caller or an identity one asked about.
+    fn refused_of<'a>(
+        &self,
+        config: &'a config::Config,
+        identity: Option<&rsbinder::Caller>,
+        origin: Origin,
+        permission: Permission,
+        name: &'a str,
+    ) -> Option<&'a str> {
+        if !self.allows_of(config, identity, origin, permission, name) {
             return Some(name);
         }
         config
             .declarations
             .accessor(name)
-            .filter(|accessor| !self.allows_in(config, caller, permission, accessor))
+            .filter(|accessor| !self.allows_of(config, identity, origin, permission, accessor))
     }
 
     /// AOSP `tryStartService`, `getService*` only; an accessor's miss starts the instance.
@@ -746,7 +774,7 @@ impl ServiceManager {
             sid: None,
         };
         if self
-            .refused_in(&config, Some(&judged), permission, name)
+            .refused_of(&config, Some(&judged), Origin::Asked, permission, name)
             .is_some()
         {
             log::debug!(
@@ -3014,6 +3042,29 @@ mod tests {
             let no = denied(asked(&manager, None, 1000, name, "add"));
             assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{name}: {no}");
         }
+    }
+
+    /// The uid asked about is the asker's choice: its groups are held as such, not as a caller's.
+    #[test]
+    fn check_service_access_holds_the_uid_asked_about_apart_from_callers() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        assert_eq!(manager.enforcer.held_uids(), (0, 0));
+        assert_eq!(
+            asked(&manager, Some(1000), 2000, "open.x", "find"),
+            Ok(true)
+        );
+        assert!(asked(&manager, Some(1000), 3000, "open.x", "find").is_err());
+        assert_eq!(manager.enforcer.held_uids(), (1, 2), "(callers, asked)");
+        // The asker's own uid asked about stays a caller's; a uid that calls becomes one.
+        assert_eq!(
+            asked(&manager, Some(1000), 1000, "open.x", "find"),
+            Ok(true)
+        );
+        assert_eq!(
+            asked(&manager, Some(2000), 2000, "open.x", "find"),
+            Ok(true)
+        );
+        assert_eq!(manager.enforcer.held_uids(), (2, 1));
     }
 
     /// AOSP `canFindService`/`canAddService` judge the declared accessor; a reserved name is no add.

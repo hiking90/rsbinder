@@ -235,23 +235,6 @@ peers; peers of either release still subscribe to each other.
   names every variant of either needs an arm for it.
   `config::Policy::group_could_grant` and `config::TopicPolicy::group_could_grant`
   take the caller's uid as a third argument.
-- `rsbinder-tools`: `nss::GroupCache` holds at most `GroupCache::MAX_ENTRIES`
-  (4096) uids. A read for a uid it does not hold, when it holds that many,
-  empties it first: every uid checked after that has its groups read from the
-  name service again, once, and its `MIN_REVALIDATE` interval starts over. In
-  0.13.0 an entry stayed until `clear`, which `rsb_hub` calls on `SIGHUP`.
-  While the name service fails for a uid, or answers with part of its groups,
-  the set read again is empty or smaller than the one emptied, and `rsb_hub`
-  denies a caller that only a `group` grant allows, where in 0.13.0 the set
-  read before the outage went on allowing it. A denial of that caller reads
-  its groups again, at most once per `MIN_REVALIDATE` (15 s), and the caller
-  is allowed from the read that returns the group. A `user` or `uid` grant
-  does not depend on the read. This takes more than 4096 distinct uids judged
-  between two `SIGHUP`s: calling uids, and the uids a caller that holds the
-  permission names to `checkServiceAccess`. An `rsb_hub` that judges no more
-  than that reads the name service as it did; a resolver given to
-  `GroupCache::with_resolver` is otherwise called again for a uid it had
-  answered for.
 
 ### Added
 
@@ -281,9 +264,18 @@ peers; peers of either release still subscribe to each other.
     `rsbinder_tools::config::CHECK_ACCESS_DENIED` is the message of
     `rsb_hub`'s denial of the identity asked about, and `config::Permission`
     implements `FromStr`.
-  - `rsbinder_tools::nss::GroupCache` holds at most `MAX_ENTRIES` (4096)
-    uids and starts over when one more arrives, since the uids it reads
-    groups for are no longer only those of callers.
+  - The uid asked about is the asker's choice, so
+    `rsbinder_tools::nss::GroupCache` holds the groups of such uids apart
+    from callers': at most
+    `GroupCache::MAX_ASKED` (4096) of them, the one looked up longest ago
+    dropped for one more. A caller's entry is never the one dropped, stays
+    until `clear` as in 0.13.0, and is not made smaller by a lookup for a uid
+    asked about; the set read for a uid asked about is the one that uid's
+    first call starts from. `nss::Origin` names the two kinds;
+    `GroupCache::gids_of` and `revalidate_of` take it (`gids_for` and
+    `revalidate` are a caller's), `config::Enforcer::check_asked_in` judges an
+    identity asked about, and `GroupCache::held` and `Enforcer::held_uids`
+    count the uids of each kind.
 - Shell commands (plan 24): AOSP's `SHELL_COMMAND_TRANSACTION`, the
   transaction under `adb shell cmd <service> <args>`, on kernel binder, the
   broker and Unix RPC sessions that carry file descriptors.

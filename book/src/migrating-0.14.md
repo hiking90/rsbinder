@@ -154,24 +154,6 @@ The additions and fixes themselves are listed in
   `config::TopicPolicy::group_could_grant` take the caller's uid as a third
   argument: under `user/{uid}/*` no group lifts the deny of another uid's
   name, and the answer says so. Pass the uid the deny was judged for.
-- `rsbinder_tools::nss::GroupCache` holds at most `GroupCache::MAX_ENTRIES`
-  (4096) uids, the callers' and those `checkServiceAccess` was asked about.
-  A read for a uid it does not hold, when it holds that many, empties it
-  first, and each uid checked after that has its groups read from the name
-  service again, once. In 0.13.0 an entry stayed until `clear`, which
-  `rsb_hub` calls on `SIGHUP`. While the name service fails for a uid, or
-  answers with part of its groups, the set read again is empty or smaller
-  than the one emptied, and `rsb_hub` denies a caller that only a `group`
-  grant allows, where in 0.13.0 the set read before the outage went on
-  allowing it. A denial of that caller reads its groups again, at most once
-  per `GroupCache::MIN_REVALIDATE` (15 s), and the caller is allowed from the
-  read that returns the group. This takes more than 4096 distinct uids judged
-  between two `SIGHUP`s: calling uids, and the uids a caller that holds the
-  permission names to `checkServiceAccess`. A `user` or `uid` grant does not
-  depend on the read: grant by one of those to a client that must keep its
-  access through a name-service outage. Code that counts the calls of a
-  resolver given to `GroupCache::with_resolver` sees a uid read more than
-  once between two `clear`s past that many uids.
 
 - `rsb_hub --topic-socket` and the `--topic-socket` option of
   `rsb_service topics` and `rsb_service topic` are gone, with
