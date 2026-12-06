@@ -234,9 +234,7 @@ impl<T: Element> UnsyncWriteTxn<'_, T> {
     ///
     /// [`Error::BadValue`] when `n` exceeds [`len`](Regions::len).
     pub fn commit_first(self, n: usize) -> Result<()> {
-        if n > self.regions.len() {
-            return Err(Error::BadValue("commit exceeds the elements reserved"));
-        }
+        self.regions.check_prefix(n)?;
         self.core.commit((n * size_of::<T>()) as u64)
     }
 }

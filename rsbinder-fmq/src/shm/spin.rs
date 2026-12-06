@@ -60,6 +60,14 @@ const WASTED_SPINS: u32 = 64;
 /// While a gauge is off, every this many waits look in full to see whether looking pays again.
 const PROBE_EVERY: u32 = 8;
 
+/// The cores this process may run on, read once; one when the system does not say.
+#[inline]
+fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+
 /// The look for a wait that ends at `deadline`: [`SPIN`], cut to what is left before
 /// `deadline`, and zero on a single-core machine, where looking only holds up the peer.
 ///
@@ -67,11 +75,8 @@ const PROBE_EVERY: u32 = 8;
 /// the whole wait; `None` is no deadline.
 #[inline]
 pub fn spin_budget(deadline: Option<&Deadline>) -> Duration {
-    static MULTICORE: OnceLock<bool> = OnceLock::new();
-    let multicore =
-        *MULTICORE.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() > 1));
     match deadline {
-        _ if !multicore => Duration::ZERO,
+        _ if cores() == 1 => Duration::ZERO,
         Some(deadline) => SPIN.min(deadline.remaining()),
         None => SPIN,
     }
@@ -92,10 +97,7 @@ impl SpinSlot {
     /// A slot, or `None` when the process already has its share of threads looking.
     #[inline]
     pub fn take() -> Option<SpinSlot> {
-        static MAX: OnceLock<usize> = OnceLock::new();
-        let max = *MAX.get_or_init(|| {
-            std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
-        });
+        let max = (cores() / 2).max(1);
         if SPINNERS.fetch_add(1, Ordering::Relaxed) >= max {
             SPINNERS.fetch_sub(1, Ordering::Relaxed);
             return None;

@@ -24,17 +24,12 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use rsbinder_fmq::{AttachPolicy, MessageQueue, NOT_EMPTY};
+use common::{expected_sum, policy, COUNT as ITEMS, WAIT};
+use rsbinder_fmq::{MessageQueue, NOT_EMPTY};
 
 const CHILD_ENV: &str = "RSBINDER_FMQ_CHILD";
 const SOCK_ENV: &str = "RSBINDER_FMQ_SOCK";
-const ITEMS: u32 = 5000;
 const CAPACITY: usize = 64;
-const WAIT: Option<Duration> = Some(Duration::from_secs(10));
-
-fn policy() -> AttachPolicy {
-    AttachPolicy::new(1 << 16).require_event_flag(true)
-}
 
 fn spawn_child(test_name: &str, sock: &PathBuf) -> Child {
     let exe = std::env::current_exe().expect("current_exe");
@@ -53,10 +48,6 @@ fn is_child() -> bool {
 fn child_sock() -> std::os::unix::net::UnixStream {
     let path: PathBuf = std::env::var_os(SOCK_ENV).unwrap().into();
     common::connect_with_retry(&path)
-}
-
-fn expected_sum() -> u64 {
-    (0..ITEMS).map(u64::from).sum()
 }
 
 /// Parent writes, child reads; the ring is far smaller than the stream, so both sides block.
