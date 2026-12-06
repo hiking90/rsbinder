@@ -28,6 +28,15 @@ binder_device=(
     process_state::tests::test_process_state_strong_proxy_for_handle
     process_state::tests::test_strong_proxy_under_same_thread_dead_binder_no_deadlock
     process_state::tests::set_call_restriction_reaches_a_thread_that_already_used_binder
+    shell::tests::a_handler_error_is_the_result_and_fails_the_call_only_without_a_receiver
+    shell::tests::a_handler_opens_files_through_the_caller
+    shell::tests::a_handler_reads_stdin_writes_both_outputs_and_picks_the_code
+    shell::tests::a_handler_that_panics_sends_minus_one
+    shell::tests::a_request_without_three_descriptors_is_refused
+    shell::tests::args_stop_at_the_end_of_the_data
+    shell::tests::open_file_without_a_callback_is_invalid_operation
+    shell::tests::the_default_handler_writes_its_notice_and_answers_invalid_operation
+    shell::tests::the_descriptors_are_closed_when_the_result_arrives
     tests::process_state
     thread_state::tests::a_panic_after_the_dispatch_restores_the_transaction_frame
     thread_state::tests::a_refused_freeze_request_behind_queued_commands_fails

@@ -905,6 +905,13 @@ fn async_apis_choose_their_thread_in_one_place() {
             "is_handling_transaction",
             "pub(crate) fn enter",
         ),
+        // Not an async API: whether a shell command comes from this process itself.
+        (
+            "rsbinder",
+            "shell.rs",
+            "is_handling_transaction",
+            "fn own_call",
+        ),
         // `Reconnecting` refuses to wait in a handler (`WouldBlock`); it picks no thread.
         (
             "rsbinder",

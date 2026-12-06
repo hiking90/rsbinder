@@ -36,6 +36,7 @@ impl<I: rsbinder::FromIBinder + ?core::marker::Sized, H: core::marker::Send + co
 pub fn rsbinder::bridge::Delegating<I, H>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::bridge::Delegating<I, H>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::bridge::Delegating<I, H>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::bridge::Delegating<I, H>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<I: rsbinder::FromIBinder + core::fmt::Debug + ?core::marker::Sized, H: core::fmt::Debug> core::fmt::Debug for rsbinder::bridge::Delegating<I, H>
 pub fn rsbinder::bridge::Delegating<I, H>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<__RsbHooks: rsbinder::cancel::ICancellationSignalDelegate> rsbinder::cancel::ICancellationSignal for rsbinder::bridge::Delegating<dyn rsbinder::cancel::ICancellationSignal, __RsbHooks>
@@ -150,6 +151,7 @@ impl rsbinder::Remotable for rsbinder::cancel::BnCancellationSignal
 pub fn rsbinder::cancel::BnCancellationSignal::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::cancel::BnCancellationSignal::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BnCancellationSignal::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::cancel::BnCancellationSignal::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::cancel::BnCancellationSignal::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BnCancellationSignal::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::cancel::BnCancellationSignal
@@ -164,6 +166,7 @@ impl rsbinder::Interface for rsbinder::cancel::BpCancellationSignal
 pub fn rsbinder::cancel::BpCancellationSignal::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::cancel::BpCancellationSignal::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BpCancellationSignal::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::cancel::BpCancellationSignal::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::cancel::BpCancellationSignal where rsbinder::cancel::BpCancellationSignal: rsbinder::cancel::ICancellationSignal
 pub fn rsbinder::cancel::BpCancellationSignal::descriptor() -> &'static str
 pub fn rsbinder::cancel::BpCancellationSignal::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1064,6 +1067,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IClientCall
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback
@@ -1078,6 +1082,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IClientCall
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback where rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback: rsbinder::hub::android_16::android::os::IClientCallback::IClientCallback
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1154,6 +1159,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceCal
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
@@ -1168,6 +1174,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IServiceCal
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback where rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback: rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallback
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1244,6 +1251,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceMan
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager
@@ -1258,6 +1266,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IServiceMan
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager where rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager: rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1746,6 +1755,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::BnAccessor
 pub fn rsbinder::hub::android_16::BnAccessor::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::BnAccessor::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BnAccessor::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::BnAccessor::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::BnAccessor::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BnAccessor::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::BnAccessor
@@ -1766,6 +1776,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IClientCall
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback
@@ -1786,6 +1797,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceCal
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
@@ -1806,6 +1818,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceMan
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager
@@ -1820,6 +1833,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::BpAccessor
 pub fn rsbinder::hub::android_16::BpAccessor::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::BpAccessor::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BpAccessor::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::BpAccessor::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::hub::android_16::BpAccessor where rsbinder::hub::android_16::BpAccessor: rsbinder::hub::android_16::IAccessor
 pub fn rsbinder::hub::android_16::BpAccessor::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::BpAccessor::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1841,6 +1855,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IServiceMan
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager where rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager: rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -1930,6 +1945,7 @@ impl rsbinder::Interface for rsbinder::hub::android_16::LocalAccessor
 pub fn rsbinder::hub::android_16::LocalAccessor::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::LocalAccessor::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::LocalAccessor::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::LocalAccessor::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::hub::android_16::IAccessor for rsbinder::hub::android_16::LocalAccessor
 pub fn rsbinder::hub::android_16::LocalAccessor::addConnection(&self) -> rsbinder::BinderResult<rsbinder::ParcelFileDescriptor>
 pub fn rsbinder::hub::android_16::LocalAccessor::descriptor() -> &'static str where Self: core::marker::Sized
@@ -2255,6 +2271,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IClientCall
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback
@@ -2275,6 +2292,7 @@ impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceCal
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
@@ -2651,6 +2669,7 @@ impl rsbinder::Remotable for rsbinder::permission_controller::BnPermissionContro
 pub fn rsbinder::permission_controller::BnPermissionController::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::permission_controller::BnPermissionController::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BnPermissionController::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::permission_controller::BnPermissionController::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::permission_controller::BnPermissionController::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BnPermissionController::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::permission_controller::BnPermissionController
@@ -2665,6 +2684,7 @@ impl rsbinder::Interface for rsbinder::permission_controller::BpPermissionContro
 pub fn rsbinder::permission_controller::BpPermissionController::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::permission_controller::BpPermissionController::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BpPermissionController::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::permission_controller::BpPermissionController::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Proxy for rsbinder::permission_controller::BpPermissionController where rsbinder::permission_controller::BpPermissionController: rsbinder::permission_controller::IPermissionController
 pub fn rsbinder::permission_controller::BpPermissionController::descriptor() -> &'static str
 pub fn rsbinder::permission_controller::BpPermissionController::from_binder(rsbinder::SIBinder) -> core::option::Option<Self>
@@ -3382,6 +3402,7 @@ impl rsbinder::RemoteProxy for rsbinder::rpc::RpcProxy
 pub fn rsbinder::rpc::RpcProxy::dump(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::rpc::RpcProxy::prepare_request(&self, &str) -> rsbinder::Result<rsbinder::Parcel>
 pub fn rsbinder::rpc::RpcProxy::prepare_transact(&self, bool) -> rsbinder::Result<rsbinder::Parcel>
+pub fn rsbinder::rpc::RpcProxy::shell_command(&self, rsbinder::shell::Stdio<'_>, &[alloc::string::String], core::option::Option<&rsbinder::SIBinder>, core::option::Option<&rsbinder::SIBinder>) -> rsbinder::Result<()>
 pub fn rsbinder::rpc::RpcProxy::submit_transact(&self, rsbinder::TransactionCode, &rsbinder::Parcel, rsbinder::TransactionFlags) -> rsbinder::Result<core::option::Option<rsbinder::Parcel>>
 impl !core::marker::Freeze for rsbinder::rpc::RpcProxy
 impl core::marker::Send for rsbinder::rpc::RpcProxy
@@ -3609,6 +3630,7 @@ impl rsbinder::Remotable for rsbinder::shared_memory::BnMemory
 pub fn rsbinder::shared_memory::BnMemory::descriptor() -> &'static str
 pub fn rsbinder::shared_memory::BnMemory::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemory::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::shared_memory::BnMemory::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::shared_memory::BnMemory::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemory::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl core::marker::Freeze for rsbinder::shared_memory::BnMemory
@@ -3625,6 +3647,7 @@ impl<H: rsbinder::shared_memory::IMemoryHeap + 'static> rsbinder::Remotable for 
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::descriptor() -> &'static str
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl<H> core::marker::Freeze for rsbinder::shared_memory::BnMemoryHeap<H>
@@ -3903,6 +3926,74 @@ pub fn rsbinder::shared_memory::MemoryHeapBase::size(&self) -> usize
 pub fn rsbinder::shared_memory::export_heap<H: rsbinder::shared_memory::IMemoryHeap + 'static>(alloc::sync::Arc<H>) -> rsbinder::SIBinder
 pub const fn rsbinder::shared_memory::is_supported() -> bool
 pub fn rsbinder::shared_memory::region_size<F: std::os::fd::owned::AsFd>(F) -> rsbinder::Result<usize>
+pub mod rsbinder::shell
+#[non_exhaustive] pub enum rsbinder::shell::OpenRefusal
+pub rsbinder::shell::OpenRefusal::InvalidMode(alloc::string::String)
+pub rsbinder::shell::OpenRefusal::Io(std::io::error::Error)
+pub rsbinder::shell::OpenRefusal::NotRunning
+pub rsbinder::shell::OpenRefusal::OtherUid(std::os::raw::c_uint)
+impl core::fmt::Debug for rsbinder::shell::OpenRefusal
+pub fn rsbinder::shell::OpenRefusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for rsbinder::shell::OpenRefusal
+pub fn rsbinder::shell::OpenRefusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for rsbinder::shell::OpenRefusal
+impl core::marker::Send for rsbinder::shell::OpenRefusal
+impl core::marker::Sync for rsbinder::shell::OpenRefusal
+impl core::marker::Unpin for rsbinder::shell::OpenRefusal
+impl core::marker::UnsafeUnpin for rsbinder::shell::OpenRefusal
+impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::shell::OpenRefusal
+impl !core::panic::unwind_safe::UnwindSafe for rsbinder::shell::OpenRefusal
+pub struct rsbinder::shell::FileOpener
+impl rsbinder::shell::FileOpener
+pub fn rsbinder::shell::FileOpener::any_uid() -> Self
+pub fn rsbinder::shell::FileOpener::on_refusal(self, impl core::ops::function::Fn(&str, &rsbinder::shell::OpenRefusal) + core::marker::Send + core::marker::Sync + 'static) -> Self
+pub fn rsbinder::shell::FileOpener::same_uid() -> Self
+impl core::fmt::Debug for rsbinder::shell::FileOpener
+pub fn rsbinder::shell::FileOpener::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for rsbinder::shell::FileOpener
+impl core::marker::Send for rsbinder::shell::FileOpener
+impl core::marker::Sync for rsbinder::shell::FileOpener
+impl core::marker::Unpin for rsbinder::shell::FileOpener
+impl core::marker::UnsafeUnpin for rsbinder::shell::FileOpener
+impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::shell::FileOpener
+impl !core::panic::unwind_safe::UnwindSafe for rsbinder::shell::FileOpener
+pub struct rsbinder::shell::ShellCommand
+impl rsbinder::shell::ShellCommand
+pub fn rsbinder::shell::ShellCommand::args(&self) -> &[alloc::string::String]
+pub fn rsbinder::shell::ShellCommand::calling_pid(&self) -> std::os::raw::c_int
+pub fn rsbinder::shell::ShellCommand::calling_uid(&self) -> std::os::raw::c_uint
+pub fn rsbinder::shell::ShellCommand::open_file(&self, &str, &str) -> rsbinder::Result<std::os::fd::owned::OwnedFd>
+pub fn rsbinder::shell::ShellCommand::stderr(&self) -> &std::fs::File
+pub fn rsbinder::shell::ShellCommand::stdin(&self) -> &std::fs::File
+pub fn rsbinder::shell::ShellCommand::stdout(&self) -> &std::fs::File
+impl core::fmt::Debug for rsbinder::shell::ShellCommand
+pub fn rsbinder::shell::ShellCommand::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for rsbinder::shell::ShellCommand
+impl core::marker::Send for rsbinder::shell::ShellCommand
+impl core::marker::Sync for rsbinder::shell::ShellCommand
+impl core::marker::Unpin for rsbinder::shell::ShellCommand
+impl core::marker::UnsafeUnpin for rsbinder::shell::ShellCommand
+impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::shell::ShellCommand
+impl !core::panic::unwind_safe::UnwindSafe for rsbinder::shell::ShellCommand
+pub struct rsbinder::shell::Stdio<'a>
+pub rsbinder::shell::Stdio::stderr: std::os::fd::owned::BorrowedFd<'a>
+pub rsbinder::shell::Stdio::stdin: std::os::fd::owned::BorrowedFd<'a>
+pub rsbinder::shell::Stdio::stdout: std::os::fd::owned::BorrowedFd<'a>
+impl rsbinder::shell::Stdio<'static>
+pub fn rsbinder::shell::Stdio<'static>::inherit() -> Self
+impl<'a> core::clone::Clone for rsbinder::shell::Stdio<'a>
+pub fn rsbinder::shell::Stdio<'a>::clone(&self) -> rsbinder::shell::Stdio<'a>
+impl<'a> core::fmt::Debug for rsbinder::shell::Stdio<'a>
+pub fn rsbinder::shell::Stdio<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::Copy for rsbinder::shell::Stdio<'a>
+impl<'a> core::marker::Freeze for rsbinder::shell::Stdio<'a>
+impl<'a> core::marker::Send for rsbinder::shell::Stdio<'a>
+impl<'a> core::marker::Sync for rsbinder::shell::Stdio<'a>
+impl<'a> core::marker::Unpin for rsbinder::shell::Stdio<'a>
+impl<'a> core::marker::UnsafeUnpin for rsbinder::shell::Stdio<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for rsbinder::shell::Stdio<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for rsbinder::shell::Stdio<'a>
+pub fn rsbinder::shell::run(&rsbinder::SIBinder, &[alloc::string::String], rsbinder::shell::Stdio<'_>, core::option::Option<&rsbinder::shell::FileOpener>) -> rsbinder::Result<i32>
 pub mod rsbinder::stream
 #[non_exhaustive] pub enum rsbinder::stream::PingPolicy
 pub rsbinder::stream::PingPolicy::Inherit
@@ -4510,6 +4601,7 @@ impl<T: 'static + rsbinder::Remotable> rsbinder::Interface for rsbinder::Binder<
 pub fn rsbinder::Binder<T>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::Binder<T>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Binder<T>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Binder<T>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<T: rsbinder::Remotable> core::clone::Clone for rsbinder::Binder<T>
 pub fn rsbinder::Binder<T>::clone(&self) -> Self
 impl<T: rsbinder::Remotable> core::fmt::Debug for rsbinder::Binder<T>
@@ -4973,6 +5065,7 @@ impl rsbinder::RemoteProxy for rsbinder::ProxyHandle
 pub fn rsbinder::ProxyHandle::dump(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::ProxyHandle::prepare_request(&self, &str) -> rsbinder::Result<rsbinder::Parcel>
 pub fn rsbinder::ProxyHandle::prepare_transact(&self, bool) -> rsbinder::Result<rsbinder::Parcel>
+pub fn rsbinder::ProxyHandle::shell_command(&self, rsbinder::shell::Stdio<'_>, &[alloc::string::String], core::option::Option<&rsbinder::SIBinder>, core::option::Option<&rsbinder::SIBinder>) -> rsbinder::Result<()>
 pub fn rsbinder::ProxyHandle::submit_transact(&self, rsbinder::TransactionCode, &rsbinder::Parcel, rsbinder::TransactionFlags) -> rsbinder::Result<core::option::Option<rsbinder::Parcel>>
 impl !core::marker::Freeze for rsbinder::ProxyHandle
 impl core::marker::Send for rsbinder::ProxyHandle
@@ -5244,6 +5337,7 @@ impl<I: rsbinder::FromIBinder + ?core::marker::Sized> rsbinder::Interface for rs
 pub fn rsbinder::Strong<I>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::Strong<I>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Strong<I>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Strong<I>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<I: rsbinder::FromIBinder + core::fmt::Debug + ?core::marker::Sized> core::fmt::Debug for rsbinder::Strong<I>
 pub fn rsbinder::Strong<I>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<T: rsbinder::FromIBinder + ?core::marker::Sized> rsbinder::Deserialize for rsbinder::Strong<T>
@@ -5789,46 +5883,57 @@ pub trait rsbinder::Interface: core::marker::Send + core::marker::Sync
 pub fn rsbinder::Interface::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::Interface::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Interface::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Interface::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::cancel::BpCancellationSignal
 pub fn rsbinder::cancel::BpCancellationSignal::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::cancel::BpCancellationSignal::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BpCancellationSignal::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::cancel::BpCancellationSignal::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::hub::android_16::BpAccessor
 pub fn rsbinder::hub::android_16::BpAccessor::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::BpAccessor::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BpAccessor::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::BpAccessor::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::hub::android_16::LocalAccessor
 pub fn rsbinder::hub::android_16::LocalAccessor::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::LocalAccessor::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::LocalAccessor::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::LocalAccessor::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BpClientCallback::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BpServiceCallback::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl rsbinder::Interface for rsbinder::permission_controller::BpPermissionController
 pub fn rsbinder::permission_controller::BpPermissionController::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::permission_controller::BpPermissionController::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BpPermissionController::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::permission_controller::BpPermissionController::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<I: rsbinder::FromIBinder + ?core::marker::Sized, H: core::marker::Send + core::marker::Sync> rsbinder::Interface for rsbinder::bridge::Delegating<I, H>
 pub fn rsbinder::bridge::Delegating<I, H>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::bridge::Delegating<I, H>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::bridge::Delegating<I, H>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::bridge::Delegating<I, H>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<I: rsbinder::FromIBinder + ?core::marker::Sized> rsbinder::Interface for rsbinder::Strong<I>
 pub fn rsbinder::Strong<I>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::Strong<I>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Strong<I>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Strong<I>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 impl<T: 'static + rsbinder::Remotable> rsbinder::Interface for rsbinder::Binder<T>
 pub fn rsbinder::Binder<T>::as_binder(&self) -> rsbinder::SIBinder
 pub fn rsbinder::Binder<T>::dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Binder<T>::dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Binder<T>::shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub trait rsbinder::Parcelable
 pub fn rsbinder::Parcelable::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::Parcelable::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
@@ -5911,70 +6016,82 @@ pub trait rsbinder::Remotable: core::marker::Send + core::marker::Sync
 pub fn rsbinder::Remotable::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Remotable::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::Remotable::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::Remotable::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::Remotable::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::Remotable::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::cancel::BnCancellationSignal
 pub fn rsbinder::cancel::BnCancellationSignal::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::cancel::BnCancellationSignal::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BnCancellationSignal::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::cancel::BnCancellationSignal::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::cancel::BnCancellationSignal::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::cancel::BnCancellationSignal::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::hub::android_16::BnAccessor
 pub fn rsbinder::hub::android_16::BnAccessor::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::BnAccessor::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BnAccessor::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::BnAccessor::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::BnAccessor::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::BnAccessor::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::permission_controller::BnPermissionController
 pub fn rsbinder::permission_controller::BnPermissionController::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::permission_controller::BnPermissionController::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BnPermissionController::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::permission_controller::BnPermissionController::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::permission_controller::BnPermissionController::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::permission_controller::BnPermissionController::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl rsbinder::Remotable for rsbinder::shared_memory::BnMemory
 pub fn rsbinder::shared_memory::BnMemory::descriptor() -> &'static str
 pub fn rsbinder::shared_memory::BnMemory::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemory::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::shared_memory::BnMemory::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::shared_memory::BnMemory::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemory::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 impl<H: rsbinder::shared_memory::IMemoryHeap + 'static> rsbinder::Remotable for rsbinder::shared_memory::BnMemoryHeap<H>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::descriptor() -> &'static str
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_dump(&self, &mut dyn std::io::Write, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_dump_fd(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
+pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_shell_command(&self, &rsbinder::shell::ShellCommand) -> rsbinder::Result<i32>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::on_transact(&self, rsbinder::TransactionCode, &mut rsbinder::Parcel, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::shared_memory::BnMemoryHeap<H>::transaction_name(rsbinder::TransactionCode) -> core::option::Option<&'static str> where Self: core::marker::Sized
 pub trait rsbinder::RemoteProxy
 pub fn rsbinder::RemoteProxy::dump(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::RemoteProxy::prepare_request(&self, &str) -> rsbinder::Result<rsbinder::Parcel>
 pub fn rsbinder::RemoteProxy::prepare_transact(&self, bool) -> rsbinder::Result<rsbinder::Parcel>
+pub fn rsbinder::RemoteProxy::shell_command(&self, rsbinder::shell::Stdio<'_>, &[alloc::string::String], core::option::Option<&rsbinder::SIBinder>, core::option::Option<&rsbinder::SIBinder>) -> rsbinder::Result<()>
 pub fn rsbinder::RemoteProxy::submit_transact(&self, rsbinder::TransactionCode, &rsbinder::Parcel, rsbinder::TransactionFlags) -> rsbinder::Result<core::option::Option<rsbinder::Parcel>>
 impl rsbinder::RemoteProxy for rsbinder::ProxyHandle
 pub fn rsbinder::ProxyHandle::dump(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::ProxyHandle::prepare_request(&self, &str) -> rsbinder::Result<rsbinder::Parcel>
 pub fn rsbinder::ProxyHandle::prepare_transact(&self, bool) -> rsbinder::Result<rsbinder::Parcel>
+pub fn rsbinder::ProxyHandle::shell_command(&self, rsbinder::shell::Stdio<'_>, &[alloc::string::String], core::option::Option<&rsbinder::SIBinder>, core::option::Option<&rsbinder::SIBinder>) -> rsbinder::Result<()>
 pub fn rsbinder::ProxyHandle::submit_transact(&self, rsbinder::TransactionCode, &rsbinder::Parcel, rsbinder::TransactionFlags) -> rsbinder::Result<core::option::Option<rsbinder::Parcel>>
 impl rsbinder::RemoteProxy for rsbinder::rpc::RpcProxy
 pub fn rsbinder::rpc::RpcProxy::dump(&self, std::os::fd::owned::OwnedFd, &[alloc::string::String]) -> rsbinder::Result<()>
 pub fn rsbinder::rpc::RpcProxy::prepare_request(&self, &str) -> rsbinder::Result<rsbinder::Parcel>
 pub fn rsbinder::rpc::RpcProxy::prepare_transact(&self, bool) -> rsbinder::Result<rsbinder::Parcel>
+pub fn rsbinder::rpc::RpcProxy::shell_command(&self, rsbinder::shell::Stdio<'_>, &[alloc::string::String], core::option::Option<&rsbinder::SIBinder>, core::option::Option<&rsbinder::SIBinder>) -> rsbinder::Result<()>
 pub fn rsbinder::rpc::RpcProxy::submit_transact(&self, rsbinder::TransactionCode, &rsbinder::Parcel, rsbinder::TransactionFlags) -> rsbinder::Result<core::option::Option<rsbinder::Parcel>>
 pub trait rsbinder::Serialize
 pub fn rsbinder::Serialize::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>

@@ -50,6 +50,9 @@ use rsbinder_aidl::Builder;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Traits per interface: `IFoo`, plus `IFooAsync` and `IFooAsyncService` under `async`.
+const TRAITS: usize = if cfg!(feature = "async") { 3 } else { 1 };
+
 /// Only `Builder::generate` resets the thread-local decl map; else reused type names collide.
 fn run(input: &str) -> Result<String, String> {
     static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -665,8 +668,8 @@ interface IFoo {
     );
     assert!(out.contains(r#"#[deprecated = "use IBar"]"#), "{out}");
     assert!(out.contains(r#"#[deprecated = "gone in v2"]"#), "{out}");
-    // Exactly one method carries it.
-    assert_eq!(out.matches("gone in v2").count(), 1, "{out}");
+    // Exactly one method of each trait carries it.
+    assert_eq!(out.matches("gone in v2").count(), TRAITS, "{out}");
 }
 
 #[test]
@@ -791,7 +794,7 @@ interface IFoo {
         );
     }
     assert!(!out.contains("second"), "{out}");
-    assert_eq!(out.matches("#[deprecated").count(), 4, "{out}");
+    assert_eq!(out.matches("#[deprecated").count(), 4 * TRAITS, "{out}");
 }
 
 #[test]

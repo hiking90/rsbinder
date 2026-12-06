@@ -474,9 +474,11 @@ tier_kernel() {
     if docker info >/dev/null 2>&1; then
         run "hub on a device another uid managed (container)" tests/container/ac_hub_uid.sh
         run "session bus between two uids (container)" tests/container/ac_session_uid.sh
+        run "shell commands between uids (container)" tests/container/ac_shell_uid.sh
     else
         skip "hub on a device another uid managed (container)" "needs a running docker"
         skip "session bus between two uids (container)" "needs a running docker"
+        skip "shell commands between uids (container)" "needs a running docker"
     fi
     run "run_d8b_register" bash example-hello/cpp/run_d8b_register.sh
     # Starts and kills its own rsb_hub, so it too runs with the shared one stopped.
@@ -535,6 +537,7 @@ STAGE3=(
     "rpc_multiconn_interop|36|-|"
     "rpc_r34_interop|31|32|aosp"
     "rpc_reconnect_interop|36|-|"
+    "shell_cmd_stage3|29|-|"
     "stream_interop|33|-|aosp"
     "stream_rpc_interop|34|-|aosp"
     "stream_ac|33|-|"

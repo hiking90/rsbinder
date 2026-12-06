@@ -201,6 +201,7 @@ $ rsb_service instances com.example.IFoo            # every declared instance
 $ rsb_service connection com.example.IFoo/default   # declared ip:port, if any
 $ rsb_service dump manager                          # rsb_hub's own registry
 $ rsb_service dump manager com.example              # ... narrowed by substring
+$ rsb_service cmd com.example.IFoo/default status   # a service's own command line
 $ rsb_service topics                                # topic names (feature topic)
 ```
 
@@ -222,5 +223,17 @@ denied caller cannot use it to enumerate which names exist.
 `dump <name>` works on any service, not just the hub: it sends
 `DUMP_TRANSACTION` and prints whatever the service writes, which for an
 rsbinder service is its `Interface::dump` implementation.
+
+`cmd <name> <args>...` is Android's `cmd`: the service runs the command line in
+its own process (`Interface::shell_command`) on this terminal's stdin, stdout
+and stderr. Everything after `<name>` is the service's. Its exit status is the
+handler's, 0 to 254; 255, with a line on stderr, means the command could not be
+run or did not end with such a status, so a `cmd` that was parsed does not use
+the `1` and `2` above. A command line `rsb_service` itself refuses (no
+`<name>`, an unknown option before `cmd`) still exits `2`, the same as a handler
+returning 2; after `cmd`, a word that is not an option `cmd` takes is `<name>`
+even when it starts with `-`, a mistyped option included. A service runs a command for root and for its own uid. A file the
+handler asks for is opened by `rsb_service` for a service of the same uid, and
+for another uid only with `--allow-open` before `<name>`.
 
 Part of [rsbinder](https://github.com/hiking90/rsbinder). Apache-2.0.

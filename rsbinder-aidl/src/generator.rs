@@ -370,6 +370,7 @@ pub mod {{mod}} {
                 fn as_binder(&self) -> {{crate}}::SIBinder { self._inner.as_binder() }
                 fn dump(&self, _writer: &mut dyn ::std::io::Write, _args: &[::std::string::String]) -> {{crate}}::Result<()> { self._inner.dump(_writer, _args) }
                 fn dump_fd(&self, _fd: ::std::os::fd::OwnedFd, _args: &[::std::string::String]) -> {{crate}}::Result<()> { self._inner.dump_fd(_fd, _args) }
+                fn shell_command(&self, _cmd: &{{crate}}::shell::ShellCommand) -> {{crate}}::Result<i32> { self._inner.shell_command(_cmd) }
             }
             impl<__RsbService, __RsbRuntime> {{bn_name}}Adapter for __RsbAsyncWrapper<__RsbService, __RsbRuntime>
             where
@@ -2134,8 +2135,9 @@ impl Generator {
             }
             // Rust has no overloading: a generated trait item takes its name for every signature.
             let generated = match method.identifier.as_str() {
-                // `dump`/`as_binder`: supertrait `rsbinder::Interface` items, E0034 on `dyn IFoo`.
-                "descriptor" | "getDefaultImpl" | "setDefaultImpl" | "dump" | "as_binder" => true,
+                // The last four: supertrait `rsbinder::Interface` items, E0034 on `dyn IFoo`.
+                "descriptor" | "getDefaultImpl" | "setDefaultImpl" | "dump" | "dump_fd"
+                | "as_binder" | "shell_command" => true,
                 "getInterfaceVersion" => version.is_some(),
                 "getInterfaceHash" => self.hash.is_some(),
                 _ => false,
@@ -2973,10 +2975,15 @@ mod tests {
             "package t; interface IFoo { void getDefaultImpl(int x); }",
             "package t; interface IFoo { void setDefaultImpl(); }",
             "package t; interface IFoo { void dump(); }",
+            "package t; interface IFoo { void dump_fd(); }",
             "package t; interface IFoo { void as_binder(int x); }",
+            "package t; interface IFoo { int shell_command(); }",
         ] {
             assert!(generate(source, None, None).is_err(), "{source}");
         }
+        // AIDL's own spelling is emitted as `r#shellCommand`, another name than the trait item.
+        let aosp_spelling = "package t; interface IFoo { int shellCommand(); }";
+        assert!(generate(aosp_spelling, None, None).is_ok());
         let version = "package t; interface IFoo { int getInterfaceVersion(int x); }";
         let hash = "package t; interface IFoo { String getInterfaceHash(int x); }";
         assert!(generate(version, Some(1), None).is_err());
