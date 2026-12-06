@@ -568,18 +568,9 @@ impl<T: Serialize + ?Sized> Producer<T> {
 
     /// Write an item record; `Ok(false)` only for `Wait::Never` and a full ring.
     fn write_item(&self, bytes: &[u8], wait: Wait) -> Result<bool> {
-        match self
-            .shared
+        self.shared
             .write_record(item_header(bytes.len()), bytes, wait)
-        {
-            Ok(written) => Ok(written),
-            Err(failure) => {
-                if let WriteFailure::Broken(e) = failure {
-                    self.transit.mark_broken(e);
-                }
-                Err(failure.code())
-            }
-        }
+            .map_err(|failure| self.failed(failure))
     }
 
     pub(super) fn send(&mut self, item: &T, deadline: Option<Instant>) -> Result<()> {
@@ -697,6 +688,14 @@ impl<T: ?Sized> Producer<T> {
         self.transit.lock().usable()
     }
 
+    /// The code of a failed write; a `Broken` one breaks the ring first.
+    fn failed(&self, failure: WriteFailure) -> StatusCode {
+        if let WriteFailure::Broken(e) = failure {
+            self.transit.mark_broken(e);
+        }
+        failure.code()
+    }
+
     /// A transit failure, returned once; a broken ring's error, returned on every call.
     fn reported(&self) -> Result<()> {
         self.transit.lock().reported()
@@ -747,12 +746,7 @@ impl<T: ?Sized> Producer<T> {
                 self.transit.mark_broken(StatusCode::BadValue);
                 Err(StatusCode::BadValue)
             }
-            Err(failure) => {
-                if let WriteFailure::Broken(e) = failure {
-                    self.transit.mark_broken(e);
-                }
-                Err(failure.code())
-            }
+            Err(failure) => Err(self.failed(failure)),
         }
     }
 
@@ -1142,7 +1136,11 @@ impl<T: Deserialize> Consumer<T> {
     /// One record, if there is one: copied out, then interpreted. Never waits.
     fn step(&mut self) -> Step<T> {
         // Before the look: a death noticed after it may follow an end record the look missed.
-        let ended = self.shared.end();
+        let ended = if self.at == self.filled {
+            self.shared.end()
+        } else {
+            None
+        };
         let (is_end, payload) = match self.read_record() {
             Ok(Some(record)) => record,
             Ok(None) => {

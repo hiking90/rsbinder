@@ -120,7 +120,6 @@ struct HeapInner {
     size: usize,
     offset: usize,
     flags: u32,
-    writable: bool,
 }
 
 impl HeapInner {
@@ -133,9 +132,6 @@ impl HeapInner {
     }
 
     fn write_at(&self, off: usize, src: &[u8]) -> Result<()> {
-        if !self.writable {
-            return Err(StatusCode::PermissionDenied);
-        }
         match self.mapping()? {
             Mapping::Rw(bytes) => {
                 check_range(bytes.len(), off, src.len())?;
@@ -578,7 +574,6 @@ impl MemoryHeapBase {
             size,
             offset: 0,
             flags,
-            writable: true,
         }))
     }
 
@@ -636,7 +631,6 @@ impl MemoryHeapBase {
             } else {
                 flags | FLAG_DONT_MAP_LOCALLY
             },
-            writable: true,
         }))
     }
 
@@ -797,7 +791,6 @@ impl MappedHeap {
             size,
             offset,
             flags,
-            writable,
         }))
     }
 

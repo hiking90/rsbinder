@@ -194,12 +194,7 @@ impl Credit {
 
     /// Non-blocking, for the producer's `Drop`, which must not park an unwinding thread.
     fn try_credit(&self) -> bool {
-        let mut state = self.lock();
-        if state.dead || state.canceled || state.available == 0 {
-            return false;
-        }
-        state.available -= 1;
-        true
+        matches!(Self::poll_credit(&mut self.lock()), Some(Ok(())))
     }
 
     /// No credit to take and nothing latched: what a credit wait waits out.
@@ -616,18 +611,23 @@ impl<T: Serialize + ?Sized> Producer<T> {
     /// `e` from the credit wait after the item at `mark` was queued; a timeout un-queues it.
     fn unqueue_on_timeout(&mut self, e: StatusCode, mark: usize) -> Result<()> {
         if e == StatusCode::TimedOut {
-            self.truncate_batch(mark)?;
-            self.count -= 1;
+            self.unqueue(mark)?;
         }
         Err(e)
+    }
+
+    /// Take the item queued at `mark` back out: its bytes and its count together.
+    fn unqueue(&mut self, mark: usize) -> Result<()> {
+        self.truncate_batch(mark)?;
+        self.count -= 1;
+        Ok(())
     }
 
     /// `reported` for the item queued at `mark`, taken back out if nothing will send it.
     fn reported_before_send(&mut self, mark: usize) -> Result<()> {
         let reported = self.reported();
         if reported.is_err() && self.ledger.broken().is_some() {
-            self.truncate_batch(mark)?;
-            self.count -= 1;
+            self.unqueue(mark)?;
         }
         reported
     }
