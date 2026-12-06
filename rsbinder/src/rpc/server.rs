@@ -1536,14 +1536,7 @@ impl RpcServer {
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn session_live_conns(&self, id: &[u8; 32]) -> Option<usize> {
-        // The public API keeps raw bytes; the id newtype is internal-only.
-        let key = RpcSessionId::new(*id);
-        self.sessions
-            .lock()
-            .expect("sessions poisoned")
-            .get(&key)
-            .and_then(std::sync::Weak::upgrade)
-            .map(|s| s.live_conn_count())
+        self.resolve_session(id).map(|s| s.live_conn_count())
     }
 
     /// Slot-count witness: count of slots in the
@@ -1563,14 +1556,7 @@ impl RpcServer {
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn session_slot_count(&self, id: &[u8; 32]) -> Option<usize> {
-        let key = RpcSessionId::new(*id);
-        let inner = self
-            .sessions
-            .lock()
-            .expect("sessions poisoned")
-            .get(&key)
-            .and_then(std::sync::Weak::upgrade);
-        inner.map(|s| s.slot_count())
+        self.resolve_session(id).map(|s| s.slot_count())
     }
 
     /// Serve one already-connected transport on its own worker thread
@@ -1579,11 +1565,18 @@ impl RpcServer {
     /// to keep TLS handshake (if any) on the worker side.
     pub fn serve_connection(self: &Arc<Self>, transport: Box<dyn RpcTransport>) {
         let server = Arc::clone(self);
-        let handle = match std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rpc-conn".into())
             .spawn(move || {
                 Self::run_connection_in_worker(server, transport, None);
-            }) {
+            });
+        self.track_worker(spawned);
+    }
+
+    /// Add a spawned connection worker to `workers`; a failed spawn drops the connection.
+    fn track_worker(&self, spawned: std::io::Result<std::thread::JoinHandle<()>>) {
+        // Spawn can fail (EAGAIN): drop the connection rather than panic in the accept loop.
+        let handle = match spawned {
             Ok(h) => h,
             Err(e) => {
                 log::warn!("RPC: failed to spawn connection worker, dropping: {e}");
@@ -1636,17 +1629,7 @@ impl RpcServer {
                 };
                 Self::run_connection_in_worker(server, transport, Some(admission));
             });
-        // Spawn can fail (EAGAIN): drop the connection rather than panic in the accept loop.
-        let handle = match spawned {
-            Ok(h) => h,
-            Err(e) => {
-                log::warn!("RPC: failed to spawn connection worker, dropping: {e}");
-                return;
-            }
-        };
-        let mut workers = self.workers.lock().expect("workers poisoned");
-        workers.retain(|h| !h.is_finished());
-        workers.push(handle);
+        self.track_worker(spawned);
     }
 
     /// Wrap on the worker with the TLS config snapshot; see module doc "Accept and wrap".

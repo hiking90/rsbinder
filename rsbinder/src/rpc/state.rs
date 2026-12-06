@@ -338,13 +338,18 @@ impl RpcState {
     /// Undo an unsent parcel's `on_binder_leaving` bump; module doc "A send that never left".
     #[must_use = "drop the returned SIBinder outside the RpcState lock"]
     pub fn cancel_binder_leaving(&mut self, addr: &RpcAddress) -> Option<SIBinder> {
-        if let Some(node) = self.local_nodes.get_mut(addr) {
-            node.strong -= 1;
-            if node.strong <= 0 {
-                return self.remove_local(addr);
-            }
+        self.dec_local(addr, 1)
+    }
+
+    /// Take `amount` off a local node's count; the node, removed, once none is left.
+    fn dec_local(&mut self, addr: &RpcAddress, amount: i64) -> Option<SIBinder> {
+        let node = self.local_nodes.get_mut(addr)?;
+        node.strong -= amount;
+        if node.strong <= 0 {
+            self.remove_local(addr)
+        } else {
+            None
         }
-        None
     }
 
     /// Roll back one send of `addr` recorded in an unsent parcel, one of our nodes
@@ -386,13 +391,7 @@ impl RpcState {
             seen.0 += u64::from(amount);
             seen.1 += 1;
         }
-        if let Some(node) = self.local_nodes.get_mut(addr) {
-            node.strong -= amount as i64;
-            if node.strong <= 0 {
-                return self.remove_local(addr);
-            }
-        }
-        None
+        self.dec_local(addr, i64::from(amount))
     }
 
     /// Session death: release every local object the peer held (AOSP

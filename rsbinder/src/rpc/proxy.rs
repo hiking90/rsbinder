@@ -167,16 +167,17 @@ impl RpcProxy {
 
     /// `prepare_request`'s body, for the crate's own callers.
     pub(crate) fn request_parcel(&self, descriptor: &str) -> Result<Parcel> {
-        let inner = &self.session;
-        let mut data = Parcel::new();
-        // FD policy defaults to `None`, so `ParcelFileDescriptor::serialize` rejects FDs.
-        data.configure_rpc(
-            inner.parcel_ops(),
-            inner.fd_mode(),
-            inner.records_fd_positions(),
-        );
+        let mut data = self.new_parcel();
         super::session::write_rpc_interface_token(&mut data, descriptor)?;
         Ok(data)
+    }
+
+    /// An empty parcel bound to this proxy's session.
+    fn new_parcel(&self) -> Parcel {
+        let mut data = Parcel::new();
+        // FD policy defaults to `None`, so `ParcelFileDescriptor::serialize` rejects FDs.
+        self.session.configure_parcel(&mut data);
+        data
     }
 
     /// `RpcSession::caps` for a caller holding only the binder (e.g. from `read_binder`).
@@ -248,13 +249,7 @@ impl RpcProxy {
 /// binders it reserved.
 impl crate::binder::RemoteProxy for RpcProxy {
     fn prepare_transact(&self, write_header: bool) -> Result<Parcel> {
-        let inner = &self.session;
-        let mut data = Parcel::new();
-        data.configure_rpc(
-            inner.parcel_ops(),
-            inner.fd_mode(),
-            inner.records_fd_positions(),
-        );
+        let mut data = self.new_parcel();
         if write_header {
             super::session::write_rpc_interface_token(&mut data, self.try_descriptor()?)?;
         }
