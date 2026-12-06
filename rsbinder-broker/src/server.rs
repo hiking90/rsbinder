@@ -296,7 +296,7 @@ impl Shared {
             let mut outbox = link.out.lock();
             // Descriptors go with the first byte of their frame: a write that starts there.
             let mut frames = frames;
-            if !descriptors.is_empty() {
+            if !descriptors.is_empty() && at > 0 {
                 let with = frames.split_off(at.min(frames.len()));
                 outbox.queue(frames, Vec::new());
                 frames = with;

@@ -111,6 +111,7 @@ const TF_ACCEPT_FDS: u32 = 0x10;
 // Linux `asm-generic/errno-base.h`, the numbering the wire's statuses use.
 const EPERM: i32 = 1;
 const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
 
 /// The least a process is given to receive into: a page, the least the driver maps.
 const MIN_RECEIVE_LIMIT: u32 = 4096;
@@ -346,6 +347,12 @@ fn put(frames: &mut Vec<u8>, frame: FromBroker<'_>) {
     );
 }
 
+fn tell<D>(out: &mut Vec<Action<D>>, process: ProcessId, frame: FromBroker<'_>) {
+    let mut frames = Vec::new();
+    put(&mut frames, frame);
+    out.push(Action::ToProcess { process, frames });
+}
+
 impl<D> Default for Broker<D> {
     fn default() -> Self {
         Broker {
@@ -444,13 +451,11 @@ impl<D> Broker<D> {
             }
             state.greeted = true;
             state.receive_limit = receive_limit.clamp(MIN_RECEIVE_LIMIT, MAX_RECEIVE_LIMIT);
-            let mut frames = Vec::new();
             let answer = FromBroker::HelloOk {
                 version: VERSION,
                 receive_limit: state.receive_limit,
             };
-            put(&mut frames, answer);
-            out.push(Action::ToProcess { process, frames });
+            tell(out, process, answer);
             return Ok(None);
         }
         if !state.greeted {
@@ -501,9 +506,7 @@ impl<D> Broker<D> {
             ToBroker::State => {
                 let (status, text) = self.state_text(process);
                 let text = text.as_bytes();
-                let mut frames = Vec::new();
-                put(&mut frames, FromBroker::State { status, text });
-                out.push(Action::ToProcess { process, frames });
+                tell(out, process, FromBroker::State { status, text });
                 None
             }
             other => {
@@ -514,9 +517,7 @@ impl<D> Broker<D> {
             }
         };
         if let Some(answer) = answer {
-            let mut frames = Vec::new();
-            put(&mut frames, answer);
-            out.push(Action::ToProcess { process, frames });
+            tell(out, process, answer);
         }
         Ok(None)
     }
@@ -766,12 +767,10 @@ impl<D> Broker<D> {
 
     /// The longest-waiting thread of `process` that is free, off the list of those waiting.
     fn take_waiter(&mut self, process: ProcessId) -> Option<ThreadId> {
-        let waiting = std::mem::take(&mut self.processes.get_mut(&process)?.waiting);
-        let mut free = waiting.into_iter().filter(|thread| self.is_free(*thread));
-        let first = free.next();
-        let rest: VecDeque<ThreadId> = free.collect();
-        self.processes.get_mut(&process)?.waiting = rest;
-        first
+        let threads = &self.threads;
+        let waiting = &mut self.processes.get_mut(&process)?.waiting;
+        waiting.retain(|thread| Self::free(threads, *thread));
+        waiting.pop_front()
     }
 
     /// Writes `frame` to `thread`, after what it is owed.
@@ -830,7 +829,11 @@ impl<D> Broker<D> {
                 Owed::Node { node, ticket } => sent += self.node_work(node, ticket, &mut frames),
             }
         }
-        frames.extend_from_slice(&last);
+        if frames.is_empty() {
+            frames = last;
+        } else {
+            frames.extend_from_slice(&last);
+        }
         // What was owed had come to nothing, and nothing came with it: no write, no read ended.
         if frames.is_empty() {
             return true;
@@ -849,9 +852,9 @@ impl<D> Broker<D> {
             if state.looper && process.requested == 0 && short {
                 process.requested = 1;
                 state.sent += 1;
-                let rest = std::mem::take(&mut frames);
-                put(&mut frames, FromBroker::SpawnLooper);
-                frames.extend_from_slice(&rest);
+                let mut spawn = Vec::new();
+                put(&mut spawn, FromBroker::SpawnLooper);
+                frames.splice(0..0, spawn);
             }
         }
         let (descriptors, descriptors_at) = (Vec::new(), 0);
@@ -866,7 +869,11 @@ impl<D> Broker<D> {
 
     /// `binder_available_for_proc_work_ilocked`: reads, nothing unread, no call in progress.
     fn is_free(&self, thread: ThreadId) -> bool {
-        self.threads
+        Self::free(&self.threads, thread)
+    }
+
+    fn free(threads: &IdMap<ThreadId, Thread>, thread: ThreadId) -> bool {
+        threads
             .get(&thread)
             .is_some_and(|state| state.reading && state.stack.is_empty() && state.owed.is_empty())
     }
@@ -1327,8 +1334,6 @@ mod tests {
     use super::object::{self, Object};
     use super::*;
     use crate::wire::{Header, HEADER_LEN};
-
-    const EINVAL: i32 = 22;
 
     /// The tests pass numbers where the owner of the sockets passes file descriptors.
     pub(super) type D = u32;

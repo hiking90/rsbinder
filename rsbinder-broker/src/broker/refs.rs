@@ -47,12 +47,8 @@ use super::ids::IdMap;
 
 use super::death::DeathId;
 use super::object::{self, Object};
-use super::{put, Broker, Owed, ProcessId, ThreadId, Work};
+use super::{put, Broker, Owed, ProcessId, ThreadId, Work, EINVAL, EPERM};
 use crate::wire::{FromBroker, Node, Offsets};
-
-// Linux `asm-generic/errno-base.h`, the numbering the wire's statuses use.
-const EPERM: i32 = 1;
-const EINVAL: i32 = 22;
 
 /// A node, as the broker names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -206,6 +202,10 @@ impl<D> Broker<D> {
         if let Some(process) = node.owner.and_then(|owner| self.processes.get_mut(&owner)) {
             process.nodes.remove(&node.name.ptr);
         }
+    }
+
+    fn ref_of(&self, process: ProcessId, handle: u32) -> Option<&Ref> {
+        self.processes.get(&process)?.handles.get(handle)
     }
 
     pub(super) fn ref_mut(&mut self, process: ProcessId, handle: u32) -> Option<&mut Ref> {
@@ -376,26 +376,19 @@ impl<D> Broker<D> {
         strong: bool,
         target: Option<ThreadId>,
     ) -> bool {
-        let Some(held) = self
-            .processes
-            .get(&process)
-            .and_then(|state| state.handles.get(handle))
-        else {
+        let Some(held) = self.ref_of(process, handle) else {
             return false;
         };
+        let node = held.node;
         let first = if strong {
             held.strong == 0
         } else {
             held.weak == 0
         };
-        if first && !self.inc_node(held.node, strong, true, target) {
+        if first && !self.inc_node(node, strong, true, target) {
             return false;
         }
-        let Some(held) = self
-            .processes
-            .get_mut(&process)
-            .and_then(|state| state.handles.by_handle.get_mut(&handle))
-        else {
+        let Some(held) = self.ref_mut(process, handle) else {
             return false;
         };
         let count = if strong {
@@ -409,11 +402,7 @@ impl<D> Broker<D> {
 
     /// `binder_dec_ref_olocked`: one count less, and the handle gone with its last.
     fn dec_ref(&mut self, process: ProcessId, handle: u32, strong: bool) {
-        let Some(held) = self
-            .processes
-            .get_mut(&process)
-            .and_then(|state| state.handles.by_handle.get_mut(&handle))
-        else {
+        let Some(held) = self.ref_mut(process, handle) else {
             return;
         };
         let count = if strong {
@@ -524,9 +513,7 @@ impl<D> Broker<D> {
         }
         // A strong count is taken and given back only on a handle held strongly.
         let known = self
-            .processes
-            .get(&process)
-            .and_then(|state| state.handles.get(handle))
+            .ref_of(process, handle)
             .is_some_and(|held| !strong || held.strong > 0);
         if !known {
             return;
@@ -581,9 +568,7 @@ impl<D> Broker<D> {
             return (-EPERM, 0, 0);
         }
         let node = self
-            .processes
-            .get(&process)
-            .and_then(|state| state.handles.get(handle))
+            .ref_of(process, handle)
             .filter(|held| held.strong > 0)
             .and_then(|held| self.nodes.get(&held.node));
         match node {
@@ -605,9 +590,7 @@ impl<D> Broker<D> {
         let node = if handle == 0 {
             self.context_manager.ok_or(FromBroker::DeadReply)?
         } else {
-            self.processes
-                .get(&from)
-                .and_then(|state| state.handles.get(handle))
+            self.ref_of(from, handle)
                 .filter(|held| held.strong > 0)
                 .map(|held| held.node)
                 .ok_or(FromBroker::FailedReply)?
@@ -685,9 +668,7 @@ impl<D> Broker<D> {
             }
             Object::Handle { strong, handle } => {
                 let node = self
-                    .processes
-                    .get(&from)
-                    .and_then(|state| state.handles.get(handle))
+                    .ref_of(from, handle)
                     .filter(|held| !strong || held.strong > 0)
                     .map(|held| held.node)
                     .ok_or(Refused)?;
