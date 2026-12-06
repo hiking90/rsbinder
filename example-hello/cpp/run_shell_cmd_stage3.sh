@@ -142,7 +142,8 @@ if serve serve "$SVC"; then
     # cmd's exit status is the result's low byte: -2 (NAME_NOT_FOUND) is 254.
     expect "a handler's Err is the result, not a failed call" rc=254
     on_device "cmd $SVC panic"
-    has "a handler that panics ends cmd" 'rc='
+    # The transaction fails with UNKNOWN_ERROR (INT32_MIN), whose low byte, cmd's status, is 0.
+    has "a handler that panics ends cmd with the failed call" "Failure calling service $SVC"
     on_device "cmd $SVC echo alive"
     expect "and the service takes the next command" alive rc=0
 fi

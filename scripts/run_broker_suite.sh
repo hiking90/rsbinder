@@ -182,9 +182,13 @@ if ! $LINUX; then
     stop
     SVC_PID=
     HUB_PID=
-    for ac in topic_registry topic_tool; do
+    for ac in topic_registry topic_tool shell_cmd; do
         log="$LOG_DIR/ac_$ac.log"
-        if bash "tests/scripts/run_${ac}_ac.sh" > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then
+        # The shell AC's hub has no policy file and takes the socket as it does on Linux.
+        hub_args=
+        [ "$ac" = shell_cmd ] && hub_args="${SOCKET[*]}"
+        if RSB_HUB_ARGS="$hub_args" bash "tests/scripts/run_${ac}_ac.sh" > "$log" 2>&1 &&
+            ! grep -q '^  FAIL' "$log"; then
             PASS=$((PASS + 1))
             printf '  PASS  run_%s_ac.sh (%s checks)\n' "$ac" "$(grep -c '^  PASS' "$log")"
         else

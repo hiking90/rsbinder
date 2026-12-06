@@ -140,8 +140,7 @@ fn a_handler_opens_a_file_through_the_caller_across_a_unix_session() {
     let _ = std::fs::remove_file(&file);
 }
 
-/// The result is a call back into the caller: a session the server cannot call back on is
-/// refused before the command is sent, where it would otherwise wait without end.
+/// The result is a call back into the caller: a session with no callback connection refuses first.
 #[test]
 fn a_session_without_a_callback_connection_refuses_the_command() {
     let fx = fixture("nocb", true, 0);

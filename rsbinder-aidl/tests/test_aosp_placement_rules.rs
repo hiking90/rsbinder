@@ -50,8 +50,7 @@ use rsbinder_aidl::Builder;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The traits an interface is emitted as: `IFoo`, and with `async` `IFooAsync` and
-/// `IFooAsyncService`. `Builder::new` turns async generation on with the feature.
+/// Traits per interface: `IFoo`, plus `IFooAsync` and `IFooAsyncService` under `async`.
 const TRAITS: usize = if cfg!(feature = "async") { 3 } else { 1 };
 
 /// Only `Builder::generate` resets the thread-local decl map; else reused type names collide.

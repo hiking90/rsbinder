@@ -92,8 +92,8 @@ said() {
 serve serve p24.shell || exit 1
 
 note "AC-24.12  arguments reach the handler as they were typed"
-run p24.shell echo plain -a --help --allow-open --socket=x -- 'two words' ''
-expect "everything after NAME is the service's" 0 "$(printf 'plain\n-a\n--help\n--allow-open\n--socket=x\n--\ntwo words\n')"
+run p24.shell echo plain '' -a --help --allow-open --socket=x -- 'two words'
+expect "everything after NAME is the service's" 0 "$(printf 'plain\n\n-a\n--help\n--allow-open\n--socket=x\n--\ntwo words')"
 
 note "AC-24.3, AC-24.12  the exit status"
 for n in 0 1 2 254; do
@@ -112,6 +112,17 @@ said "with its name" 'returned status -2 (NameNotFound)'
 run p24.absent echo
 expect "a name that is not registered exits 255" 255
 said "and says so" 'p24.absent: not registered'
+# A pipe nobody reads: a write to it fails with EPIPE. The fifo is opened read-write first so
+# that the write-only open does not wait for a reader.
+mkfifo "$TMP/unread" && exec 8<>"$TMP/unread" 9>"$TMP/unread" 8<&-
+timeout 30 $SERVICE "${SVC_ARGS[@]}" cmd p24.absent echo > /dev/null 2>&9 < /dev/null; RC=$?
+expect "255 also when stderr cannot be written: a name that is not registered" 255
+timeout 30 $SERVICE -d p24-no-such-device cmd p24.shell echo > /dev/null 2>&9 < /dev/null; RC=$?
+expect "255 also when stderr cannot be written: no binder device" 255
+exec 9>&-
+run
+expect "a line rsb_service refuses exits 2, as for its other commands" 2
+said "with the usage" '^Usage: rsb_service cmd'
 
 note "AC-24.7  the three descriptors"
 printf 'typed\nlines\n' | timeout 30 $SERVICE "${SVC_ARGS[@]}" cmd p24.shell cat > "$TMP/out" 2> "$TMP/err"
