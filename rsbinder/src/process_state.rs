@@ -2200,8 +2200,16 @@ fn open_driver(driver: &Path, max_threads: u32) -> Result<File> {
     Ok(fd)
 }
 
-/// Kernel can attach SELinux contexts; see module doc "Context manager security context".
-pub(crate) fn selinux_available() -> bool {
+/// Whether this host has SELinux: Android, or a Linux where
+/// `/sys/fs/selinux/enforce` exists (selinuxfs is mounted). Read once per process.
+///
+/// It is the condition under which the context manager and a binder with
+/// `BinderFeatures::set_requesting_sid` ask the kernel for the caller's context,
+/// and so under which [`get_calling_sid`](crate::get_calling_sid) can return one
+/// over the kernel driver; a broker carries no context.
+/// A service that requires a context of its callers where one exists, as
+/// `rsb_hub` does of `checkServiceAccess`, decides by this.
+pub fn selinux_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         cfg!(target_os = "android") || std::path::Path::new("/sys/fs/selinux/enforce").exists()

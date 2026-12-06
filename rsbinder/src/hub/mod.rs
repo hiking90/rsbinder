@@ -460,11 +460,37 @@ use crate::*;
 
 // Export Android 16 types as the default public API
 pub use android_16::{
-    BnClientCallback, BnServiceCallback, ConnectionInfo, IClientCallback, IServiceCallback,
-    ServiceDebugInfo, DUMP_FLAG_PRIORITY_ALL, DUMP_FLAG_PRIORITY_CRITICAL,
+    BnClientCallback, BnServiceCallback, CallerContext, ConnectionInfo, IClientCallback,
+    IServiceCallback, ServiceDebugInfo, DUMP_FLAG_PRIORITY_ALL, DUMP_FLAG_PRIORITY_CRITICAL,
     DUMP_FLAG_PRIORITY_DEFAULT, DUMP_FLAG_PRIORITY_HIGH, DUMP_FLAG_PRIORITY_NORMAL,
     DUMP_FLAG_PROTO,
 };
+
+/// A service manager permission, as [`ServiceManager::try_check_service_access`] asks about it.
+///
+/// The wire carries the SELinux permission's name; AOSP's NDK takes an enum
+/// here too (`AServiceManager_PermissionType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ServicePermission {
+    /// Register a service under the name.
+    Add,
+    /// Look the name up.
+    Find,
+    /// Enumerate the registered names. No name scopes it.
+    List,
+}
+
+impl ServicePermission {
+    /// The string `checkServiceAccess` carries.
+    fn wire(self) -> &'static str {
+        match self {
+            ServicePermission::Add => "add",
+            ServicePermission::Find => "find",
+            ServicePermission::List => "list",
+        }
+    }
+}
 
 /// Android SDK version constants
 #[cfg(target_os = "android")]
@@ -505,9 +531,11 @@ pub mod sdk_versions {
 ///
 /// A variant is one wire generation of `IServiceManager`, and the set depends on the
 /// target and the `android_*` features compiled in. The enum is `#[non_exhaustive]`: a
-/// generation added later, such as one that answers `checkServiceAccess` (appended in
-/// `android-16.0.0_r3`), is a new variant, so a `match` outside this crate carries a
-/// wildcard arm.
+/// generation added later is a new variant, so a `match` outside this crate carries a
+/// wildcard arm. A method appended to a generation is not one: `checkServiceAccess`
+/// (`android-16.0.0_r3`) left the earlier transaction codes as they were, so
+/// [`Android16`](Self::Android16) calls it and an older service manager answers
+/// `UnknownTransaction`.
 #[non_exhaustive]
 pub enum ServiceManager {
     #[cfg(all(target_os = "android", feature = "android_10"))]
@@ -847,7 +875,14 @@ fn or_default_logged<T: Default>(
 /// `EX_UNSUPPORTED_OPERATION` (AOSP "no such method") naming the first version with `method`.
 #[cfg(all(
     target_os = "android",
-    any(feature = "android_10", feature = "android_11", feature = "android_12")
+    any(
+        feature = "android_10",
+        feature = "android_11",
+        feature = "android_12",
+        feature = "android_13",
+        feature = "android_14",
+        feature = "android_15"
+    )
 ))]
 fn unsupported(method: &str, since: u32) -> Status {
     (
@@ -952,6 +987,59 @@ impl ServiceManager {
             #[cfg(all(target_os = "android", feature = "android_15"))]
             ServiceManager::Android15(sm) => android_15::IServiceManager::isDeclared(sm, name),
             ServiceManager::Android16(sm) => android_16::IServiceManager::isDeclared(sm, name),
+        }
+    }
+
+    /// Asks the service manager whether `caller`, another process, may
+    /// exercise `permission` on the service `name`. AOSP
+    /// `IServiceManager::checkServiceAccess`, for a process that calls the
+    /// service manager on behalf of others.
+    ///
+    /// `Ok(true)` is the only answer that grants. A refusal is an `Err`
+    /// carrying `EX_SECURITY`, and its message alone says which of three it
+    /// is: an argument was empty, this process may not ask (the service
+    /// manager first requires the asking process to hold `permission` on
+    /// `name` itself), or `caller` does not hold the permission. AOSP's C++
+    /// and NDK wrappers turn every error into `false`;
+    /// `.unwrap_or(false)` is that behaviour.
+    ///
+    /// # What answers
+    ///
+    /// `servicemanager` of `android-16.0.0_r3` and later, and `rsb_hub`. An
+    /// Android 16 service manager of `r1` or `r2` does not know the method
+    /// and the call fails with [`StatusCode::UnknownTransaction`]; the two
+    /// share an SDK version, so the call is how one tells. Earlier protocols
+    /// are refused here, with `EX_UNSUPPORTED_OPERATION`.
+    ///
+    /// `servicemanager` judges `caller.sidName`, an SELinux context, and
+    /// refuses an empty one. `rsb_hub` judges `caller.uid` against its
+    /// policy; it requires a `sidName` only on a host with SELinux, and does
+    /// not judge by it. Neither uses `caller.debugPid` for the answer.
+    ///
+    /// For [`ServicePermission::List`] the name plays no part in the answer
+    /// but must not be empty.
+    pub fn try_check_service_access(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        permission: ServicePermission,
+    ) -> std::result::Result<bool, Status> {
+        match self {
+            ServiceManager::Android16(sm) => {
+                android_16::IServiceManager::checkServiceAccess(sm, caller, name, permission.wire())
+            }
+            #[cfg(all(
+                target_os = "android",
+                any(
+                    feature = "android_10",
+                    feature = "android_11",
+                    feature = "android_12",
+                    feature = "android_13",
+                    feature = "android_14",
+                    feature = "android_15"
+                )
+            ))]
+            _ => Err(unsupported("checkServiceAccess", 16)),
         }
     }
 
@@ -2157,6 +2245,16 @@ pub fn is_declared(name: &str) -> bool {
 #[inline]
 pub fn try_is_declared(name: &str) -> std::result::Result<bool, Status> {
     default()?.try_is_declared(name)
+}
+
+/// Convenience function for [`ServiceManager::try_check_service_access`].
+#[inline]
+pub fn try_check_service_access(
+    caller: &CallerContext,
+    name: &str,
+    permission: ServicePermission,
+) -> std::result::Result<bool, Status> {
+    default()?.try_check_service_access(caller, name, permission)
 }
 
 /// Convenience function for [`ServiceManager::get_declared_instances`].

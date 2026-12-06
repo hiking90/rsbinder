@@ -38,6 +38,23 @@ impl fmt::Display for Permission {
     }
 }
 
+/// The names [`Display`](fmt::Display) writes, which are AOSP's SELinux permission names.
+impl std::str::FromStr for Permission {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, ()> {
+        [Permission::Add, Permission::Find, Permission::List]
+            .into_iter()
+            .find(|permission| permission.to_string() == name)
+            .ok_or(())
+    }
+}
+
+/// The message of `rsb_hub`'s `EX_SECURITY` when the identity `checkServiceAccess` asks
+/// about does not hold the permission. `rsb access` tells that answer by it from the
+/// refusals of the question itself, which carry the same exception code.
+pub const CHECK_ACCESS_DENIED: &str = "policy denied";
+
 /// A resolved caller: the uid the kernel vouched for, plus every gid that
 /// uid belongs to (primary + supplementary), resolved through NSS by the
 /// caller of this module.

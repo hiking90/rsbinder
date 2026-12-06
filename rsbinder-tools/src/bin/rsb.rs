@@ -169,6 +169,94 @@ fn cmd_declared(name: &str) -> ExitCode {
     }
 }
 
+/// AOSP `servicemanager`'s message when the identity asked about lacks the permission.
+const AOSP_ACCESS_DENIED: &str = "SELinux denied.";
+
+/// `access`'s exit status: only the message tells a denied identity from a refused question.
+fn access_exit(answer: &Result<bool, Status>) -> u8 {
+    let denied = [
+        rsbinder_tools::config::CHECK_ACCESS_DENIED,
+        AOSP_ACCESS_DENIED,
+    ];
+    match answer {
+        Ok(true) => exit::OK,
+        Ok(false) => exit::NO,
+        Err(status)
+            if status.exception_code() == ExceptionCode::Security
+                && status.message().is_some_and(|m| denied.contains(&m)) =>
+        {
+            exit::NO
+        }
+        Err(_) => exit::ERR,
+    }
+}
+
+/// What `access` was asked, for its answer line: the uid unsigned, the name as given.
+fn access_asked(
+    subject: &hub::CallerContext,
+    permission: hub::ServicePermission,
+    name: &str,
+) -> String {
+    let uid = u32::from_ne_bytes(subject.uid.to_ne_bytes());
+    let word = format!("{permission:?}").to_lowercase();
+    format!("uid {uid} {word} {name}")
+}
+
+/// `checkServiceAccess`: may `subject`, another process, exercise `permission` on `name`?
+fn cmd_access(
+    subject: &hub::CallerContext,
+    permission: hub::ServicePermission,
+    name: &str,
+) -> ExitCode {
+    let answer = hub::try_check_service_access(subject, name, permission);
+    let code = access_exit(&answer);
+    let asked = access_asked(subject, permission, name);
+    match (&answer, code) {
+        (_, exit::OK) => println!("{asked}: allowed"),
+        (_, exit::NO) => println!("{asked}: denied"),
+        (Err(status), _) if status.exception_code() == ExceptionCode::Security => {
+            // Not `report`: the hub's policy on this caller is one reason of several.
+            eprintln!("rsb: the question was refused: {status}");
+            eprintln!(
+                "  The service manager answers only a caller that holds the permission \
+                 itself, and one with SELinux requires --sid."
+            );
+        }
+        (Err(status), _) => {
+            eprintln!("rsb: checkServiceAccess failed: {status}");
+            if status.transaction_error() == rsbinder::StatusCode::UnknownTransaction {
+                eprintln!("  This service manager does not have the method.");
+            }
+        }
+        (Ok(_), _) => {}
+    }
+    ExitCode::from(code)
+}
+
+/// `access`'s identity and permission, as clap parsed them.
+fn access_args(m: &clap::ArgMatches) -> (hub::CallerContext, hub::ServicePermission) {
+    let uid = *m.get_one::<u32>("uid").expect("uid is required");
+    let subject = hub::CallerContext {
+        sidName: m
+            .get_one::<String>("sid")
+            .expect("sid has a default")
+            .clone(),
+        debugPid: *m.get_one::<i32>("pid").expect("pid has a default"),
+        // AIDL's `int`: the same 32 bits, which the service manager reads back as a uid.
+        uid: i32::from_ne_bytes(uid.to_ne_bytes()),
+    };
+    let permission = match m
+        .get_one::<String>("permission")
+        .expect("permission is required")
+        .as_str()
+    {
+        "add" => hub::ServicePermission::Add,
+        "find" => hub::ServicePermission::Find,
+        _ => hub::ServicePermission::List,
+    };
+    (subject, permission)
+}
+
 fn cmd_instances(iface: &str) -> ExitCode {
     match hub::try_get_declared_instances(iface) {
         Ok(instances) if instances.is_empty() => {
@@ -580,6 +668,59 @@ fn commands() -> clap::Command {
                 .arg(name_arg("Instance name, e.g. com.example.IFoo/default")),
         )
         .subcommand(
+            clap::Command::new("access")
+                .about("Ask whether another uid may add, find or list (exit 1 if it may not)")
+                .long_about(
+                    "Ask the service manager whether the process of UID may exercise a \
+                     permission on a service name (AOSP checkServiceAccess).\n\n\
+                     Exit status: 0 it may, 1 it may not, 2 the question got no answer: the \
+                     service manager answers only a caller that itself holds the permission \
+                     on the name, one on a host with SELinux requires --sid, and one older \
+                     than android-16.0.0_r3 does not have the method.\n\n\
+                     rsb_hub judges the uid against its policy; Android's servicemanager \
+                     judges --sid. Neither judges --pid. For `list` the name is required and \
+                     not judged.",
+                )
+                .arg(
+                    clap::Arg::new("sid")
+                        .long("sid")
+                        .value_name("CONTEXT")
+                        .default_value("")
+                        .help("The SELinux context of the process asked about"),
+                )
+                .arg(
+                    clap::Arg::new("pid")
+                        .long("pid")
+                        .value_name("PID")
+                        .default_value("0")
+                        .value_parser(clap::value_parser!(i32))
+                        .help("Its pid, for the service manager's log only"),
+                )
+                .arg(
+                    clap::Arg::new("uid")
+                        .value_name("UID")
+                        .required(true)
+                        .index(1)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("The uid of the process asked about"),
+                )
+                .arg(
+                    clap::Arg::new("permission")
+                        .value_name("PERMISSION")
+                        .required(true)
+                        .index(2)
+                        .value_parser(["add", "find", "list"])
+                        .help("The permission"),
+                )
+                .arg(
+                    clap::Arg::new("name")
+                        .value_name("NAME")
+                        .required(true)
+                        .index(3)
+                        .help("The service name"),
+                ),
+        )
+        .subcommand(
             clap::Command::new("dump")
                 .about("Ask a service to dump its state to stdout")
                 .arg(name_arg("Service name to dump"))
@@ -657,6 +798,8 @@ fn commands() -> clap::Command {
             Is it even installed? (`declared` answers before anything registers)\n    \
             $ rsb declared com.example.IFoo/default\n    \
             $ rsb instances com.example.IFoo\n\n    \
+            May another uid look it up? (exit status 0 = yes, 1 = no)\n    \
+            $ rsb access 1000 find com.example.IFoo/default\n\n    \
             What does rsb_hub itself see?\n    \
             $ rsb dump manager\n    \
             $ rsb dump manager com.example    # narrow it by substring\n\n    \
@@ -856,7 +999,9 @@ fn program_for(first: Option<&std::ffi::OsStr>) -> Option<&'static str> {
 
 /// Where `program` is run from: beside this executable if it is there, else by `PATH`.
 fn program_path(program: &str, this: Option<std::path::PathBuf>) -> std::path::PathBuf {
-    this.and_then(|exe| Some(exe.parent()?.join(program)))
+    // A symlink to this executable is not where the package is installed.
+    this.map(|exe| exe.canonicalize().unwrap_or(exe))
+        .and_then(|exe| Some(exe.parent()?.join(program)))
         .filter(|beside| beside.exists())
         .unwrap_or_else(|| program.into())
 }
@@ -969,6 +1114,10 @@ fn main() -> ExitCode {
         Some(("declared", m)) => cmd_declared(name_of(m)),
         Some(("instances", m)) => cmd_instances(name_of(m)),
         Some(("connection", m)) => cmd_connection(name_of(m)),
+        Some(("access", m)) => {
+            let (subject, permission) = access_args(m);
+            cmd_access(&subject, permission, name_of(m))
+        }
         Some(("dump", m)) => {
             let args: Vec<String> = m
                 .get_many::<String>("args")
@@ -1139,6 +1288,79 @@ mod tests {
         assert_eq!(dump_priority("All"), None);
     }
 
+    /// Exit 1 is the answer "it may not"; a refused question is exit 2, though both are `EX_SECURITY`.
+    #[test]
+    fn access_exits_1_only_for_the_identity_asked_about() {
+        let security = |message: &str| -> Result<bool, Status> {
+            Err((ExceptionCode::Security, message).into())
+        };
+        assert_eq!(access_exit(&Ok(true)), exit::OK);
+        assert_eq!(access_exit(&Ok(false)), exit::NO);
+        // rsb_hub's words, then AOSP servicemanager's.
+        assert_eq!(access_exit(&security("policy denied")), exit::NO);
+        assert_eq!(access_exit(&security("SELinux denied.")), exit::NO);
+        for refused in [
+            "Caller is not allowed to delegate this check to servicemanager.",
+            "Call to checkServiceAccess has incomplete arguments.",
+            "policy denied find on \"x\"",
+            "",
+        ] {
+            assert_eq!(access_exit(&security(refused)), exit::ERR, "{refused}");
+        }
+        let other: Result<bool, Status> = Err(ExceptionCode::Security.into());
+        assert_eq!(access_exit(&other), exit::ERR);
+        let unknown: Result<bool, Status> = Err(rsbinder::StatusCode::UnknownTransaction.into());
+        assert_eq!(access_exit(&unknown), exit::ERR);
+        let illegal: Result<bool, Status> =
+            Err((ExceptionCode::IllegalArgument, "policy denied").into());
+        assert_eq!(access_exit(&illegal), exit::ERR);
+    }
+
+    #[test]
+    fn access_takes_a_uid_a_permission_and_a_name() {
+        let line = [
+            "rsb",
+            "access",
+            "--sid",
+            "u:r:x:s0",
+            "--pid",
+            "7",
+            "4294967295",
+            "list",
+            "n",
+        ];
+        let matches = cli().try_get_matches_from(line).expect("parses");
+        let (_, m) = matches.subcommand().expect("a subcommand");
+        let (subject, permission) = access_args(m);
+        assert_eq!(
+            (subject.sidName.as_str(), subject.debugPid, subject.uid),
+            ("u:r:x:s0", 7, -1)
+        );
+        assert_eq!(permission, hub::ServicePermission::List);
+        // The answer line: the uid as typed, and only the permission lowercased.
+        assert_eq!(
+            access_asked(&subject, permission, "com.example.IFoo/default"),
+            "uid 4294967295 list com.example.IFoo/default"
+        );
+        let matches = cli()
+            .try_get_matches_from(["rsb", "access", "1000", "find", "n"])
+            .expect("parses");
+        let (_, m) = matches.subcommand().expect("a subcommand");
+        let (subject, permission) = access_args(m);
+        assert_eq!(
+            (subject.sidName.as_str(), subject.debugPid, subject.uid),
+            ("", 0, 1000)
+        );
+        assert_eq!(permission, hub::ServicePermission::Find);
+        for line in [
+            &["rsb", "access", "1000", "read", "n"][..],
+            &["rsb", "access", "-1", "find", "n"],
+            &["rsb", "access", "1000", "find"],
+        ] {
+            assert!(cli().try_get_matches_from(line).is_err(), "{line:?}");
+        }
+    }
+
     #[test]
     fn hub_and_device_name_the_other_programs_as_the_first_word_only() {
         let first = |word: &str| program_for(Some(word.as_ref()));
@@ -1167,6 +1389,15 @@ mod tests {
         );
         std::fs::write(dir.join("rsb_hub"), b"").expect("write");
         assert_eq!(program_path("rsb_hub", Some(this)), dir.join("rsb_hub"));
+        // Run through a symlink elsewhere: beside the executable, not beside the link.
+        std::fs::write(dir.join("rsb"), b"").expect("write");
+        let links = dir.join("links");
+        std::fs::create_dir_all(&links).expect("mkdir");
+        std::os::unix::fs::symlink(dir.join("rsb"), links.join("rsb")).expect("symlink");
+        assert_eq!(
+            program_path("rsb_hub", Some(links.join("rsb"))),
+            dir.canonicalize().expect("canonical").join("rsb_hub")
+        );
         assert_eq!(
             program_path("rsb_hub", None),
             std::path::PathBuf::from("rsb_hub")

@@ -376,6 +376,19 @@ impl GroupCache {
     /// recovered backend.
     pub const MIN_REVALIDATE: Duration = Duration::from_secs(15);
 
+    /// The most uids memoized at once; one more empties the cache.
+    ///
+    /// The uids are not only those of callers: `checkServiceAccess` judges a
+    /// uid its caller names, so without a bound a caller could add an entry
+    /// for each of the 2^32. An entry for a uid in up to 11 groups is about
+    /// 170 bytes on a 64-bit host (the map's slot, the `Arc`'d set and its
+    /// one B-tree leaf), so 4096 of them stay under 1 MiB, and a host has
+    /// fewer distinct uids calling one service manager than that. Emptying
+    /// changes no verdict: the next check of a uid reads its groups again,
+    /// which also restarts that uid's [`MIN_REVALIDATE`](Self::MIN_REVALIDATE)
+    /// interval, so the name-service reads are bounded by the checks made.
+    pub const MAX_ENTRIES: usize = 4096;
+
     /// An empty cache over the system name service ([`gids_for_uid`]).
     pub fn new() -> Self {
         Self::default()
@@ -423,6 +436,10 @@ impl GroupCache {
         let mut entries = self.entries.lock().expect("group cache poisoned");
         if self.generation.load(Ordering::Relaxed) != generation {
             return resolved;
+        }
+        // Full: start over. The uids still calling are read again, one lookup each.
+        if entries.len() >= Self::MAX_ENTRIES && !entries.contains_key(&uid) {
+            entries.clear();
         }
         let entry = entries.entry(uid).or_insert_with(|| Entry {
             gids: Arc::clone(&resolved),
@@ -479,6 +496,12 @@ impl GroupCache {
         let mut entries = self.entries.lock().expect("group cache poisoned");
         self.generation.fetch_add(1, Ordering::Relaxed);
         entries.clear();
+    }
+
+    /// How many uids are memoized.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().expect("group cache poisoned").len()
     }
 
     /// Move every entry's last read `by` into the past.
@@ -761,5 +784,27 @@ mod tests {
         cache.age_entries(GroupCache::MIN_REVALIDATE);
         cache.revalidate(1);
         assert_eq!(calls(&counter), 2);
+    }
+
+    /// `checkServiceAccess` names the uids it judges: the cache must not grow with them.
+    #[test]
+    fn the_cache_holds_at_most_max_entries_and_answers_the_same_after_emptying() {
+        let cache = GroupCache::with_resolver(Box::new(|uid| Some(set(&[uid % 7]))));
+        let max = u32::try_from(GroupCache::MAX_ENTRIES).expect("fits");
+        for uid in 0..max {
+            assert_eq!(*cache.gids_for(uid), set(&[uid % 7]));
+        }
+        assert_eq!(cache.len(), GroupCache::MAX_ENTRIES);
+        // A uid already held does not empty the cache; one more uid does.
+        cache.gids_for(3);
+        cache.revalidate(3);
+        assert_eq!(cache.len(), GroupCache::MAX_ENTRIES);
+        assert_eq!(*cache.gids_for(max), set(&[max % 7]));
+        assert_eq!(cache.len(), 1);
+        for uid in [0, 3, max, max * 2] {
+            assert_eq!(*cache.gids_for(uid), set(&[uid % 7]), "uid {uid}");
+            assert_eq!(*cache.revalidate(uid), set(&[uid % 7]), "uid {uid}");
+        }
+        assert!(cache.len() <= GroupCache::MAX_ENTRIES);
     }
 }
