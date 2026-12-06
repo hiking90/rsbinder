@@ -75,7 +75,7 @@
 //!
 //! - **`process_pending_derefs`** is called with no `THREAD_STATE` or
 //!   `BINDER_DEREFS` borrow held. Each `deref_native_kernel(id)` may, when an
-//!   entry's counters both reach zero, reach `remove_entry_if_zero`, which
+//!   entry's counters both reach zero, remove the entry, which
 //!   drops the canonical `Arc<dyn IBinder>` and runs the user's
 //!   `Inner<T>::drop` synchronously. A user destructor that makes an outgoing
 //!   synchronous call goes `wait_for_response` → `talk_with_driver` →

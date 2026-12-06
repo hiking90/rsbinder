@@ -252,15 +252,12 @@
 //! violation for `BR_INCREFS` / `BR_ACQUIRE`, an expected race for
 //! `BR_ATTEMPT_ACQUIRE`.
 //!
-//! Removal is two-phase. `decref_publish` / `deref_native_kernel` mutate the
-//! counters under the write lock and release it; `remove_entry_if_zero` then
-//! re-takes the lock, re-checks that `publish_count`, `kernel_refs` and
-//! `pending_reservations` are all zero, removes the entry, and drops
-//! `binder_pin` after releasing the lock. The drop may release the last `Arc`
-//! and run user destructor code (`Inner<T>::drop`) that calls back into
-//! `ProcessState`, so holding the write lock there would deadlock. If a
-//! concurrent `BR_INCREFS` / `From<&SIBinder>` raised a counter between the
-//! phases, the re-check aborts the removal.
+//! `decref_publish` / `deref_native_kernel` lower a counter and, when
+//! `publish_count`, `kernel_refs` and `pending_reservations` are then all
+//! zero, take the entry out of the map under the same write lock; they drop
+//! its `binder_pin` after releasing the lock. The drop may release the last
+//! `Arc` and run user destructor code (`Inner<T>::drop`) that calls back into
+//! `ProcessState`, so holding the write lock there would deadlock.
 //!
 //! # Obituary teardown
 //!
@@ -330,7 +327,6 @@
 //!   keeps the cache `Weak` upgradeable, so P1 would return at case (c)
 //!   without firing the hook (a vacuous pass).
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::raw::c_void;
@@ -1818,26 +1814,27 @@ impl ProcessState {
 
     /// `release` arm for `BINDER_TYPE_BINDER`; removes the entry at zero, `false` if unknown.
     pub(crate) fn decref_publish(&self, id: u64) -> bool {
-        let trigger_remove = {
+        let removed = {
             let mut map = self.natives_mut();
-            match map.get_mut(&id) {
-                Some(entry) => {
-                    // Release builds clamp an unpaired release; debug builds assert on it.
-                    debug_assert!(
-                        entry.publish_count > 0,
-                        "decref_publish on id {id} with publish_count == 0 \
-                         (unpaired release; check From<&SIBinder> ↔ \
-                         FlatBinderObject::release pairing)"
-                    );
-                    entry.publish_count = entry.publish_count.saturating_sub(1);
-                    entry.unreferenced()
-                }
-                None => return false,
+            let Some(entry) = map.get_mut(&id) else {
+                return false;
+            };
+            // Release builds clamp an unpaired release; debug builds assert on it.
+            debug_assert!(
+                entry.publish_count > 0,
+                "decref_publish on id {id} with publish_count == 0 \
+                 (unpaired release; check From<&SIBinder> ↔ \
+                 FlatBinderObject::release pairing)"
+            );
+            entry.publish_count = entry.publish_count.saturating_sub(1);
+            if entry.unreferenced() {
+                map.remove(&id)
+            } else {
+                None
             }
         };
-        if trigger_remove {
-            self.remove_entry_if_zero(id);
-        }
+        // Unlocked: the pin's drop may run a user destructor that re-enters `ProcessState`.
+        drop(removed);
         true
     }
 
@@ -1851,16 +1848,21 @@ impl ProcessState {
 
     /// Deferred `BR_RELEASE`/`BR_DECREFS`: decrement `kernel_refs`, removing the entry at zero.
     pub(crate) fn deref_native_kernel(&self, id: u64) -> Option<Arc<dyn IBinder>> {
-        let (arc, trigger_remove) = {
+        let (arc, removed) = {
             let mut map = self.natives_mut();
             let entry = map.get_mut(&id)?;
             // Clamps a BR_DECREFS-before-BR_INCREFS race; see module doc "`kernel_refs` drift".
             entry.kernel_refs = entry.kernel_refs.saturating_sub(1);
-            (Arc::clone(entry.binder_pin.as_arc()), entry.unreferenced())
+            let arc = Arc::clone(entry.binder_pin.as_arc());
+            let removed = if entry.unreferenced() {
+                map.remove(&id)
+            } else {
+                None
+            };
+            (arc, removed)
         };
-        if trigger_remove {
-            self.remove_entry_if_zero(id);
-        }
+        // Unlocked, as in `decref_publish`; `arc` keeps the binder alive past it.
+        drop(removed);
         Some(arc)
     }
 
@@ -1868,21 +1870,6 @@ impl ProcessState {
     pub(crate) fn lookup_native(&self, id: u64) -> Option<Arc<dyn IBinder>> {
         let map = self.natives();
         map.get(&id).map(|e| Arc::clone(e.binder_pin.as_arc()))
-    }
-
-    /// Removal phase 2: re-check the counters, remove, drop unlocked; see module doc.
-    fn remove_entry_if_zero(&self, id: u64) {
-        let entry = {
-            let mut map = self.natives_mut();
-            let Entry::Occupied(slot) = map.entry(id) else {
-                return;
-            };
-            if !slot.get().unreferenced() {
-                return;
-            }
-            slot.remove()
-        };
-        drop(entry);
     }
 
     pub fn disable_background_scheduling(&self, disable: bool) {
