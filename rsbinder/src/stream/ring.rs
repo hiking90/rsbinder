@@ -165,7 +165,7 @@ impl Shared {
             self.capacity - END_RESERVE
         };
         let n = HEADER + payload.len();
-        let spin_deadline = wait.spin_deadline();
+        let spin_deadline = SpinDeadline::of(wait);
         // After a wait, a bit the consumer left set ends the next wait at once: no second spin.
         let mut woke = false;
         loop {
@@ -211,7 +211,7 @@ impl Shared {
                     Some(deadline)
                 }
             };
-            if !woke && self.turns_within(n, limit, is_end, spin_deadline.as_ref()) {
+            if !woke && self.turns_within(n, limit, is_end, spin_deadline.get()) {
                 continue;
             }
             let seen = match self.park(NOT_FULL | CANCEL, deadline) {
@@ -925,12 +925,29 @@ impl Wait {
         deadline.map_or(Wait::Forever, Wait::Until)
     }
 
-    /// The deadline a spin budget is cut to, made once for the whole call.
+    /// The deadline a spin budget is cut to.
     fn spin_deadline(&self) -> Option<Deadline> {
         match *self {
             Wait::Until(at) => Deadline::until(at),
             Wait::Never | Wait::Forever => None,
         }
+    }
+}
+
+/// [`Wait::spin_deadline`], made once for the whole call and only by a call that comes to spin.
+struct SpinDeadline {
+    wait: Wait,
+    made: std::cell::OnceCell<Option<Deadline>>,
+}
+
+impl SpinDeadline {
+    fn of(wait: Wait) -> Self {
+        let made = std::cell::OnceCell::new();
+        SpinDeadline { wait, made }
+    }
+
+    fn get(&self) -> Option<&Deadline> {
+        self.made.get_or_init(|| self.wait.spin_deadline()).as_ref()
     }
 }
 
@@ -1047,7 +1064,7 @@ impl<T: Deserialize> Consumer<T> {
             Wait::Until(deadline) => Some(deadline),
             Wait::Never | Wait::Forever => None,
         };
-        let spin_deadline = wait.spin_deadline();
+        let spin_deadline = SpinDeadline::of(wait);
         // A wait returned: no second spin (a bit left set ends a wait at once), no batch wait.
         let mut woke = false;
         loop {
@@ -1063,7 +1080,7 @@ impl<T: Deserialize> Consumer<T> {
             }
             // Only a call that may wait, and not after a park: the producer was not just writing.
             if !matches!(wait, Wait::Never) && !woke && self.at == self.filled {
-                self.let_a_batch_build(spin_deadline.as_ref());
+                self.let_a_batch_build(spin_deadline.get());
             }
             match self.step() {
                 Step::Item(item) => return Some(Ok(item)),
@@ -1073,7 +1090,7 @@ impl<T: Deserialize> Consumer<T> {
             if matches!(wait, Wait::Never) {
                 return None;
             }
-            if !woke && self.shared.fills_within(spin_deadline.as_ref()) {
+            if !woke && self.shared.fills_within(spin_deadline.get()) {
                 continue;
             }
             #[cfg(test)]
