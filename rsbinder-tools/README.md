@@ -228,8 +228,11 @@ rsbinder service is its `Interface::dump` implementation.
 its own process (`Interface::shell_command`) on this terminal's stdin, stdout
 and stderr. Everything after `<name>` is the service's. Its exit status is the
 handler's, 0 to 254; 255, with a line on stderr, means the command could not be
-run or did not end with such a status, so `cmd` does not use the `1` and `2`
-above. A service runs a command for root and for its own uid. A file the
+run or did not end with such a status, so a `cmd` that was parsed does not use
+the `1` and `2` above. A command line `rsb_service` itself refuses (no
+`<name>`, an unknown option before `cmd`) still exits `2`, the same as a handler
+returning 2; after `cmd`, a word that is not an option `cmd` takes is `<name>`
+even when it starts with `-`, a mistyped option included. A service runs a command for root and for its own uid. A file the
 handler asks for is opened by `rsb_service` for a service of the same uid, and
 for another uid only with `--allow-open` before `<name>`.
 
