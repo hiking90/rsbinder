@@ -114,7 +114,7 @@ impl Bus {
 
     /// The name the service manager holds for this bus's `name`: `name` itself on the system
     /// bus, `user/<uid>/<name>` on a session bus. It is the name to give anything that takes a
-    /// service manager's name and not a bus, such as `rsb_service` or a topic registry.
+    /// service manager's name and not a bus, such as `rsb` or a topic registry.
     pub fn name(&self, name: &str) -> String {
         format!("{}{name}", self.prefix)
     }

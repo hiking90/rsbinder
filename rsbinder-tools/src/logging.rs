@@ -3,7 +3,7 @@
 
 //! The two ways a binary here writes to stderr: as a command or as a daemon.
 //!
-//! A **command** (`rsb_device`, `rsb_service`) runs once for someone at a
+//! A **command** (`rsb_device`, `rsb`) runs once for someone at a
 //! terminal or in a script. It reports its own errors itself, as
 //! `rsb_device: <message>`, and turns the `log` records of the libraries it
 //! calls off unless `RUST_LOG` asks for them: those records repeat, in a

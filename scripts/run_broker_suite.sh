@@ -161,7 +161,7 @@ if $LINUX; then
     stop
     SVC_PID=
     HUB_PID=
-    for ac in pipe cancel observer work_source mmap_size stream shell_cmd; do
+    for ac in pipe cancel observer work_source mmap_size stream shell_cmd access; do
         log="$LOG_DIR/ac_$ac.log"
         if RSB_HUB_ARGS="${SOCKET[*]}" bash "tests/scripts/run_${ac}_ac.sh" \
             > "$log" 2>&1 && ! grep -q '^  FAIL' "$log"; then
@@ -182,11 +182,11 @@ if ! $LINUX; then
     stop
     SVC_PID=
     HUB_PID=
-    for ac in topic_registry topic_tool shell_cmd; do
+    for ac in topic_registry topic_tool shell_cmd access; do
         log="$LOG_DIR/ac_$ac.log"
-        # The shell AC's hub has no policy file and takes the socket as it does on Linux.
+        # The hub of these two has no policy file and takes the socket as it does on Linux.
         hub_args=
-        [ "$ac" = shell_cmd ] && hub_args="${SOCKET[*]}"
+        case "$ac" in shell_cmd|access) hub_args="${SOCKET[*]}" ;; esac
         if RSB_HUB_ARGS="$hub_args" bash "tests/scripts/run_${ac}_ac.sh" > "$log" 2>&1 &&
             ! grep -q '^  FAIL' "$log"; then
             PASS=$((PASS + 1))

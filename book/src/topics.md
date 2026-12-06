@@ -290,7 +290,7 @@ the publisher puts in the value, as the thermostat does:
 
 - The service reads the clock under the lock it publishes under, so a later
   value never carries an earlier time.
-- `CLOCK_MONOTONIC` is the clock `rsb_service topic record` stamps its receive
+- `CLOCK_MONOTONIC` is the clock `rsb topic record` stamps its receive
   times with, so a recording and the times in its values compare. It stops
   while the system is suspended; an age that has to count the time asleep
   reads `CLOCK_BOOTTIME`.
@@ -298,7 +298,7 @@ the publisher puts in the value, as the thermostat does:
   publisher and a subscriber in different time namespaces do not compare them.
   `CLOCK_REALTIME` reads the same in every namespace, and goes back when the
   system clock is set back.
-- A tool that does not know the payload, as `rsb_service topic hz` and `echo`
+- A tool that does not know the payload, as `rsb topic hz` and `echo`
   do not, cannot read the time.
 
 ### A value for each key
@@ -395,7 +395,7 @@ in [Service Manager](./service-manager.md#topic-names)):
   it up or watch it), and who may list the names.
 - A name is taken back when its publisher closes or drops, or its process
   dies; a watch goes when the watcher's process dies.
-- `rsb_service topics [PREFIX]`, built with the same feature, lists the
+- `rsb topics [PREFIX]`, built with the same feature, lists the
   names with the uid and pid that advertised them, their age and their
   watchers.
 
@@ -527,7 +527,7 @@ past is lent again unless it pins it. It still counts against
 published, and each subscription: its number, uid, pid, lag, losses, and
 whether it waits, was taken out, is unwaited or pins a slot. The publisher's
 binder answers a binder dump with the same as text, so `adb shell dumpsys NAME`
-reads a topic registered with Android's service manager, and `rsb_service dump
+reads a topic registered with Android's service manager, and `rsb dump
 NAME` one on Linux. The lag, losses and pins are what each subscriber wrote in
 its control page: what it reports.
 
@@ -541,7 +541,7 @@ Both name other processes, so `PublisherBuilder::inspect` decides who may ask.
 Without it the publisher's uid, root, and on Android `shell` (uid 2000, which
 `dumpsys` runs as) may; any other caller gets `EX_SECURITY`, and a dump says so.
 
-`rsb_service topic` (`rsbinder-tools`, feature `topic`) looks at a topic by
+`rsb topic` (`rsbinder-tools`, feature `topic`) looks at a topic by
 name — in `rsb_hub`'s topic registry, or with `--service` the service manager's:
 
 | Command | What it prints |

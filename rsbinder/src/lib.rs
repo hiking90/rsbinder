@@ -449,8 +449,8 @@ pub use parcelable::{
 
 pub use parcelable_holder::ParcelableHolder;
 pub use process_state::{
-    CallRestriction, ProcessFreezeInfo, ProcessState, DEFAULT_MAX_BINDER_THREADS,
-    MAX_BINDER_MMAP_SIZE,
+    selinux_available, CallRestriction, ProcessFreezeInfo, ProcessState,
+    DEFAULT_MAX_BINDER_THREADS, MAX_BINDER_MMAP_SIZE,
 };
 
 // From `proxy` — client-side handle types.

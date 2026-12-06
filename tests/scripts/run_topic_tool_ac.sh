@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `rsb_service topic` against a real hub and a publisher of another process
+# `rsb topic` against a real hub and a publisher of another process
 # (plans/15-pubsub-gaps.md §5.3): `stat`, `hz`, `echo` and `record` through the
 # hub's topic registry, and `stat` of a stopped publisher. Needs a writable
 # /dev/binderfs/binder, or where there is no binder device (FreeBSD) a writable
@@ -9,8 +9,8 @@
 #
 #   ./tests/scripts/run_topic_tool_ac.sh
 #
-# It builds `rsb_hub` and `rsb_service` with the `topic` feature,
-# copied to target/debug/rsb_hub_tool and rsb_service_tool, then both again
+# It builds `rsb_hub` and `rsb` with the `topic` feature,
+# copied to target/debug/rsb_hub_tool and rsb_tool, then both again
 # without it, so target/debug/rsb_hub stays the hub every other script runs;
 # and `topic_probe`, whose `publish:NAME:VALUE` publishes VALUE every 50 ms.
 # The copies go when it ends.
@@ -20,7 +20,7 @@ cd "$(dirname "$0")/../.." || exit 1
 . tests/scripts/portable.sh
 
 HUB_TOOL=./target/debug/rsb_hub_tool
-SVC_TOOL=./target/debug/rsb_service_tool
+SVC_TOOL=./target/debug/rsb_tool
 PROBE=./target/debug/topic_probe
 PASS=0; FAIL=0
 
@@ -36,13 +36,13 @@ fi
 
 PLAIN=0
 built() { file_id "target/debug/$1"; }
-PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb_service)
+PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb)
 trap '[ "$PLAIN" -eq 1 ] || { [ "$(built rsb_hub)" = "$PRE_HUB" ] || rm -f target/debug/rsb_hub
-      [ "$(built rsb_service)" = "$PRE_SVC" ] || rm -f target/debug/rsb_service; }
+      [ "$(built rsb)" = "$PRE_SVC" ] || rm -f target/debug/rsb; }
       rm -f "$HUB_TOOL" "$SVC_TOOL"' EXIT
-cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb_service || exit 1
-cp -f target/debug/rsb_hub "$HUB_TOOL" && cp -f target/debug/rsb_service "$SVC_TOOL" || exit 1
-cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb || exit 1
+cp -f target/debug/rsb_hub "$HUB_TOOL" && cp -f target/debug/rsb "$SVC_TOOL" || exit 1
+cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb || exit 1
 PLAIN=1
 cargo build -q -p tests $(features) --bin topic_probe || exit 1
 
@@ -118,7 +118,7 @@ wait_line() {
     done
     return 1
 }
-# tool OUT ARGS...: rsb_service in the foreground, given 20 s; RC is its exit status.
+# tool OUT ARGS...: rsb in the foreground, given 20 s; RC is its exit status.
 RC=
 tool() {
     local out=$1; shift

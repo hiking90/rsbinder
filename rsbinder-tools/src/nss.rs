@@ -321,10 +321,27 @@ pub fn gids_for_uid(uid: u32) -> Option<BTreeSet<u32>> {
 /// What [`GroupCache`] calls to read a uid's groups; [`gids_for_uid`] unless a test injects one.
 pub type Resolver = dyn Fn(u32) -> Option<BTreeSet<u32>> + Send + Sync;
 
+/// Whose uid a [`GroupCache`] lookup is for.
+///
+/// The two are held differently: a caller's entry stays until
+/// [`GroupCache::clear`], while the entries of uids only asked about are
+/// bounded by [`GroupCache::MAX_ASKED`], since the one who asks chooses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The uid of a process that called, which the transport vouches for.
+    Caller,
+    /// A uid a caller named, as `checkServiceAccess` judges one.
+    Asked,
+}
+
 struct Entry {
     gids: Arc<BTreeSet<u32>>,
     /// When the resolver was last asked for this uid, whether or not it answered.
     resolved_at: Instant,
+    /// A process of this uid has called: the entry is not one `MAX_ASKED` removes.
+    caller: bool,
+    /// `GroupCache::uses` at the last lookup, which orders the entries `MAX_ASKED` removes.
+    used: u64,
 }
 
 /// Memoizes [`gids_for_uid`], re-reading an entry when it could turn a deny
@@ -351,11 +368,52 @@ struct Entry {
 /// alone): a cached set that is too small can only produce a wrong deny,
 /// and a deny is what triggers the re-read. A "not in group" predicate in
 /// the policy would break this.
+///
+/// All of the above holds for the uid of a caller ([`Origin::Caller`]). A
+/// uid that was only asked about ([`Origin::Asked`]) is held the same way
+/// until [`MAX_ASKED`](Self::MAX_ASKED) such uids are held; then the one
+/// looked up longest ago is dropped, and asking about it again reads its
+/// groups again. An entry of either kind becomes a caller's, for good, once
+/// a process of that uid calls.
 pub struct GroupCache {
-    entries: Mutex<HashMap<u32, Entry>>,
-    /// Bumped by `clear` under the `entries` lock, so a resolve straddling a clear is not cached.
+    state: Mutex<State>,
+    /// Bumped by `clear` under the `state` lock, so a resolve straddling a clear is not cached.
     generation: AtomicU64,
     resolver: Box<Resolver>,
+}
+
+/// What [`GroupCache`]'s lock guards.
+#[derive(Default)]
+struct State {
+    entries: HashMap<u32, Entry>,
+    /// Counts lookups: the clock of `Entry::used`.
+    uses: u64,
+}
+
+impl State {
+    /// The entry of `uid`, marked as looked up for `origin`: last in the order, a caller's for good.
+    fn touch(&mut self, uid: u32, origin: Origin) -> Option<&mut Entry> {
+        let entry = self.entries.get_mut(&uid)?;
+        self.uses += 1;
+        entry.used = self.uses;
+        entry.caller |= origin == Origin::Caller;
+        Some(entry)
+    }
+
+    /// Drops the asked-about uid looked up longest ago once `MAX_ASKED` of them are held.
+    fn make_room(&mut self) {
+        let asked = self.entries.iter().filter(|(_, entry)| !entry.caller);
+        let (count, oldest) = asked.fold((0, None), |(count, oldest), (uid, entry)| {
+            let this = (entry.used, *uid);
+            (
+                count + 1,
+                Some(oldest.map_or(this, |old: (u64, u32)| old.min(this))),
+            )
+        });
+        if let Some((_, uid)) = oldest.filter(|_| count >= GroupCache::MAX_ASKED) {
+            self.entries.remove(&uid);
+        }
+    }
 }
 
 impl Default for GroupCache {
@@ -376,6 +434,26 @@ impl GroupCache {
     /// recovered backend.
     pub const MIN_REVALIDATE: Duration = Duration::from_secs(15);
 
+    /// The most uids held that were only asked about ([`Origin::Asked`]).
+    ///
+    /// `checkServiceAccess` judges a uid its caller names, so without a
+    /// bound a caller could add an entry for each of the 2^32. One more than
+    /// this drops the entry looked up longest ago. A caller's entry is never
+    /// the one dropped, and a lookup for a uid asked about never shrinks an
+    /// entry. The set read for a uid asked about is the one that uid's first
+    /// call starts from, as if the uid had called when it was asked about.
+    /// An entry for a uid in up to 11 groups is about 170 bytes on a 64-bit
+    /// host (the map's slot, the `Arc`'d set and its one B-tree leaf), so
+    /// 4096 of them stay under 1 MiB.
+    ///
+    /// A dropped uid that is asked about again is read from the name service
+    /// again, with a new [`MIN_REVALIDATE`](Self::MIN_REVALIDATE) interval:
+    /// those reads are bounded by the questions asked, and each question is
+    /// answered only to a caller that holds the permission it asks about.
+    /// While the name service cannot answer in full, the answer for such a
+    /// uid can turn from allowed to denied; it cannot turn the other way.
+    pub const MAX_ASKED: usize = 4096;
+
     /// An empty cache over the system name service ([`gids_for_uid`]).
     pub fn new() -> Self {
         Self::default()
@@ -385,7 +463,7 @@ impl GroupCache {
     /// system name service.
     pub fn with_resolver(resolver: Box<Resolver>) -> Self {
         GroupCache {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::default()),
             generation: AtomicU64::new(0),
             resolver,
         }
@@ -407,27 +485,50 @@ impl GroupCache {
     /// ran while the lookup was in flight: that lookup may have read group
     /// membership from before the reload.
     pub fn gids_for(&self, uid: u32) -> Arc<BTreeSet<u32>> {
+        self.gids_of(uid, Origin::Caller)
+    }
+
+    /// [`gids_for`](Self::gids_for) for a uid of either [`Origin`].
+    pub fn gids_of(&self, uid: u32, origin: Origin) -> Arc<BTreeSet<u32>> {
         let generation = {
-            let entries = self.entries.lock().expect("group cache poisoned");
-            if let Some(hit) = entries.get(&uid) {
+            let mut state = self.state.lock().expect("group cache poisoned");
+            if let Some(hit) = state.touch(uid, origin) {
                 return Arc::clone(&hit.gids);
             }
             self.generation.load(Ordering::Relaxed)
         };
         let resolved = Arc::new((self.resolver)(uid).unwrap_or_default());
-        self.store(uid, resolved, generation)
+        self.store(uid, origin, resolved, generation)
     }
 
     /// Merge a read taken at `generation` into `uid`'s entry, unless a clear came between.
-    fn store(&self, uid: u32, resolved: Arc<BTreeSet<u32>>, generation: u64) -> Arc<BTreeSet<u32>> {
-        let mut entries = self.entries.lock().expect("group cache poisoned");
+    fn store(
+        &self,
+        uid: u32,
+        origin: Origin,
+        resolved: Arc<BTreeSet<u32>>,
+        generation: u64,
+    ) -> Arc<BTreeSet<u32>> {
+        let mut state = self.state.lock().expect("group cache poisoned");
         if self.generation.load(Ordering::Relaxed) != generation {
             return resolved;
         }
-        let entry = entries.entry(uid).or_insert_with(|| Entry {
-            gids: Arc::clone(&resolved),
-            resolved_at: Instant::now(),
-        });
+        if !state.entries.contains_key(&uid) {
+            // Only a uid that is new and only asked about takes the place of another such.
+            if origin == Origin::Asked {
+                state.make_room();
+            }
+            let entry = Entry {
+                gids: Arc::clone(&resolved),
+                resolved_at: Instant::now(),
+                caller: false,
+                used: 0,
+            };
+            state.entries.insert(uid, entry);
+        }
+        let entry = state
+            .touch(uid, origin)
+            .expect("the entry was found or inserted under this lock");
         if !resolved.is_subset(&entry.gids) {
             entry.gids = Arc::new(entry.gids.union(&resolved).copied().collect());
         }
@@ -452,11 +553,16 @@ impl GroupCache {
     /// in [`gids_for`](Self::gids_for). A uid with no entry is resolved by
     /// `gids_for`.
     pub fn revalidate(&self, uid: u32) -> Arc<BTreeSet<u32>> {
+        self.revalidate_of(uid, Origin::Caller)
+    }
+
+    /// [`revalidate`](Self::revalidate) for a uid of either [`Origin`].
+    pub fn revalidate_of(&self, uid: u32, origin: Origin) -> Arc<BTreeSet<u32>> {
         let (prev, generation) = {
-            let mut entries = self.entries.lock().expect("group cache poisoned");
-            let Some(entry) = entries.get_mut(&uid) else {
-                drop(entries);
-                return self.gids_for(uid);
+            let mut state = self.state.lock().expect("group cache poisoned");
+            let Some(entry) = state.touch(uid, origin) else {
+                drop(state);
+                return self.gids_of(uid, origin);
             };
             if entry.resolved_at.elapsed() < Self::MIN_REVALIDATE {
                 return Arc::clone(&entry.gids);
@@ -470,22 +576,37 @@ impl GroupCache {
         let Some(resolved) = (self.resolver)(uid) else {
             return prev;
         };
-        self.store(uid, Arc::new(resolved), generation)
+        self.store(uid, origin, Arc::new(resolved), generation)
     }
 
     /// Drop every memoized entry, so the next lookup re-reads the name
     /// service. Called on policy reload.
     pub fn clear(&self) {
-        let mut entries = self.entries.lock().expect("group cache poisoned");
+        let mut state = self.state.lock().expect("group cache poisoned");
         self.generation.fetch_add(1, Ordering::Relaxed);
-        entries.clear();
+        state.entries.clear();
+    }
+
+    /// How many uids are held, as `(callers, only asked about)`; the second is at most
+    /// [`MAX_ASKED`](Self::MAX_ASKED).
+    pub fn held(&self) -> (usize, usize) {
+        let state = self.state.lock().expect("group cache poisoned");
+        let callers = state.entries.values().filter(|entry| entry.caller).count();
+        (callers, state.entries.len() - callers)
+    }
+
+    /// How many uids are memoized.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        let (callers, asked) = self.held();
+        callers + asked
     }
 
     /// Move every entry's last read `by` into the past.
     #[cfg(test)]
     pub(crate) fn age_entries(&self, by: Duration) {
-        let mut entries = self.entries.lock().expect("group cache poisoned");
-        for entry in entries.values_mut() {
+        let mut state = self.state.lock().expect("group cache poisoned");
+        for entry in state.entries.values_mut() {
             entry.resolved_at = entry.resolved_at.checked_sub(by).expect("clock too young");
         }
     }
@@ -692,7 +813,7 @@ mod tests {
     fn clear_during_resolve_is_not_cached() {
         let cache = clearing_on_call(1, set(&[50]));
         assert_eq!(*cache.gids_for(1), set(&[50]));
-        assert!(!cache.entries.lock().unwrap().contains_key(&1));
+        assert_eq!(cache.len(), 0);
     }
 
     /// A failed first read that lands while a successful one is in flight must not hide it.
@@ -727,7 +848,7 @@ mod tests {
         cache.gids_for(1);
         cache.age_entries(GroupCache::MIN_REVALIDATE);
         assert_eq!(*cache.revalidate(1), set(&[50]));
-        assert!(cache.entries.lock().unwrap().is_empty());
+        assert_eq!(cache.len(), 0);
     }
 
     /// A failed re-read keeps what was known and still counts against the throttle.
@@ -761,5 +882,148 @@ mod tests {
         cache.age_entries(GroupCache::MIN_REVALIDATE);
         cache.revalidate(1);
         assert_eq!(calls(&counter), 2);
+    }
+
+    /// A resolver whose answer for a uid is its residue, with the uids it was asked for.
+    fn counting() -> (GroupCache, Arc<Mutex<Vec<u32>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let cache = GroupCache::with_resolver(Box::new(move |uid| {
+            log.lock().unwrap().push(uid);
+            Some(set(&[uid % 7]))
+        }));
+        (cache, asked)
+    }
+
+    const MAX: u32 = GroupCache::MAX_ASKED as u32;
+
+    /// `checkServiceAccess` names the uids it judges: the cache must not grow with them.
+    #[test]
+    fn asked_uids_are_bounded_and_the_one_looked_up_longest_ago_goes_first() {
+        let (cache, read) = counting();
+        for uid in 0..MAX {
+            assert_eq!(*cache.gids_of(uid, Origin::Asked), set(&[uid % 7]));
+        }
+        assert_eq!(cache.len(), GroupCache::MAX_ASKED);
+        // Looking uid 0 up again makes uid 1 the one looked up longest ago.
+        cache.gids_of(0, Origin::Asked);
+        cache.gids_of(MAX, Origin::Asked);
+        assert_eq!(cache.len(), GroupCache::MAX_ASKED);
+        read.lock().unwrap().clear();
+        cache.gids_of(0, Origin::Asked);
+        cache.gids_of(2, Origin::Asked);
+        assert!(read.lock().unwrap().is_empty(), "uids 0 and 2 were held");
+        // uid 1 was dropped: asking again reads it again, with the same answer.
+        assert_eq!(*cache.gids_of(1, Origin::Asked), set(&[1]));
+        assert_eq!(*read.lock().unwrap(), [1]);
+        assert_eq!(cache.len(), GroupCache::MAX_ASKED);
+    }
+
+    /// `Enforcer::judge` re-reads on a deny: that lookup counts as one, for either origin.
+    #[test]
+    fn a_revalidation_is_a_lookup_of_its_origin() {
+        let (cache, read) = counting();
+        // Asked about and then revalidated for a caller: a caller's from then on.
+        cache.gids_of(900_001, Origin::Asked);
+        cache.revalidate(900_001);
+        assert_eq!(cache.held(), (1, 0));
+        // Asked about and revalidated as such: the last looked up, so not the next dropped.
+        cache.gids_of(0, Origin::Asked);
+        for uid in 1..MAX {
+            cache.gids_of(uid, Origin::Asked);
+        }
+        cache.revalidate_of(0, Origin::Asked);
+        cache.gids_of(MAX, Origin::Asked);
+        read.lock().unwrap().clear();
+        cache.gids_of(0, Origin::Asked);
+        cache.gids_for(900_001);
+        assert!(
+            read.lock().unwrap().is_empty(),
+            "uid 0 or the caller was dropped"
+        );
+        cache.gids_of(1, Origin::Asked);
+        assert_eq!(*read.lock().unwrap(), [1], "uid 1 was the one dropped");
+    }
+
+    /// A read merged into an entry already held adds no uid, so it drops none.
+    #[test]
+    fn a_reread_of_a_held_asked_uid_drops_no_other() {
+        let (cache, read) = counting();
+        for uid in 0..MAX {
+            cache.gids_of(uid, Origin::Asked);
+        }
+        cache.age_entries(GroupCache::MIN_REVALIDATE);
+        read.lock().unwrap().clear();
+        cache.revalidate_of(5, Origin::Asked);
+        assert_eq!(
+            *read.lock().unwrap(),
+            [5],
+            "the name service was read again"
+        );
+        assert_eq!(cache.held(), (0, GroupCache::MAX_ASKED));
+        read.lock().unwrap().clear();
+        for uid in 0..MAX {
+            cache.gids_of(uid, Origin::Asked);
+        }
+        assert!(read.lock().unwrap().is_empty(), "a held uid was dropped");
+    }
+
+    /// Two reads of one uid in flight, one for a caller: whichever stores last, a caller's entry.
+    #[test]
+    fn a_caller_and_a_question_racing_for_one_uid_leave_a_callers_entry() {
+        for (outer, inner) in [
+            (Origin::Asked, Origin::Caller),
+            (Origin::Caller, Origin::Asked),
+        ] {
+            let slot: Arc<std::sync::OnceLock<std::sync::Weak<GroupCache>>> = Arc::default();
+            let nested = std::sync::atomic::AtomicBool::new(false);
+            let resolver = {
+                let slot = Arc::clone(&slot);
+                move |uid| {
+                    // The first read is overtaken by a whole lookup of the other origin.
+                    if !nested.swap(true, Ordering::Relaxed) {
+                        if let Some(cache) = slot.get().and_then(std::sync::Weak::upgrade) {
+                            cache.gids_of(uid, inner);
+                        }
+                    }
+                    Some(set(&[50]))
+                }
+            };
+            let cache = Arc::new(GroupCache::with_resolver(Box::new(resolver)));
+            slot.set(Arc::downgrade(&cache)).unwrap();
+            assert_eq!(*cache.gids_of(1, outer), set(&[50]));
+            assert_eq!(cache.held(), (1, 0), "outer {outer:?}, inner {inner:?}");
+        }
+    }
+
+    /// What a caller is allowed must not depend on how many uids others ask about.
+    #[test]
+    fn a_callers_entry_is_never_the_one_dropped() {
+        let (cache, read) = counting();
+        // The oldest entries of all: two callers, and one uid first asked about and then calling.
+        cache.gids_for(900_001);
+        cache.revalidate(900_002);
+        cache.gids_of(900_003, Origin::Asked);
+        cache.gids_for(900_003);
+        for uid in 0..MAX * 2 {
+            cache.gids_of(uid, Origin::Asked);
+        }
+        assert_eq!(cache.len(), GroupCache::MAX_ASKED + 3);
+        read.lock().unwrap().clear();
+        for uid in [900_001, 900_002, 900_003] {
+            assert_eq!(*cache.gids_for(uid), set(&[uid % 7]));
+            assert_eq!(*cache.gids_of(uid, Origin::Asked), set(&[uid % 7]));
+        }
+        assert!(
+            read.lock().unwrap().is_empty(),
+            "a caller's groups were read again"
+        );
+        // Callers are not bounded: as many entries as there are calling uids.
+        for uid in 1_000_000..1_000_000 + MAX {
+            cache.gids_for(uid);
+        }
+        assert_eq!(cache.len(), GroupCache::MAX_ASKED * 2 + 3);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }

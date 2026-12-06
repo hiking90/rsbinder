@@ -37,7 +37,7 @@ struct Target {
 // ANCHOR_END: value
 
 // ANCHOR: clock
-/// `CLOCK_MONOTONIC` in nanoseconds, the clock `rsb_service topic record` stamps receives with.
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock `rsb topic record` stamps receives with.
 fn monotonic_ns() -> i64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     now.tv_sec

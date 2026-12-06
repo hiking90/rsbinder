@@ -8,7 +8,7 @@
 # policy matches on is filled in by the binder driver. Nothing in-process can
 # stand in for it, which is why none of this can run on macOS.
 #
-#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb_service
+#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb
 #   cargo build -p tests --bin ac61_probe --bin topic_probe
 #   ./tests/scripts/run_hub_policy_ac.sh
 #
@@ -24,7 +24,7 @@ set -u
 cd "$(dirname "$0")/../.." || exit 1
 
 HUB=./target/debug/rsb_hub
-SVC=./target/debug/rsb_service
+SVC=./target/debug/rsb
 PROBE=./target/debug/ac61_probe
 TOPIC_PROBE=./target/debug/topic_probe
 # Not under /tmp: it is world-writable and rsb_hub refuses a configuration there (gated below).
@@ -142,7 +142,7 @@ name = "ac61.shared.*"
 add  = { uid = [$MY_UID] }
 find = { uid = [$MY_UID] }
 
-# rsb_service dump manager looks the hub up by name like any other client,
+# rsb dump manager looks the hub up by name like any other client,
 # so it needs find on it. The dump itself is gated on list separately, which
 # is what the denial gate at the end of this script revokes.
 [[rule]]
@@ -175,6 +175,40 @@ want_line   "LIST ac61.allowed.svc"             "AC-6.1.5b list contains a finda
 reject_line "LIST ac61.hidden.svc"              "AC-6.1.5c list filtered the non-findable name"
 listed=$(grep '^LIST ' "$OUT"); sorted=$(printf '%s\n' "$listed" | sort)
 [ "$listed" = "$sorted" ] && ok "L-1  listServices output is sorted" || bad "unsorted: $listed"
+
+######################################################################
+# Plan 6-6: checkServiceAccess. The asker is this uid; the uid asked about is
+# an argument, so here the second uid of the policy is not a second process.
+note "6-6  rsb access: the asker's own permission, then the uid asked about"
+# A hub on a host with SELinux refuses an empty sidName; its value is not judged.
+SID_ARGS=
+[ -e /sys/fs/selinux/enforce ] && SID_ARGS="--sid u:r:any:s0"
+# shellcheck disable=SC2086
+ask_access() { run_svc access $SID_ARGS "$@"; }
+ask_access "$MY_UID" find ac61.allowed.svc
+want_rc 0 "a uid the rule names may find"; want_out ": allowed" "and the answer is printed"
+ask_access 0 find ac61.allowed.svc
+want_rc 1 "a uid the rule does not name may not (exit 1)"; want_out ": denied" "and the answer is printed"
+run_svc access --sid u:r:any:s0 --pid 99 "$MY_UID" find ac61.allowed.svc
+want_rc 0 "--sid and --pid do not change the answer"
+ask_access 4294967295 find ac61.allowed.svc
+want_rc 1 "the uid of an unmapped sender is denied"
+ask_access "$MY_UID" add ac61.hidden.svc
+want_rc 0 "add is judged apart from find"
+# This uid may add ac61.hidden.* and not find it: it may not ask about find.
+ask_access "$MY_UID" find ac61.hidden.svc
+want_rc 2 "an asker without the permission gets no answer (exit 2, not 1)"
+want_out "not allowed to delegate" "and is told the question was refused"
+ask_access 0 find ac61.denied.svc
+want_rc 2 "whatever the uid asked about"
+ask_access "$MY_UID" list ac61.no.rule.names.this
+want_rc 0 "list is the global gate, the name not judged"
+ask_access 0 list ac61.allowed.svc
+want_rc 1 "list for a uid the gate does not name"
+ask_access "$MY_UID" find ""
+want_rc 2 "an empty name is refused"; want_out "incomplete arguments" "as AOSP words it"
+ask_access "$MY_UID" read ac61.allowed.svc
+want_rc 2 "a permission that is not add, find or list is a usage error"
 
 ######################################################################
 # Plan 6 H-1 / H-1b: the hub keeps one kernel death subscription per binder,
@@ -312,7 +346,7 @@ grep -q "start of ac61.declared.IFalse/default ended with nothing registered" "$
 # Plan 6-5: the diagnostic CLI. It is a plain binder client, so these gates
 # also re-prove the policy from a second, independent implementation of the
 # client side.
-note "6-5  rsb_service answers the operator's questions"
+note "6-5  rsb answers the operator's questions"
 # A registrant that outlives one shell command, so a *second* process can
 # see the registry. Everywhere else in this script the probe registers and
 # exits, which is what the death-cleanup gates depend on -- and what makes a
@@ -359,11 +393,11 @@ want_out "10.0.0.1:4242" "connection reports the declared pair"
 run_svc connection ac61.declared.IFoo/secondary
 want_rc 1 "connection exits 1 when none is declared"
 
-note "6-5  rsb_service check must not start a declared service"
+note "6-5  rsb check must not start a declared service"
 rm -f "$MARKER"
 run_svc check ac61.declared.IFoo/default
 sleep 1
-[ -e "$MARKER" ] && bad "rsb_service check started a service" || ok "check is side-effect free"
+[ -e "$MARKER" ] && bad "rsb check started a service" || ok "check is side-effect free"
 
 note "6-5  dump: the hub reports its own registry"
 run_svc dump manager
@@ -418,7 +452,7 @@ kill -HUP "$HUB_PID"; sleep 1
 run_svc dump manager
 want_out "last reload: ok"            "and the next good reload replaces it"
 
-note "6-7 O5  rsb_service wait"
+note "6-7 O5  rsb wait"
 run_svc wait ac61.allowed.live --timeout 5
 want_rc 0 "wait for a registered name exits 0"
 run_svc wait ac61.allowed.absent --timeout 0.5
@@ -532,7 +566,7 @@ want_result debuginfo ""                 FAILEDTXN "AC-6.1.7c previous policy's 
 
 stop_hub
 
-note "6-7 O5  rsb_service wait with no hub"
+note "6-7 O5  rsb wait with no hub"
 run_svc wait ac61.allowed.live --timeout 0.5
 want_rc 2 "wait with no hub to ask exits 2"
 

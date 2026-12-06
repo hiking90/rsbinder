@@ -44,6 +44,7 @@ pub use android::os::IServiceManager::{
 pub use android::os::ConnectionInfo::ConnectionInfo;
 pub use android::os::IClientCallback::{BnClientCallback, IClientCallback};
 pub use android::os::IServiceCallback::{BnServiceCallback, IServiceCallback};
+pub use android::os::IServiceManager::CallerContext::CallerContext;
 pub use android::os::ServiceDebugInfo::ServiceDebugInfo;
 
 /// `Service::Accessor` arm → SWM holding a session-pinned RPC root (module doc on dispatch).

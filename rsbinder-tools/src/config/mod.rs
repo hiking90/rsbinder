@@ -66,7 +66,7 @@ pub use parse::{
 };
 pub use policy::{
     NamePattern, Permission, Policy, PolicyError, Rule, Subject, Subjects, TopicPermission,
-    TopicPolicy, TopicRule,
+    TopicPolicy, TopicRule, CHECK_ACCESS_DENIED,
 };
 #[cfg(feature = "topic")]
 pub use topic_mode::registry_out_of_reach;

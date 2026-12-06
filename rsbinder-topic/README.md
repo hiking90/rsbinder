@@ -26,7 +26,7 @@ them.
   its own.
 - A publisher can wait for its subscribers to come and go, and answers a status
   call and a binder dump (`dumpsys`) for the callers it lets look;
-  `rsb_service topic` prints a topic's status, rate and records from outside,
+  `rsb topic` prints a topic's status, rate and records from outside,
   as a subscriber the publisher does not wait for.
 
 ```toml

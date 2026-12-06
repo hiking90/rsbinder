@@ -63,6 +63,44 @@ fn transaction_codes_are_the_r6_numbering() {
     );
 }
 
+/// `android-16.0.0_r4` `IServiceManager.aidl`, which `android17-release` shares.
+#[test]
+fn android_16_codes_end_with_check_service_access() {
+    use crate::hub::android_16::android::os::IServiceManager::transactions as t;
+    let codes = [
+        t::r#getService,
+        t::r#getService2,
+        t::r#checkService,
+        t::r#checkService2,
+        t::r#addService,
+        t::r#listServices,
+        t::r#registerForNotifications,
+        t::r#unregisterForNotifications,
+        t::r#isDeclared,
+        t::r#getDeclaredInstances,
+        t::r#updatableViaApex,
+        t::r#getUpdatableNames,
+        t::r#getConnectionInfo,
+        t::r#registerClientCallback,
+        t::r#tryUnregisterService,
+        t::r#getServiceDebugInfo,
+        // Appended in `android-16.0.0_r3`: `r1` and `r2` answer it `UNKNOWN_TRANSACTION`.
+        t::r#checkServiceAccess,
+    ];
+    for (index, code) in (0u32..).zip(codes) {
+        assert_eq!(code, FIRST_CALL_TRANSACTION + index, "method {index}");
+    }
+    assert_eq!(
+        <crate::hub::CallerContext as crate::ParcelableMetadata>::descriptor(),
+        "android.os.IServiceManager.CallerContext"
+    );
+    use crate::hub::ServicePermission::{Add, Find, List};
+    assert_eq!(
+        [Add, Find, List].map(crate::hub::ServicePermission::wire),
+        ["add", "find", "list"]
+    );
+}
+
 /// The `hub::default` probe (code 14) needs r6+'s last method and one past Android 14's last.
 #[test]
 fn probe_code_14_separates_the_two_interfaces() {

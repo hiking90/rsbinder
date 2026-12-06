@@ -24,7 +24,7 @@ However, since it is rarely used outside of Android, it is disabled by default i
 * **`rsbinder`**: Core library crate for implementing binder service/client functionality.
 * **`rsbinder-aidl`**: AIDL-to-Rust code generator for rsbinder.
 * **`rsbinder-macros`**: The same generator, reached from a Rust trait instead of an `.aidl` file. Not a direct dependency — enable `rsbinder`'s `macros` feature. See [Interface Macros](./interface-macros.md).
-* **`rsbinder-tools`**: CLI tools — the Binder Service Manager for Linux (`rsb_hub`), the device setup helper (`rsb_device`), and the registry inspector (`rsb_service`).
+* **`rsbinder-tools`**: CLI tools — the Binder Service Manager for Linux (`rsb_hub`), the device setup helper (`rsb_device`), and the registry inspector (`rsb`).
 * **`tests`**: Port of Android's binder test cases for client/server testing.
 * **`example-hello`**: Example service/client implementation using rsbinder.
 

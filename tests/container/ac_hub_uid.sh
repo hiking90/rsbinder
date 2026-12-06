@@ -5,7 +5,7 @@
 #
 # The kernel keeps a binder device to the euid of its first context manager, so this needs two
 # uids and a device of its own: a container, as root. Exit 77 when docker is not available,
-# unless RSB_CONTAINER_REQUIRED=1. Needs target/debug/{rsb_device,rsb_hub,rsb_service}.
+# unless RSB_CONTAINER_REQUIRED=1. Needs target/debug/{rsb_device,rsb_hub,rsb}.
 set -u
 
 cd "$(dirname "$0")/../.." || exit 1
@@ -28,7 +28,7 @@ want() { # WHAT PATTERN
 # Every step prints one `STEP name: ...` line, so one container serves the whole script.
 OUT=$("$RUN" --as-root -- sh -c '
     HUB=target/debug/rsb_hub
-    SVC=target/debug/rsb_service
+    SVC=target/debug/rsb
     as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups -- "$@"; }
     up() { # wait for a hub to answer; 10 s
         n=0

@@ -181,7 +181,7 @@ pub trait Interface: Send + Sync {
     }
 
     /// Shell command handler for this Binder object: what
-    /// `adb shell cmd <service> <args>` and `rsb_service cmd <name> <args>`
+    /// `adb shell cmd <service> <args>` and `rsb cmd <name> <args>`
     /// run (AOSP `SHELL_COMMAND_TRANSACTION`).
     ///
     /// `cmd` holds the command line and the caller's stdin, stdout and
@@ -190,7 +190,7 @@ pub trait Interface: Send + Sync {
     /// it does not fail the transaction unless the caller passed no result
     /// receiver.
     ///
-    /// Return a code in `0..=254`: `rsb_service cmd` exits with 255 for its
+    /// Return a code in `0..=254`: `rsb cmd` exits with 255 for its
     /// own failures and for a result outside that range.
     ///
     /// The default writes `No shell command implementation.` to the caller's
@@ -674,7 +674,7 @@ pub trait RemoteProxy {
     /// Send `DUMP_TRANSACTION` to the remote binder, which writes its state
     /// into `fd`: AOSP `BpBinder::dump`, over the kernel and the RPC stack
     /// alike. It is the transport under Android's `dumpsys <service>` and
-    /// `rsb_service dump <name>`. The remote's handler is
+    /// `rsb dump <name>`. The remote's handler is
     /// [`Remotable::on_dump`], which the AIDL
     /// backend routes to [`Interface::dump`]; the
     /// default implementation writes nothing and succeeds.

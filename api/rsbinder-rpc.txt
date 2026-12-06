@@ -64,6 +64,7 @@ impl<__RsbHooks: rsbinder::hub::android_16::android::os::IServiceManager::IServi
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1240,6 +1241,42 @@ pub trait rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCall
 pub fn rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallbackDelegate::onRegistration(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallback>, &str, &rsbinder::SIBinder) -> rsbinder::BinderResult<()>
 pub type rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallbackDefaultRef = alloc::sync::Arc<dyn rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallbackDefault>
 pub mod rsbinder::hub::android_16::android::os::IServiceManager
+pub mod rsbinder::hub::android_16::android::os::IServiceManager::CallerContext
+pub struct rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::debugPid: i32
+pub rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::sidName: alloc::string::String
+pub rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::uid: i32
+impl core::default::Default for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::default() -> Self
+impl core::fmt::Debug for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
+impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::descriptor() -> &'static str
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::stability(&self) -> rsbinder::Stability
+impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Send for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Sync for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Unpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::UnsafeUnpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::UnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
 pub struct rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager(_)
 impl rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager::new_async_binder<__RsbService, __RsbRuntime>(__RsbService, __RsbRuntime) -> rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager> where __RsbService: rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService + core::marker::Sync + core::marker::Send + 'static, __RsbRuntime: rsbinder::BinderAsyncRuntime + core::marker::Send + core::marker::Sync + 'static
@@ -1274,6 +1311,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1294,6 +1332,7 @@ impl<__RsbPool: rsbinder::BinderAsyncPool> rsbinder::hub::android_16::android::o
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -1330,6 +1369,7 @@ pub trait rsbinder::hub::android_16::android::os::IServiceManager::IServiceManag
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1350,6 +1390,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1370,6 +1411,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1390,6 +1432,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1410,6 +1453,7 @@ impl<__RsbHooks: rsbinder::hub::android_16::android::os::IServiceManager::IServi
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1430,6 +1474,7 @@ pub trait rsbinder::hub::android_16::android::os::IServiceManager::IServiceManag
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsync::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -1448,6 +1493,7 @@ impl<__RsbPool: rsbinder::BinderAsyncPool> rsbinder::hub::android_16::android::o
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -1466,6 +1512,7 @@ impl<__RsbPool: rsbinder::BinderAsyncPool> rsbinder::hub::android_16::android::o
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -1484,6 +1531,7 @@ pub trait rsbinder::hub::android_16::android::os::IServiceManager::IServiceManag
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::addService<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 rsbinder::SIBinder, bool, i32) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<()>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::checkService<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::checkService2<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::checkServiceAccess<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<bool>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::getConnectionInfo<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerAsyncService::getDeclaredInstances<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -1502,6 +1550,7 @@ pub trait rsbinder::hub::android_16::android::os::IServiceManager::IServiceManag
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDefault::getService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
@@ -1519,6 +1568,7 @@ pub trait rsbinder::hub::android_16::android::os::IServiceManager::IServiceManag
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::addService(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::checkService(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::checkService2(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::checkServiceAccess(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::getConnectionInfo(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::getDeclaredInstances(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManagerDelegate::getService(&self, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
@@ -1863,6 +1913,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -1883,6 +1934,7 @@ impl<__RsbPool: rsbinder::BinderAsyncPool> rsbinder::hub::android_16::android::o
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -1904,6 +1956,41 @@ impl core::marker::Unpin for rsbinder::hub::android_16::android::os::IServiceMan
 impl core::marker::UnsafeUnpin for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager
 impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager
 impl !core::panic::unwind_safe::UnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager
+pub struct rsbinder::hub::android_16::CallerContext
+pub rsbinder::hub::android_16::CallerContext::debugPid: i32
+pub rsbinder::hub::android_16::CallerContext::sidName: alloc::string::String
+pub rsbinder::hub::android_16::CallerContext::uid: i32
+impl core::default::Default for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::default() -> Self
+impl core::fmt::Debug for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
+impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::descriptor() -> &'static str
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::stability(&self) -> rsbinder::Stability
+impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Send for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Sync for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Unpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::UnsafeUnpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::UnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
 pub struct rsbinder::hub::android_16::ConnectionInfo
 pub rsbinder::hub::android_16::ConnectionInfo::ipAddress: alloc::string::String
 pub rsbinder::hub::android_16::ConnectionInfo::port: i32
@@ -2102,6 +2189,7 @@ pub trait rsbinder::hub::android_16::IServiceManager: rsbinder::Interface + core
 pub fn rsbinder::hub::android_16::IServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::IServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::IServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::IServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::IServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::IServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::IServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -2122,6 +2210,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -2142,6 +2231,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -2162,6 +2252,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::hub::android_16::android::os::IServiceManager::BpServiceManager::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -2182,6 +2273,7 @@ impl<__RsbHooks: rsbinder::hub::android_16::android::os::IServiceManager::IServi
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::bridge::Delegating<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager, __RsbHooks>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -2236,6 +2328,7 @@ pub fn rsbinder::hub::ServiceManager::is_declared(&self, &str) -> bool
 pub fn rsbinder::hub::ServiceManager::list_services(&self, i32) -> alloc::vec::Vec<alloc::string::String>
 pub fn rsbinder::hub::ServiceManager::register_client_callback(&self, &str, &rsbinder::SIBinder, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IClientCallback::IClientCallback>) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::ServiceManager::register_for_notifications(&self, &str, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallback>) -> rsbinder::BinderResult<()>
+pub fn rsbinder::hub::ServiceManager::try_check_service_access(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, rsbinder::hub::ServicePermission) -> core::result::Result<bool, rsbinder::Status>
 pub fn rsbinder::hub::ServiceManager::try_get_connection_info(&self, &str) -> core::result::Result<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>, rsbinder::Status>
 pub fn rsbinder::hub::ServiceManager::try_get_declared_instances(&self, &str) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, rsbinder::Status>
 pub fn rsbinder::hub::ServiceManager::try_get_interface<T: rsbinder::FromIBinder + ?core::marker::Sized>(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::Strong<T>>>
@@ -2260,6 +2353,28 @@ impl core::marker::Unpin for rsbinder::hub::ServiceManager
 impl core::marker::UnsafeUnpin for rsbinder::hub::ServiceManager
 impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::ServiceManager
 impl !core::panic::unwind_safe::UnwindSafe for rsbinder::hub::ServiceManager
+#[non_exhaustive] pub enum rsbinder::hub::ServicePermission
+pub rsbinder::hub::ServicePermission::Add
+pub rsbinder::hub::ServicePermission::Find
+pub rsbinder::hub::ServicePermission::List
+impl core::clone::Clone for rsbinder::hub::ServicePermission
+pub fn rsbinder::hub::ServicePermission::clone(&self) -> rsbinder::hub::ServicePermission
+impl core::cmp::Eq for rsbinder::hub::ServicePermission
+impl core::cmp::PartialEq for rsbinder::hub::ServicePermission
+pub fn rsbinder::hub::ServicePermission::eq(&self, &rsbinder::hub::ServicePermission) -> bool
+impl core::fmt::Debug for rsbinder::hub::ServicePermission
+pub fn rsbinder::hub::ServicePermission::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for rsbinder::hub::ServicePermission
+pub fn rsbinder::hub::ServicePermission::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for rsbinder::hub::ServicePermission
+impl core::marker::StructuralPartialEq for rsbinder::hub::ServicePermission
+impl core::marker::Freeze for rsbinder::hub::ServicePermission
+impl core::marker::Send for rsbinder::hub::ServicePermission
+impl core::marker::Sync for rsbinder::hub::ServicePermission
+impl core::marker::Unpin for rsbinder::hub::ServicePermission
+impl core::marker::UnsafeUnpin for rsbinder::hub::ServicePermission
+impl core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::ServicePermission
+impl core::panic::unwind_safe::UnwindSafe for rsbinder::hub::ServicePermission
 pub struct rsbinder::hub::BnClientCallback(_)
 impl rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback
 pub fn rsbinder::hub::android_16::android::os::IClientCallback::BnClientCallback::new_async_binder<__RsbService, __RsbRuntime>(__RsbService, __RsbRuntime) -> rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IClientCallback::IClientCallback> where __RsbService: rsbinder::hub::android_16::android::os::IClientCallback::IClientCallbackAsyncService + core::marker::Sync + core::marker::Send + 'static, __RsbRuntime: rsbinder::BinderAsyncRuntime + core::marker::Send + core::marker::Sync + 'static
@@ -2302,6 +2417,41 @@ impl core::marker::Unpin for rsbinder::hub::android_16::android::os::IServiceCal
 impl core::marker::UnsafeUnpin for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
 impl !core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
 impl !core::panic::unwind_safe::UnwindSafe for rsbinder::hub::android_16::android::os::IServiceCallback::BnServiceCallback
+pub struct rsbinder::hub::CallerContext
+pub rsbinder::hub::CallerContext::debugPid: i32
+pub rsbinder::hub::CallerContext::sidName: alloc::string::String
+pub rsbinder::hub::CallerContext::uid: i32
+impl core::default::Default for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::default() -> Self
+impl core::fmt::Debug for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
+impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::descriptor() -> &'static str
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::stability(&self) -> rsbinder::Stability
+impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl core::marker::Freeze for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Send for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Sync for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::Unpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::marker::UnsafeUnpin for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::RefUnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+impl core::panic::unwind_safe::UnwindSafe for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
 pub struct rsbinder::hub::ConnectionInfo
 pub rsbinder::hub::ConnectionInfo::ipAddress: alloc::string::String
 pub rsbinder::hub::ConnectionInfo::port: i32
@@ -2448,6 +2598,7 @@ pub fn rsbinder::hub::is_valid_service_name(&str) -> bool
 pub fn rsbinder::hub::list_services(i32) -> alloc::vec::Vec<alloc::string::String>
 pub fn rsbinder::hub::register_client_callback(&str, &rsbinder::SIBinder, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IClientCallback::IClientCallback>) -> rsbinder::BinderResult<()>
 pub fn rsbinder::hub::register_for_notifications(&str, &rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceCallback::IServiceCallback>) -> rsbinder::BinderResult<()>
+pub fn rsbinder::hub::try_check_service_access(&rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, rsbinder::hub::ServicePermission) -> core::result::Result<bool, rsbinder::Status>
 pub fn rsbinder::hub::try_get_connection_info(&str) -> core::result::Result<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>, rsbinder::Status>
 pub fn rsbinder::hub::try_get_declared_instances(&str) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, rsbinder::Status>
 pub fn rsbinder::hub::try_get_interface<T: rsbinder::FromIBinder + ?core::marker::Sized>(&str) -> rsbinder::BinderResult<core::option::Option<rsbinder::Strong<T>>>
@@ -4566,6 +4717,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -4619,6 +4771,7 @@ impl<__RsbPool: rsbinder::BinderAsyncPool> rsbinder::hub::android_16::android::o
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::addService<'a>(&'a self, &'a str, &'a rsbinder::SIBinder, bool, i32) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<()>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkService2<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>>
+pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::checkServiceAccess<'a>(&'a self, &'a rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &'a str, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<bool>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getConnectionInfo<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>>
 pub fn rsbinder::Binder<rsbinder::hub::android_16::android::os::IServiceManager::BnServiceManager>::getDeclaredInstances<'a>(&'a self, &'a str) -> rsbinder::BoxFuture<'a, rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>>
@@ -5289,6 +5442,7 @@ impl rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager fo
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::addService(&self, &str, &rsbinder::SIBinder, bool, i32) -> rsbinder::BinderResult<()>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::SIBinder>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkService2(&self, &str) -> rsbinder::BinderResult<rsbinder::hub::android_16::android::os::Service::Service>
+pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::checkServiceAccess(&self, &rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext, &str, &str) -> rsbinder::BinderResult<bool>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::descriptor() -> &'static str where Self: core::marker::Sized
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getConnectionInfo(&self, &str) -> rsbinder::BinderResult<core::option::Option<rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo>>
 pub fn rsbinder::Strong<dyn rsbinder::hub::android_16::android::os::IServiceManager::IServiceManager>::getDeclaredInstances(&self, &str) -> rsbinder::BinderResult<alloc::vec::Vec<alloc::string::String>>
@@ -5586,6 +5740,9 @@ pub fn rsbinder::fmq::UnsynchronizedWrite::deserialize_from(&mut self, &mut rsbi
 impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::Deserialize for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::deserialize(&mut rsbinder::Parcel) -> rsbinder::Result<Self>
 pub fn rsbinder::hub::android_16::android::os::Service::Service::deserialize_from(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
@@ -5669,6 +5826,8 @@ impl rsbinder::DeserializeArray for rsbinder::fmq::UnsynchronizedWrite
 pub fn rsbinder::fmq::UnsynchronizedWrite::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
 impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
+impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
 impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::deserialize_array(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<alloc::vec::Vec<Self>>>
 impl rsbinder::DeserializeArray for rsbinder::hub::android_16::android::os::Service::Tag
@@ -5736,6 +5895,9 @@ pub fn rsbinder::fmq::GrantorDescriptor::deserialize_option_from(&mut core::opti
 impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::DeserializeOption for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::deserialize_option(&mut rsbinder::Parcel) -> rsbinder::Result<core::option::Option<Self>>
 pub fn rsbinder::hub::android_16::android::os::Service::Service::deserialize_option_from(&mut core::option::Option<Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
@@ -5949,6 +6111,9 @@ pub fn rsbinder::fmq::GrantorDescriptor::write_to_parcel(&self, &mut rsbinder::P
 impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::Parcelable for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::read_from_parcel(&mut self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 pub fn rsbinder::hub::android_16::android::os::Service::Service::write_to_parcel(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
@@ -5976,6 +6141,9 @@ pub fn rsbinder::fmq::GrantorDescriptor::stability(&self) -> rsbinder::Stability
 impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::stability(&self) -> rsbinder::Stability
+impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::descriptor() -> &'static str
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::stability(&self) -> rsbinder::Stability
 impl rsbinder::ParcelableMetadata for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::descriptor() -> &'static str
 pub fn rsbinder::hub::android_16::android::os::Service::Service::stability(&self) -> rsbinder::Stability
@@ -6145,6 +6313,8 @@ impl rsbinder::Serialize for rsbinder::fmq::UnsynchronizedWrite
 pub fn rsbinder::fmq::UnsynchronizedWrite::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::serialize(&self, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::Serialize for rsbinder::hub::android_16::android::os::Service::Tag
@@ -6229,6 +6399,8 @@ impl rsbinder::SerializeArray for rsbinder::fmq::UnsynchronizedWrite
 pub fn rsbinder::fmq::UnsynchronizedWrite::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::serialize_array(&[Self], &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeArray for rsbinder::hub::android_16::android::os::Service::Tag
@@ -6295,6 +6467,8 @@ impl rsbinder::SerializeOption for rsbinder::fmq::GrantorDescriptor
 pub fn rsbinder::fmq::GrantorDescriptor::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo
 pub fn rsbinder::hub::android_16::android::os::ConnectionInfo::ConnectionInfo::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
+impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext
+pub fn rsbinder::hub::android_16::android::os::IServiceManager::CallerContext::CallerContext::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::Service::Service
 pub fn rsbinder::hub::android_16::android::os::Service::Service::serialize_option(core::option::Option<&Self>, &mut rsbinder::Parcel) -> rsbinder::Result<()>
 impl rsbinder::SerializeOption for rsbinder::hub::android_16::android::os::ServiceDebugInfo::ServiceDebugInfo
@@ -6399,6 +6573,7 @@ pub fn rsbinder::is_handling_transaction() -> bool
 pub fn rsbinder::restore_calling_identity(i64)
 pub fn rsbinder::restore_calling_work_source(i64)
 pub fn rsbinder::sdk_at_least(u32) -> bool
+pub fn rsbinder::selinux_available() -> bool
 pub fn rsbinder::serve(impl core::convert::Into<rsbinder::entry::uri::Uri>) -> rsbinder::Result<rsbinder::Server>
 pub fn rsbinder::set_calling_work_source_uid(std::os::raw::c_uint) -> i64
 pub fn rsbinder::set_strict_mode_policy(i32)

@@ -55,6 +55,15 @@ The additions and fixes themselves are listed in
 - `hub::ServiceManager` is `#[non_exhaustive]`. A `match` on the value
   `hub::default()` returns needs a `_` arm; one that names every variant of
   your build no longer compiles. An `if let` on one variant is unchanged.
+- A type that implements the generated `hub::android_16::IServiceManager`,
+  `IServiceManagerAsync` or `IServiceManagerAsyncService`, that is a service
+  manager of your own, has one more method to implement:
+  `checkServiceAccess(&CallerContext, name, permission)`, which
+  `android-16.0.0_r3` appended. Return `Err(StatusCode::UnknownTransaction.into())`
+  to answer as a service manager without the method does, or see
+  [Asking for another process](./service-manager.md#asking-for-another-process)
+  for what `rsb_hub` answers. Code that only calls a service manager is
+  unaffected.
 - `blob::Blob` is a struct. In 0.13.0 it was an enum, `Inline(Vec<u8>)` or
   `Shared { heap, len, mutable }`. Replace a `match` on it with its methods:
   `inline()` is `Some` for the inline form, and `len()`, `is_mutable()` and
@@ -118,7 +127,14 @@ The additions and fixes themselves are listed in
   In 0.13.0 it went on running with no name, and the next hub's lookup started
   a second one. A service that must go on serving the binders its clients hold
   while the hub restarts is declared with a `systemd` start.
-- `rsb_service dump NAME` hands the service a pipe and prints what it read
+- The command-line tool `rsb_service` is named `rsb`: it asks the service
+  manager and services questions and is not itself a service. Its subcommands,
+  options and exit statuses are the same, so a script changes the name alone
+  (`rsb_service list` becomes `rsb list`). No binary of the old name is
+  installed. `cargo install` refuses to install `rsb` over a binary of that
+  name another package installed. `rsb hub` and `rsb device` run `rsb_hub`
+  and `rsb_device`, which are installed under their own names as before.
+- `rsb dump NAME` hands the service a pipe and prints what it read
   once the service closes it. In 0.13.0 the service wrote to the command's
   stdout itself, so output appeared as it was written. A dump that has not
   ended in 10 seconds now prints what arrived and exits 2; `--timeout SECS`

@@ -62,7 +62,7 @@ The hub's own access control is the same as on a device: the broker reads each
 peer's uid and pid from its socket, and the hub's policy is checked against
 them. See [Service Manager](./service-manager.md).
 
-`rsb_service --socket` (or `--socket=PATH`) inspects a hub that runs this way.
+`rsb --socket` (or `--socket=PATH`) inspects a hub that runs this way.
 
 ## Connecting a process
 
@@ -205,7 +205,7 @@ broker the same question goes to the hub: its dump ends with what the broker
 holds.
 
 ```bash
-$ rsb_service --socket dump manager
+$ rsb --socket dump manager
 ...
 broker: 4 processes, 7 threads, 3 nodes, 1 calls not yet delivered or answered, 2 death requests
   pid 771655 uid 0 manager: threads 1 (loopers 1, waiting 0, in a call 1), asked to start 0/0, handles 1, own nodes 2, receiving 40/1040384 bytes (oneway 0), parcels held 1, queued 0, deaths not acknowledged 0

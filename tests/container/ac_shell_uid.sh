@@ -3,10 +3,10 @@
 #
 #   tests/container/ac_shell_uid.sh
 #
-# A service refuses a shell command from another uid, and `rsb_service cmd` opens a file for a
+# A service refuses a shell command from another uid, and `rsb cmd` opens a file for a
 # service of another uid only with --allow-open. Both need three uids: a container, as root.
 # Exit 77 when docker is not available, unless RSB_CONTAINER_REQUIRED=1. Needs
-# target/debug/{rsb_device,rsb_hub,rsb_service,shell_probe}.
+# target/debug/{rsb_device,rsb_hub,rsb,shell_probe}.
 set -u
 
 cd "$(dirname "$0")/../.." || exit 1
@@ -29,7 +29,7 @@ want() { # WHAT PATTERN
 # Every step prints one `STEP name: ...` line, so one container serves the whole script.
 OUT=$("$RUN" --as-root -- sh -c '
     HUB=target/debug/rsb_hub
-    SVC=target/debug/rsb_service
+    SVC=target/debug/rsb
     PROBE=target/debug/shell_probe
     as_uid() { uid=$1; shift; setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"; }
     step() { # NAME COMMAND...: its status and both outputs on one line

@@ -22,4 +22,5 @@ mount --move /sys /new_root/sys
 mount --move /dev /new_root/dev
 mount -t tmpfs tmp /new_root/tmp
 mount -t tmpfs run /new_root/run
-exec switch_root /new_root /usr/bin/bash "$rsbvm_dir/vsock_vm_guest.sh"
+# `rsbvm_guest` names another script of that directory: run_selinux_vm.sh boots its own.
+exec switch_root /new_root /usr/bin/bash "$rsbvm_dir/${rsbvm_guest:-vsock_vm_guest.sh}"

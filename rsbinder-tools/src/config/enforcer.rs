@@ -16,7 +16,7 @@ use rsbinder::Caller;
 
 use super::parse::Config;
 use super::policy::{Permission, Subject, TopicPermission};
-use crate::nss::{GroupCache, MAX_ID};
+use crate::nss::{GroupCache, Origin, MAX_ID};
 
 /// Applies a [`Policy`](super::policy::Policy) to live callers.
 ///
@@ -102,6 +102,11 @@ impl Enforcer {
         Arc::clone(&self.config.read().expect("config lock poisoned"))
     }
 
+    /// How many uids' groups are held, as [`GroupCache::held`] counts them.
+    pub fn held_uids(&self) -> (usize, usize) {
+        self.groups.held()
+    }
+
     /// Resolve `uid` into the subject the evaluator matches against.
     ///
     /// This is the memoized view; [`check_uid`](Self::check_uid) is the
@@ -134,9 +139,22 @@ impl Enforcer {
         name: &str,
         uid: u32,
     ) -> bool {
+        self.check_uid_of(config, permission, name, uid, Origin::Caller)
+    }
+
+    /// [`check_uid_in`](Self::check_uid_in) for a uid of either [`Origin`].
+    fn check_uid_of(
+        &self,
+        config: &Config,
+        permission: Permission,
+        name: &str,
+        uid: u32,
+        origin: Origin,
+    ) -> bool {
         let policy = &config.policy;
         self.judge(
             uid,
+            origin,
             |gids| policy.check_parts(permission, name, uid, gids),
             || policy.group_could_grant(permission, name, uid),
         )
@@ -156,6 +174,7 @@ impl Enforcer {
         let topics = &config.topics;
         self.judge(
             uid,
+            Origin::Caller,
             |gids| topics.check_parts(permission, name, uid, gids),
             || topics.group_could_grant(permission, name, uid),
         )
@@ -165,6 +184,7 @@ impl Enforcer {
     fn judge(
         &self,
         uid: u32,
+        origin: Origin,
         allows: impl Fn(&BTreeSet<u32>) -> bool,
         group_could_grant: impl FnOnce() -> bool,
     ) -> bool {
@@ -172,10 +192,10 @@ impl Enforcer {
             return true;
         }
         // Judged against the memoized set in place; `subject_for` would copy it.
-        if allows(&self.groups.gids_for(uid)) {
+        if allows(&self.groups.gids_of(uid, origin)) {
             return true;
         }
-        group_could_grant() && allows(&self.groups.revalidate(uid))
+        group_could_grant() && allows(&self.groups.revalidate_of(uid, origin))
     }
 
     /// May `caller` exercise `permission` on `name`?
@@ -208,6 +228,26 @@ impl Enforcer {
     ) -> bool {
         match uid_of(caller) {
             Some(uid) => self.check_uid_in(config, permission, name, uid),
+            None => false,
+        }
+    }
+
+    /// [`check_caller_in`](Self::check_caller_in) for an identity that a
+    /// caller asked about and that did not call itself, as
+    /// `checkServiceAccess` judges one.
+    ///
+    /// The verdict is the one `check_caller_in` gives. The difference is in
+    /// what is kept: the one who asks chooses the uid, so its groups are held
+    /// under [`GroupCache::MAX_ASKED`] and never in place of a caller's.
+    pub fn check_asked_in(
+        &self,
+        config: &Config,
+        permission: Permission,
+        name: &str,
+        identity: &Caller,
+    ) -> bool {
+        match uid_of(identity) {
+            Some(uid) => self.check_uid_of(config, permission, name, uid, Origin::Asked),
             None => false,
         }
     }
@@ -554,5 +594,38 @@ mod tests {
         assert!(!enforcer.check_uid(Permission::Find, "only70", 7));
         assert_eq!(calls(&counter), 2);
         assert!(enforcer.check_uid(Permission::Find, "svc", 7));
+    }
+
+    /// `checkServiceAccess` judges uids its caller names: they must not cost a caller its groups.
+    #[test]
+    fn asking_about_other_uids_does_not_cost_a_caller_its_group_grant() {
+        // The name service answers once, for the caller, and then fails for every uid.
+        let (groups, counter) = GroupCache::scripted(vec![gids(&[50]), None]);
+        let enforcer = Enforcer::from_policy_with(policy_allowing_group(50), groups);
+        let config = enforcer.config();
+        assert!(enforcer.check_uid(Permission::Find, "svc", 7));
+        let asked = u32::try_from(GroupCache::MAX_ASKED).expect("fits") + 10;
+        for uid in 1000..1000 + asked {
+            let identity = Caller::Kernel {
+                uid,
+                pid: 1,
+                sid: None,
+            };
+            assert!(!enforcer.check_asked_in(&config, Permission::Find, "svc", &identity));
+        }
+        let reads = calls(&counter);
+        assert!(
+            enforcer.check_uid(Permission::Find, "svc", 7),
+            "the caller's groups were dropped for the uids asked about"
+        );
+        assert_eq!(calls(&counter), reads, "and were not read again");
+        // Asking about the caller's own uid judges the same groups and keeps them a caller's.
+        let caller = Caller::Kernel {
+            uid: 7,
+            pid: 1,
+            sid: None,
+        };
+        assert!(enforcer.check_asked_in(&config, Permission::Find, "svc", &caller));
+        assert_eq!(enforcer.groups.len(), GroupCache::MAX_ASKED + 1);
     }
 }

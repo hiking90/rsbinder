@@ -9,6 +9,7 @@ use hub::android_16::{
 use rsbinder::*;
 use rsbinder_tools::config::{self, Activator, Enforcer, Permission, SystemResolver, SystemRunner};
 use rsbinder_tools::notify::Notifier;
+use rsbinder_tools::nss::Origin;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -83,6 +84,10 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 use config::{RESERVED_SERVICE_NAMES as RESERVED_NAMES, SELF_SERVICE_NAME};
+
+/// AOSP `ServiceManager::checkServiceAccess`'s words for an asker that lacks the permission itself.
+const NOT_ALLOWED_TO_DELEGATE: &str =
+    "Caller is not allowed to delegate this check to servicemanager.";
 
 /// Refused to every transaction's `add`, `allow_all` too.
 fn is_reserved(name: &str) -> bool {
@@ -584,14 +589,29 @@ impl ServiceManager {
         permission: Permission,
         name: &str,
     ) -> bool {
+        self.allows_of(config, caller, Origin::Caller, permission, name)
+    }
+
+    /// [`Self::allows_in`] for a caller or an identity one asked about: one rule, two cache kinds.
+    fn allows_of(
+        &self,
+        config: &config::Config,
+        identity: Option<&rsbinder::Caller>,
+        origin: Origin,
+        permission: Permission,
+        name: &str,
+    ) -> bool {
         let add = permission == Permission::Add;
-        match caller {
+        match (identity, origin) {
             // A reserved name taken over would hand every client the taker's binder.
-            Some(_) if add && is_reserved(name) => false,
-            Some(caller) => self
+            (Some(_), _) if add && is_reserved(name) => false,
+            (Some(caller), Origin::Caller) => self
                 .enforcer
                 .check_caller_in(config, permission, name, caller),
-            None => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
+            (Some(asked), Origin::Asked) => self
+                .enforcer
+                .check_asked_in(config, permission, name, asked),
+            (None, _) => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
         }
     }
 
@@ -614,13 +634,25 @@ impl ServiceManager {
         permission: Permission,
         name: &'a str,
     ) -> Option<&'a str> {
-        if !self.allows_in(config, caller, permission, name) {
+        self.refused_of(config, caller, Origin::Caller, permission, name)
+    }
+
+    /// [`Self::refused_in`] for a caller or an identity one asked about.
+    fn refused_of<'a>(
+        &self,
+        config: &'a config::Config,
+        identity: Option<&rsbinder::Caller>,
+        origin: Origin,
+        permission: Permission,
+        name: &'a str,
+    ) -> Option<&'a str> {
+        if !self.allows_of(config, identity, origin, permission, name) {
             return Some(name);
         }
         config
             .declarations
             .accessor(name)
-            .filter(|accessor| !self.allows_in(config, caller, permission, accessor))
+            .filter(|accessor| !self.allows_of(config, identity, origin, permission, accessor))
     }
 
     /// AOSP `tryStartService`, `getService*` only; an accessor's miss starts the instance.
@@ -697,6 +729,61 @@ impl ServiceManager {
             self.try_start_service_in(&config, name);
         }
         Ok(classify_for_service_union(lookup, accessor.is_some()))
+    }
+
+    /// AOSP `checkServiceAccess`: `Ok` is only `true`; `selinux` is whether `sidName` is required.
+    fn check_service_access_as(
+        &self,
+        caller: Option<&rsbinder::Caller>,
+        selinux: bool,
+        subject: &hub::CallerContext,
+        name: &str,
+        permission: &str,
+    ) -> rsbinder::BinderResult<bool> {
+        let sid = &subject.sidName;
+        let subject_uid = u32::from_ne_bytes(subject.uid.to_ne_bytes());
+        log::debug!("checkServiceAccess from {caller:?}");
+        let asked = access_question(subject_uid, name, permission);
+        if name.is_empty() || permission.is_empty() || (selinux && sid.is_empty()) {
+            let msg = format!(
+                "Call to checkServiceAccess has incomplete arguments. the caller security \
+                 context (sid): \"{sid}\", name: \"{name}\", permission: \"{permission}\"."
+            );
+            let context = if sid.is_empty() { "no" } else { "a" };
+            log::warn!("checkServiceAccess: incomplete arguments ({asked}, {context} sid)");
+            return Err((ExceptionCode::Security, msg.as_str()).into());
+        }
+        // No caller is no transaction, where `refused_in` lets the hub register itself.
+        let (Some(caller), Ok(permission)) = (caller, permission.parse::<Permission>()) else {
+            log::warn!("checkServiceAccess: refused the question ({asked})");
+            return Err((ExceptionCode::Security, NOT_ALLOWED_TO_DELEGATE).into());
+        };
+        // For `list` the policy has one gate and reads no name (`Policy::check`).
+        let config = self.enforcer.config();
+        if self
+            .refused_in(&config, Some(caller), permission, name)
+            .is_some()
+        {
+            log::warn!("checkServiceAccess: {caller:?} may not ask ({asked}): it lacks the same");
+            return Err((ExceptionCode::Security, NOT_ALLOWED_TO_DELEGATE).into());
+        }
+        // The uid alone is judged: `debugPid` and `sidName` are for the log, as AOSP's `debugPid`.
+        let judged = rsbinder::Caller::Kernel {
+            uid: subject_uid,
+            pid: subject.debugPid,
+            sid: None,
+        };
+        if self
+            .refused_of(&config, Some(&judged), Origin::Asked, permission, name)
+            .is_some()
+        {
+            log::debug!(
+                "checkServiceAccess: no {asked} (pid={}, sid={sid:?})",
+                subject.debugPid
+            );
+            return Err((ExceptionCode::Security, config::CHECK_ACCESS_DENIED).into());
+        }
+        Ok(true)
     }
 
     /// Judges the name and its declared accessor; not for lookups (AOSP answers those with null).
@@ -1151,6 +1238,19 @@ const REFUSED_ROWS: usize = 1024;
 const REFUSED_NAMES_PER_UID: usize = 8;
 /// What an argument that is no service name is filed under, so it cannot size a row.
 const NOT_A_NAME: &str = "(not a service name)";
+
+/// `checkServiceAccess`'s question for a log line: no argument's text unless it parsed.
+fn access_question(uid: u32, name: &str, permission: &str) -> String {
+    let name = if config::is_valid_service_name(name) {
+        name
+    } else {
+        NOT_A_NAME
+    };
+    match permission.parse::<Permission>() {
+        Ok(permission) => format!("{permission} on {name:?} for uid={uid}"),
+        Err(_) => format!("(not a permission) on {name:?} for uid={uid}"),
+    }
+}
 
 /// `find` refusals the caller sees as "not registered", as AOSP answers null: for the operator.
 #[derive(Default)]
@@ -1816,6 +1916,21 @@ impl IServiceManager for ServiceManager {
             .collect())
     }
 
+    fn checkServiceAccess(
+        &self,
+        callerCtx: &hub::CallerContext,
+        name: &str,
+        permission: &str,
+    ) -> rsbinder::BinderResult<bool> {
+        self.check_service_access_as(
+            rsbinder::calling_caller().as_ref(),
+            rsbinder::selinux_available(),
+            callerCtx,
+            name,
+            permission,
+        )
+    }
+
     fn getService2(
         &self,
         name: &str,
@@ -1871,7 +1986,7 @@ fn context_manager_hint(errno: Option<i32>, binder_path: &str, device: &str, uid
         Some(libc::EBUSY) => format!(
             "A binder device has exactly one service manager, and one is running on\n\
              {binder_path}. Check with:\n    \
-             rsb_service --device {device} check manager\n\n\
+             rsb --device {device} check manager\n\n\
              To run a second, independent service manager, give it its own device:\n    \
              sudo rsb_device other --group binder --mode 0660 && rsb_hub --device other"
         ),
@@ -2848,12 +2963,205 @@ mod tests {
             .expect("test config");
         let mut config = config::Config::default();
         config.policy.rules = file.rules;
+        if let Some(list) = file.global_list {
+            config.policy.list = list;
+        }
         for (name, declaration) in file.services {
             config.declarations.insert(name, declaration);
         }
         let enforcer = Arc::new(Enforcer::enforcing(config));
         let snapshot = enforcer.config();
         (ServiceManager::new(false, enforcer), snapshot)
+    }
+
+    /// `checkServiceAccess` as `asker` about `uid`, on a host without SELinux.
+    fn asked(
+        manager: &ServiceManager,
+        asker: Option<u32>,
+        uid: i32,
+        name: &str,
+        permission: &str,
+    ) -> std::result::Result<bool, String> {
+        let subject = hub::CallerContext {
+            sidName: String::new(),
+            debugPid: 1,
+            uid,
+        };
+        let asker = asker.map(kernel_caller);
+        manager
+            .check_service_access_as(asker.as_ref(), false, &subject, name, permission)
+            .map_err(|status| {
+                assert_eq!(status.exception_code(), ExceptionCode::Security);
+                status.to_string()
+            })
+    }
+
+    const ACCESS_POLICY: &str = r#"
+        [global]
+        list = { uid = [1000] }
+
+        [[rule]]
+        name = "open.*"
+        add = { uid = [1000, 2000] }
+        find = { uid = [1000, 2000] }
+
+        [[rule]]
+        name = "mine.*"
+        find = { uid = [1000] }
+
+        [[service]]
+        name = "open.IFoo/default"
+        accessor = "mine.foo"
+    "#;
+
+    /// AOSP's two steps: the asker must hold the permission itself, then the subject is judged.
+    #[test]
+    fn check_service_access_judges_the_asker_then_the_subject() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        let denied = |r: std::result::Result<bool, String>| r.expect_err("refused");
+        for permission in ["add", "find"] {
+            assert_eq!(
+                asked(&manager, Some(1000), 2000, "open.x", permission),
+                Ok(true)
+            );
+            // The subject lacks it: the answer.
+            let no = denied(asked(&manager, Some(1000), 3000, "open.x", permission));
+            assert!(no.contains(config::CHECK_ACCESS_DENIED), "{no}");
+            assert!(!no.contains(NOT_ALLOWED_TO_DELEGATE), "{no}");
+            // The asker lacks it: no answer, whatever the subject holds.
+            let no = denied(asked(&manager, Some(3000), 1000, "open.x", permission));
+            assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{no}");
+        }
+        // `mine.x`: uid 2000 may not find it, uid 1000 may; nobody may add it.
+        let no = denied(asked(&manager, Some(1000), 2000, "mine.x", "find"));
+        assert!(no.contains(config::CHECK_ACCESS_DENIED), "{no}");
+        let no = denied(asked(&manager, Some(1000), 1000, "mine.x", "add"));
+        assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{no}");
+        // Outside a transaction there is no asker, and the hub's own registration is not one.
+        for name in ["open.x", SELF_SERVICE_NAME] {
+            let no = denied(asked(&manager, None, 1000, name, "add"));
+            assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{name}: {no}");
+        }
+    }
+
+    /// The uid asked about is the asker's choice: its groups are held as such, not as a caller's.
+    #[test]
+    fn check_service_access_holds_the_uid_asked_about_apart_from_callers() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        assert_eq!(manager.enforcer.held_uids(), (0, 0));
+        assert_eq!(
+            asked(&manager, Some(1000), 2000, "open.x", "find"),
+            Ok(true)
+        );
+        assert!(asked(&manager, Some(1000), 3000, "open.x", "find").is_err());
+        assert_eq!(manager.enforcer.held_uids(), (1, 2), "(callers, asked)");
+        // The asker's own uid asked about stays a caller's; a uid that calls becomes one.
+        assert_eq!(
+            asked(&manager, Some(1000), 1000, "open.x", "find"),
+            Ok(true)
+        );
+        assert_eq!(
+            asked(&manager, Some(2000), 2000, "open.x", "find"),
+            Ok(true)
+        );
+        assert_eq!(manager.enforcer.held_uids(), (2, 1));
+    }
+
+    /// AOSP `canFindService`/`canAddService` judge the declared accessor; a reserved name is no add.
+    #[test]
+    fn check_service_access_applies_the_rules_of_the_calls_it_answers_for() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        let name = "open.IFoo/default";
+        // uid 1000 may find the accessor `mine.foo`, uid 2000 may not.
+        assert_eq!(asked(&manager, Some(1000), 1000, name, "find"), Ok(true));
+        let no = asked(&manager, Some(1000), 2000, name, "find").expect_err("the accessor");
+        assert!(no.contains(config::CHECK_ACCESS_DENIED), "{no}");
+        assert!(!no.contains("mine.foo"), "the accessor is not named: {no}");
+        let no = asked(&manager, Some(2000), 1000, name, "find").expect_err("the accessor");
+        assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{no}");
+
+        let open = ServiceManager::new(false, Arc::new(Enforcer::allow_all()));
+        assert_eq!(asked(&open, Some(1), 2, "any.name", "add"), Ok(true));
+        assert_eq!(asked(&open, Some(1), 2, "any.name", "list"), Ok(true));
+        for reserved in RESERVED_NAMES {
+            assert!(
+                asked(&open, Some(0), 0, reserved, "add").is_err(),
+                "{reserved}"
+            );
+            assert_eq!(asked(&open, Some(0), 0, reserved, "find"), Ok(true));
+        }
+        // No uid at all, which the driver also reports for a sender it cannot map.
+        let no = asked(&open, Some(0), -1, "any.name", "find").expect_err("uid -1");
+        assert!(no.contains(config::CHECK_ACCESS_DENIED), "{no}");
+        let no = asked(&open, Some(u32::MAX), 0, "any.name", "find").expect_err("unmapped asker");
+        assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{no}");
+    }
+
+    /// `list` is one gate: the name is required, as AOSP requires it, and not judged.
+    #[test]
+    fn check_service_access_list_ignores_the_name() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        for name in ["open.x", "mine.x", "no.rule.names.this"] {
+            assert_eq!(asked(&manager, Some(1000), 1000, name, "list"), Ok(true));
+            let no = asked(&manager, Some(1000), 2000, name, "list").expect_err("no list");
+            assert!(no.contains(config::CHECK_ACCESS_DENIED), "{name}: {no}");
+            let no = asked(&manager, Some(2000), 1000, name, "list").expect_err("asker");
+            assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{name}: {no}");
+        }
+    }
+
+    /// AOSP refuses empty arguments first, and an unknown permission as an asker that may not ask.
+    #[test]
+    fn check_service_access_refuses_incomplete_and_unknown_arguments() {
+        let (manager, _) = a_manager_over(ACCESS_POLICY);
+        let asker = kernel_caller(1000);
+        let ask = |selinux: bool, sid: &str, pid: i32, name: &str, permission: &str| {
+            let subject = hub::CallerContext {
+                sidName: sid.to_owned(),
+                debugPid: pid,
+                uid: 2000,
+            };
+            manager
+                .check_service_access_as(Some(&asker), selinux, &subject, name, permission)
+                .map_err(|status| {
+                    assert_eq!(status.exception_code(), ExceptionCode::Security);
+                    status.to_string()
+                })
+        };
+        for (name, permission) in [("", "find"), ("open.x", ""), ("", "")] {
+            let no = ask(false, "u:r:x:s0", 1, name, permission).expect_err("incomplete");
+            assert!(no.contains("incomplete arguments"), "{no}");
+        }
+        // A context is required where the host has them, and only there.
+        let no = ask(true, "", 1, "open.x", "find").expect_err("no sid with SELinux");
+        assert!(no.contains("incomplete arguments"), "{no}");
+        assert_eq!(ask(false, "", 1, "open.x", "find"), Ok(true));
+        // Neither the context's value nor the pid changes the answer.
+        for (sid, pid) in [("u:r:x:s0", 1), ("anything", i32::MAX), ("with\0nul", -1)] {
+            assert_eq!(ask(true, sid, pid, "open.x", "find"), Ok(true), "{sid:?}");
+            assert_eq!(ask(false, sid, pid, "open.x", "find"), Ok(true), "{sid:?}");
+        }
+        for permission in ["Find", "find ", "read", "*"] {
+            let no = ask(false, "", 1, "open.x", permission).expect_err("unknown permission");
+            assert!(no.contains(NOT_ALLOWED_TO_DELEGATE), "{permission}: {no}");
+        }
+    }
+
+    /// The refusals before the asker is judged are logged for a caller with no grant at all.
+    #[test]
+    fn check_service_access_logs_no_argument_that_did_not_parse() {
+        let forged = "find\nWARN rsb_hub: forged";
+        for (name, permission) in [("open.x", forged), (forged, "find"), ("", forged)] {
+            let line = access_question(u32::MAX, name, permission);
+            assert!(!line.contains('\n') && !line.contains("forged"), "{line}");
+            assert!(line.ends_with("for uid=4294967295"), "{line}");
+        }
+        let long = "n".repeat(1 << 16);
+        assert!(access_question(0, &long, &long).len() < 80);
+        assert_eq!(
+            access_question(1000, "open.x", "find"),
+            "find on \"open.x\" for uid=1000"
+        );
     }
 
     /// AOSP `canFindService`/`canAddService`: a grant on the instance alone misses its accessor.
@@ -3256,10 +3564,7 @@ mod tests {
             busy.contains("one is running on\n/dev/binderfs/b"),
             "{busy}"
         );
-        assert!(
-            busy.contains("rsb_service --device b check manager"),
-            "{busy}"
-        );
+        assert!(busy.contains("rsb --device b check manager"), "{busy}");
 
         let perm = hint(Some(libc::EPERM));
         assert!(perm.contains("No service manager is running"), "{perm}");
