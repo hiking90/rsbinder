@@ -712,13 +712,7 @@ fn commands() -> clap::Command {
                         .value_parser(["add", "find", "list"])
                         .help("The permission"),
                 )
-                .arg(
-                    clap::Arg::new("name")
-                        .value_name("NAME")
-                        .required(true)
-                        .index(3)
-                        .help("The service name"),
-                ),
+                .arg(name_arg("The service name").index(3)),
         )
         .subcommand(
             clap::Command::new("dump")

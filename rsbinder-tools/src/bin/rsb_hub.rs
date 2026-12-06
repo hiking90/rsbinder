@@ -155,11 +155,6 @@ impl Inner {
         }
     }
 
-    fn add_service(&mut self, name: &str, service: Service) -> rsbinder::BinderResult<()> {
-        self.name_to_service.insert(name.to_owned(), service);
-        Ok(())
-    }
-
     /// Pair each `Ok` with one `release_death_link` or `retire_dead_binder`; native = no-op.
     fn retain_death_link(
         &mut self,
@@ -290,29 +285,29 @@ impl Inner {
         service_name: &str,
         is_called_on_interval: bool,
         pending: &mut Vec<PendingCallback>,
-    ) -> Result<bool> {
+    ) -> bool {
         let service = if let Some(service) = self.name_to_service.get(service_name) {
             if self
                 .name_to_client_callbacks
                 .get(service_name)
                 .is_none_or(|callbacks| callbacks.is_empty())
             {
-                return Ok(true);
+                return true;
             }
             service
         } else {
-            return Ok(true);
+            return true;
         };
 
         // No kernel refcount for a local binder: over-estimate, as AOSP's `count == -1`.
         let Some(proxy) = service.binder.as_proxy() else {
-            return Ok(true);
+            return true;
         };
         let count = match rsbinder::ProcessState::as_self().strong_ref_count_for_node(proxy) {
             Ok(count) => count,
             Err(e) => {
                 log::error!("Failed to get strong ref count for {service_name}: {e:?}");
-                return Ok(true);
+                return true;
             }
         };
         let has_kernel_reported_clients = count > known_clients;
@@ -361,34 +356,26 @@ impl Inner {
             }
         }
 
-        Ok(has_clients)
+        has_clients
     }
 
     /// No `start_if_not_found` as in AOSP: this runs under the lock; callers start after it.
-    fn try_get_binder(
-        &mut self,
-        name: &str,
-        pending: &mut Vec<PendingCallback>,
-    ) -> rsbinder::BinderResult<Option<Lookup>> {
-        let service = if let Some(service) = self.name_to_service.get_mut(name) {
-            service
-        } else {
-            return Ok(None);
-        };
+    fn try_get_binder(&mut self, name: &str, pending: &mut Vec<PendingCallback>) -> Option<Lookup> {
+        let service = self.name_to_service.get_mut(name)?;
 
         let out = service.binder.clone();
         let is_lazy = service.dump_priority & FLAG_IS_LAZY_SERVICE != 0;
         service.guarantee_client = true;
-        self.handle_service_client_callback(Self::KNOWN_CLIENTS_ON_DEMAND, name, false, pending)?;
+        self.handle_service_client_callback(Self::KNOWN_CLIENTS_ON_DEMAND, name, false, pending);
 
         if let Some(service) = self.name_to_service.get_mut(name) {
             service.guarantee_client = true;
         }
 
-        Ok(Some(Lookup {
+        Some(Lookup {
             binder: out,
             is_lazy,
-        }))
+        })
     }
 
     /// Returns a count: each removed entry holds one death-link reference to release.
@@ -542,14 +529,12 @@ impl ServiceManager {
                 let names: Vec<String> = inner.name_to_service.keys().cloned().collect();
                 let mut pending = Vec::new();
                 for name in &names {
-                    if let Err(e) = inner.handle_service_client_callback(
+                    inner.handle_service_client_callback(
                         Inner::KNOWN_CLIENTS_PERIODIC,
                         name,
                         true,
                         &mut pending,
-                    ) {
-                        log::error!("client callback poll failed for {name}: {e:?}");
-                    }
+                    );
                 }
                 drop(inner);
                 fire_pending(pending);
@@ -673,21 +658,13 @@ impl ServiceManager {
             lock_recover(&self.refused_lookups).note(ctx.uid, name, std::time::Instant::now());
         let Some(unlogged) = due else { return };
         let unmapped = unmapped_caller(rsbinder::calling_caller().as_ref());
-        let why = if unmapped {
-            "rsb_hub refused"
-        } else {
-            "policy denied"
-        };
+        let why = refused_by(unmapped);
         let more = if unlogged > 0 {
             format!("; {unlogged} more of these since the last such line")
         } else {
             String::new()
         };
-        let shown = if config::is_valid_service_name(name) {
-            name
-        } else {
-            NOT_A_NAME
-        };
+        let shown = name_or_placeholder(name);
         log::warn!(
             "{why} find on {shown:?} for {}, answered as not registered{more}",
             denied_to(&ctx, unmapped)
@@ -717,18 +694,20 @@ impl ServiceManager {
             self.note_refused_lookup(name);
             return Ok(classify_for_service_union(None, accessor.is_some()));
         }
-        let order = lock_recover(&self.fire_order);
-        let mut pending = Vec::new();
-        let lookup = {
-            let mut inner = lock_recover(&self.inner);
-            inner.try_get_binder(accessor.unwrap_or(name), &mut pending)?
-        };
-        fire_pending(pending);
-        drop(order);
+        let lookup = self.lookup(accessor.unwrap_or(name));
         if lookup.is_none() && start {
             self.try_start_service_in(&config, name);
         }
         Ok(classify_for_service_union(lookup, accessor.is_some()))
+    }
+
+    /// One registry lookup; its `onClients` fire after the registry lock, in `fire_order`.
+    fn lookup(&self, name: &str) -> Option<Lookup> {
+        let _order = lock_recover(&self.fire_order);
+        let mut pending = Vec::new();
+        let found = lock_recover(&self.inner).try_get_binder(name, &mut pending);
+        fire_pending(pending);
+        found
     }
 
     /// AOSP `checkServiceAccess`: `Ok` is only `true`; `selinux` is whether `sidName` is required.
@@ -806,10 +785,8 @@ impl ServiceManager {
         let unmapped = unmapped_caller(caller.as_ref());
         let why = if permission == Permission::Add && is_reserved(target) {
             "rsb_hub reserves the name and refused"
-        } else if unmapped {
-            "rsb_hub refused"
         } else {
-            "policy denied"
+            refused_by(unmapped)
         };
         let who = denied_to(&ctx, unmapped);
         // The caller learns no accessor name, as AOSP's "SELinux denied for the accessor".
@@ -1086,6 +1063,11 @@ impl ServiceManager {
             map.get(name).map_or(0, |v| v.len())
         }
 
+        let accessors: std::collections::BTreeSet<&str> = config
+            .declarations
+            .iter()
+            .filter_map(|(_, declaration)| declaration.accessor.as_deref())
+            .collect();
         #[cfg(feature = "topic")]
         let mut registered = false;
         let (mut rows, mut awaited, death_subscriptions) = {
@@ -1108,7 +1090,7 @@ impl ServiceManager {
                     dump_priority: service.dump_priority,
                     has_clients: service.has_clients,
                     guarantee_client: service.guarantee_client,
-                    is_accessor: config.declarations.accessor_for(name).is_some(),
+                    is_accessor: accessors.contains(name.as_str()),
                     registration_callbacks: count(&inner.name_to_registration_callbacks, name),
                     client_callbacks: count(&inner.name_to_client_callbacks, name),
                     age: service.registered_at.elapsed(),
@@ -1199,11 +1181,7 @@ impl Interface for ServiceManager {
         if !self.allows_in(&config, caller.as_ref(), Permission::List, "") {
             let unmapped = unmapped_caller(caller.as_ref());
             let who = denied_to(&ctx, unmapped);
-            let why = if unmapped {
-                "rsb_hub refused"
-            } else {
-                "policy denied"
-            };
+            let why = refused_by(unmapped);
             log::warn!("{why} dump (list) for {who}");
             // Also to the fd: its only channel, else a denial looks like an empty registry.
             let text = if unmapped {
@@ -1239,13 +1217,18 @@ const REFUSED_NAMES_PER_UID: usize = 8;
 /// What an argument that is no service name is filed under, so it cannot size a row.
 const NOT_A_NAME: &str = "(not a service name)";
 
-/// `checkServiceAccess`'s question for a log line: no argument's text unless it parsed.
-fn access_question(uid: u32, name: &str, permission: &str) -> String {
-    let name = if config::is_valid_service_name(name) {
+/// `name` when it is a service name, else [`NOT_A_NAME`]: no caller's text in a log or a key.
+fn name_or_placeholder(name: &str) -> &str {
+    if config::is_valid_service_name(name) {
         name
     } else {
         NOT_A_NAME
-    };
+    }
+}
+
+/// `checkServiceAccess`'s question for a log line: no argument's text unless it parsed.
+fn access_question(uid: u32, name: &str, permission: &str) -> String {
+    let name = name_or_placeholder(name);
     match permission.parse::<Permission>() {
         Ok(permission) => format!("{permission} on {name:?} for uid={uid}"),
         Err(_) => format!("(not a permission) on {name:?} for uid={uid}"),
@@ -1264,11 +1247,7 @@ impl RefusedLookups {
     /// Counts one; `Some(n)` when a line is due, `n` the lookups of this row that wrote none.
     fn note(&mut self, uid: u32, name: &str, now: std::time::Instant) -> Option<u64> {
         self.total = self.total.saturating_add(1);
-        let name = if config::is_valid_service_name(name) {
-            name
-        } else {
-            NOT_A_NAME
-        };
+        let name = name_or_placeholder(name);
         let recent = |at: std::time::Instant| now.saturating_duration_since(at) < REFUSED_LOG_EVERY;
         if let Some((at, unlogged)) = self.rows.get_mut(&(uid, name.to_owned())) {
             if recent(*at) {
@@ -1341,16 +1320,7 @@ impl IServiceManager for ServiceManager {
             self.note_refused_lookup(name);
             return Ok(None);
         }
-        let order = lock_recover(&self.fire_order);
-        let mut pending = Vec::new();
-        let result = {
-            let mut inner = lock_recover(&self.inner);
-            inner
-                .try_get_binder(name, &mut pending)?
-                .map(|found| found.binder)
-        };
-        fire_pending(pending);
-        drop(order);
+        let result = self.lookup(name).map(|found| found.binder);
         if result.is_none() {
             self.try_start_service_in(&config, name);
         }
@@ -1467,8 +1437,8 @@ impl IServiceManager for ServiceManager {
                     }
                 }
             } else {
-                inner.add_service(
-                    name,
+                inner.name_to_service.insert(
+                    name.to_owned(),
                     Service {
                         binder: service.clone(),
                         dump_priority: dumpPriority,
@@ -1477,7 +1447,7 @@ impl IServiceManager for ServiceManager {
                         context: caller,
                         registered_at: std::time::Instant::now(),
                     },
-                )?;
+                );
             }
 
             if inner.name_to_registration_callbacks.contains_key(name) {
@@ -1490,7 +1460,7 @@ impl IServiceManager for ServiceManager {
                     name,
                     false,
                     &mut client_pending,
-                )?;
+                );
 
                 if let Some(service) = inner.name_to_service.get_mut(name) {
                     service.guarantee_client = true;
@@ -1525,16 +1495,7 @@ impl IServiceManager for ServiceManager {
             self.note_refused_lookup(name);
             return Ok(None);
         }
-        let _order = lock_recover(&self.fire_order);
-        let mut pending = Vec::new();
-        let result = {
-            let mut inner = lock_recover(&self.inner);
-            inner
-                .try_get_binder(name, &mut pending)?
-                .map(|found| found.binder)
-        };
-        fire_pending(pending);
-        Ok(result)
+        Ok(self.lookup(name).map(|found| found.binder))
     }
 
     /// `list`, then `find` per name, as AOSP's `getUpdatableNames` filters.
@@ -1673,11 +1634,7 @@ impl IServiceManager for ServiceManager {
         if allowed.is_empty() && declared != 0 {
             let ctx = rsbinder::CallingContext::current();
             let unmapped = unmapped_caller(caller.as_ref());
-            let why = if unmapped {
-                "rsb_hub refused"
-            } else {
-                "policy denied"
-            };
+            let why = refused_by(unmapped);
             let msg = format!(
                 "{why} find on every instance of {arg_iface:?} for {}",
                 denied_to(&ctx, unmapped)
@@ -1798,7 +1755,7 @@ impl IServiceManager for ServiceManager {
                 name,
                 false,
                 &mut pending,
-            )?;
+            );
 
             Ok(())
         })();
@@ -1857,15 +1814,12 @@ impl IServiceManager for ServiceManager {
                 return Err((ExceptionCode::IllegalState, msg.as_str()).into());
             }
 
-            // true = has clients; `Err` counts as true, as AOSP's `count == -1`.
-            let has_clients = inner
-                .handle_service_client_callback(
-                    Inner::KNOWN_CLIENTS_ON_DEMAND,
-                    name,
-                    false,
-                    &mut pending,
-                )
-                .unwrap_or(true);
+            let has_clients = inner.handle_service_client_callback(
+                Inner::KNOWN_CLIENTS_ON_DEMAND,
+                name,
+                false,
+                &mut pending,
+            );
             if has_clients {
                 let msg = format!("{context:?} Tried to unregister {name}, but there are clients.");
                 log::warn!("{}", msg);
@@ -2019,6 +1973,15 @@ fn fail(message: std::fmt::Arguments<'_>) -> ! {
 /// A caller no policy can grant (`config::is_unmapped`): its denial does not say "policy denied".
 fn unmapped_caller(caller: Option<&rsbinder::Caller>) -> bool {
     caller.is_some_and(config::is_unmapped)
+}
+
+/// Who a denial message names as refusing: the policy, or the hub for an `unmapped` caller.
+fn refused_by(unmapped: bool) -> &'static str {
+    if unmapped {
+        "rsb_hub refused"
+    } else {
+        "policy denied"
+    }
 }
 
 /// `uid=N (pid=P)` for a denial message, and the reason when the caller is `unmapped`.
@@ -3716,8 +3679,8 @@ mod tests {
                 registered_at: std::time::Instant::now(),
             };
             lock_recover(&manager.inner)
-                .add_service(name, service)
-                .expect("add");
+                .name_to_service
+                .insert(name.to_owned(), service);
         }
         let caller = kernel_caller(1000);
         let hidden = |filter: &[&str]| {

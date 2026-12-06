@@ -316,16 +316,19 @@ impl Policy {
         uid: u32,
         gids: &BTreeSet<u32>,
     ) -> bool {
+        self.governing(permission, name, uid)
+            .is_some_and(|subjects| subjects.allows_parts(uid, gids))
+    }
+
+    /// The set that decides for `uid`; `None` when no rule covers `name` or it is not `uid`'s.
+    fn governing(&self, permission: Permission, name: &str, uid: u32) -> Option<&Subjects> {
         if permission == Permission::List {
-            return self.list.allows_parts(uid, gids);
+            return Some(&self.list);
         }
-        match self.rules.iter().find(|rule| rule.pattern.matches(name)) {
-            Some(rule) => {
-                rule.pattern.is_callers(name, uid)
-                    && rule.subjects_for(permission).allows_parts(uid, gids)
-            }
-            None => false,
-        }
+        let rule = self.rules.iter().find(|rule| rule.pattern.matches(name))?;
+        rule.pattern
+            .is_callers(name, uid)
+            .then(|| rule.subjects_for(permission))
     }
 
     /// Could a larger group set change the answer to
@@ -338,15 +341,10 @@ impl Policy {
     /// name that is not `uid`'s ([`NamePattern::is_callers`]). `Enforcer` uses
     /// this to decide whether a deny is worth a fresh name-service read.
     pub fn group_could_grant(&self, permission: Permission, name: &str, uid: u32) -> bool {
-        let subjects = if permission == Permission::List {
-            &self.list
-        } else {
-            match self.rules.iter().find(|rule| rule.pattern.matches(name)) {
-                Some(rule) if rule.pattern.is_callers(name, uid) => rule.subjects_for(permission),
-                _ => return false,
-            }
-        };
-        matches!(subjects, Subjects::Set { gids, .. } if !gids.is_empty())
+        matches!(
+            self.governing(permission, name, uid),
+            Some(Subjects::Set { gids, .. }) if !gids.is_empty()
+        )
     }
 }
 
@@ -425,38 +423,25 @@ impl TopicPolicy {
         uid: u32,
         gids: &BTreeSet<u32>,
     ) -> bool {
-        self.is_callers(permission, name, uid)
-            && self
-                .subjects_for(permission, name)
-                .is_some_and(|subjects| subjects.allows_parts(uid, gids))
-    }
-
-    /// The rule that governs `name`: the first whose pattern covers it.
-    fn rule_of(&self, name: &str) -> Option<&TopicRule> {
-        self.rules.iter().find(|rule| rule.pattern.matches(name))
-    }
-
-    /// Is `name` one its rule may grant to `uid`? `List` has no name, so always.
-    fn is_callers(&self, permission: TopicPermission, name: &str, uid: u32) -> bool {
-        permission == TopicPermission::List
-            || self
-                .rule_of(name)
-                .is_some_and(|rule| rule.pattern.is_callers(name, uid))
+        self.governing(permission, name, uid)
+            .is_some_and(|subjects| subjects.allows_parts(uid, gids))
     }
 
     /// Could a larger group set change the answer for a caller of `uid`? See
     /// [`Policy::group_could_grant`].
     pub fn group_could_grant(&self, permission: TopicPermission, name: &str, uid: u32) -> bool {
-        self.is_callers(permission, name, uid)
-            && matches!(
-                self.subjects_for(permission, name),
-                Some(Subjects::Set { gids, .. }) if !gids.is_empty()
-            )
+        matches!(
+            self.governing(permission, name, uid),
+            Some(Subjects::Set { gids, .. }) if !gids.is_empty()
+        )
     }
 
-    /// The set that governs `permission` on `name`; `None` when no rule covers it.
-    fn subjects_for(&self, permission: TopicPermission, name: &str) -> Option<&Subjects> {
-        let rule = || self.rule_of(name);
+    /// The set that decides for `uid`; `None` when no rule covers `name` or it is not `uid`'s.
+    fn governing(&self, permission: TopicPermission, name: &str, uid: u32) -> Option<&Subjects> {
+        let rule = || {
+            let rule = self.rules.iter().find(|rule| rule.pattern.matches(name))?;
+            rule.pattern.is_callers(name, uid).then_some(rule)
+        };
         match permission {
             TopicPermission::List => Some(&self.list),
             TopicPermission::Advertise => rule().map(|rule| &rule.advertise),
