@@ -43,6 +43,11 @@
 //! | Android | `0`, and `2000` (`AID_SHELL`), as the NDK and Java's `Binder` do |
 //! | elsewhere | `0`, and the effective uid of the service's process |
 //!
+//! Elsewhere than on Android, a command the service's own process runs on
+//! its own binder, from a thread that is not handling a transaction, is not
+//! checked: that caller's uid is the process's real uid, which differs from
+//! the effective one in a set-uid process.
+//!
 //! The handler narrows that further with
 //! [`ShellCommand::calling_uid`]; nothing widens it. Over RPC a transport
 //! that carries no uid (TCP, vsock, TLS) is refused, and so is a session
@@ -230,6 +235,12 @@ fn caller_allowed(uid: uid_t) -> bool {
     uid == 0 || uid == peer
 }
 
+/// A call this process makes on itself, outside any transaction; it carries the real uid.
+fn own_call() -> bool {
+    // Android keeps AOSP's rule, which checks `getCallingUid()` for a local call too.
+    cfg!(not(target_os = "android")) && !crate::thread_state::is_handling_transaction()
+}
+
 /// Sends the result exactly once: what `send` is given, or [`NO_RESULT`] when dropped unsent.
 struct ResultGuard {
     receiver: Option<SIBinder>,
@@ -289,7 +300,7 @@ pub(crate) fn dispatch(
 
     let uid = crate::thread_state::get_calling_uid();
     let pid = crate::thread_state::get_calling_pid();
-    if !caller_allowed(uid) {
+    if !own_call() && !caller_allowed(uid) {
         log::warn!("shell command from uid {uid} (pid {pid}) refused");
         return Err(StatusCode::PermissionDenied);
     }
@@ -308,8 +319,9 @@ pub(crate) fn dispatch(
         pid,
     };
     let outcome = handler(&cmd);
-    // Closed before the result is sent (module doc "Differences from AOSP").
+    // Both copies close before the result is sent (module doc "Differences from AOSP").
     drop(cmd);
+    reader.close_fds();
     match outcome {
         Ok(code) => result.send(code),
         Err(status) if has_receiver => result.send(status.into()),
@@ -469,7 +481,8 @@ impl OpenerState {
             return Err(OpenRefusal::NotRunning);
         }
         let uid = crate::thread_state::get_calling_uid();
-        if !opener_answers(self.any_uid, uid, rustix::process::geteuid().as_raw()) {
+        let own = rustix::process::geteuid().as_raw();
+        if !own_call() && !opener_answers(self.any_uid, uid, own) {
             return Err(OpenRefusal::OtherUid(uid));
         }
         let mut options = std::fs::OpenOptions::new();
@@ -895,7 +908,7 @@ mod tests {
         assert_eq!(transact(&binder, data), Err(StatusCode::BadValue));
     }
 
-    /// A refusal reaches the receiver when the parcel can be read as far as it.
+    /// The guard sends once: what `send` was given, or `-1` when dropped unsent.
     #[test]
     fn a_guard_dropped_unsent_sends_minus_one_once() {
         let (waiter, result) = receiver();
@@ -911,6 +924,57 @@ mod tests {
             receiver: Some(result),
         });
         assert_eq!(waiter.slot().code, Some(NO_RESULT));
+    }
+
+    /// Records, when the result arrives, whether the read end of the stdout pipe has hung up.
+    struct AtResult {
+        out: OwnedFd,
+        hung_up: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Interface for AtResult {}
+
+    impl IResultReceiver for AtResult {
+        fn r#send(&self, _code: i32) -> BinderResult<()> {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+            let mut fds = [PollFd::new(&self.out, PollFlags::IN)];
+            let now = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            poll(&mut fds, Some(&now)).unwrap();
+            *self.hung_up.lock().unwrap() = Some(fds[0].revents().contains(PollFlags::HUP));
+            Ok(())
+        }
+    }
+
+    /// The service holds no copy of a descriptor once the result is sent: the request's go too.
+    #[test]
+    #[serial_test::serial(binder)]
+    fn the_descriptors_are_closed_when_the_result_arrives() {
+        let binder = service(|_| Ok(0));
+        let mut pipes = Pipes::new(b"");
+        let hung_up = Arc::new(Mutex::new(None));
+        let at_result = AtResult {
+            out: pipes.stdout.0.try_clone().unwrap(),
+            hung_up: Arc::clone(&hung_up),
+        };
+        let result = BnResultReceiver::new_binder(at_result).as_binder();
+        let mut data = Parcel::new();
+        write_request(&mut data, pipes.io(), &[], None, Some(&result)).unwrap();
+        // Only the request's copies of the write ends are left.
+        pipes.stdout.1 = None;
+        pipes.stderr.1 = None;
+        transact(&binder, data).unwrap();
+        assert_eq!(*hung_up.lock().unwrap(), Some(true));
+    }
+
+    /// A thread outside any transaction calls as the process itself, which is not uid-checked.
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn a_call_outside_a_transaction_is_the_process_own() {
+        assert!(own_call());
     }
 
     /// AC-24.6: `argc` is a bound, not a count to allocate; a null string is empty.

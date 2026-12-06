@@ -2284,6 +2284,11 @@ impl Parcel {
         self.read_kernel_fd_with(crate::file_descriptor::dup_cloexec)?
     }
 
+    /// Close the fds this parcel owns, ahead of its drop; a later read of one is `BadType`.
+    pub(crate) fn close_fds(&mut self) {
+        self.kernel_fds.clear();
+    }
+
     /// The fd of this parcel's FD object at `at`: the table's entry, or a `from_ipc_parts` handle.
     fn kernel_fd_at(&self, at: u64) -> Result<BorrowedFd<'_>> {
         if let Ok(i) = self.kernel_fds.binary_search_by_key(&at, |&(off, _)| off) {
