@@ -453,6 +453,20 @@ impl Shared {
         self.inner.lock().expect("lock poisoned")
     }
 
+    /// Run `change` on the table under `inner`, with the links it makes and drops.
+    fn change<R>(
+        &self,
+        change: impl FnOnce(&mut Table<TopicKey, WatcherKey>, &mut ShellLinks<'_>) -> R,
+    ) -> R {
+        let mut inner = self.lock();
+        let Inner { table, linked, .. } = &mut *inner;
+        let mut links = ShellLinks {
+            linked,
+            this: &self.this,
+        };
+        change(table, &mut links)
+    }
+
     /// `fire_order` guards no data: a panic under it, as a judgement may, leaves nothing to repair.
     fn order(&self) -> MutexGuard<'_, ()> {
         self.fire_order
@@ -477,15 +491,10 @@ impl Shared {
         }
         let cross_uid = self.cross_uid.load(Ordering::Relaxed);
         let order = self.order();
-        let mut inner = self.lock();
-        let Inner { table, linked, .. } = &mut *inner;
-        let mut links = ShellLinks {
-            linked,
-            this: &self.this,
-        };
-        let key = TopicKey(topic.clone());
-        let notices = table.advertise(ids, name, key, cross_uid, Instant::now(), &mut links);
-        drop(inner);
+        let notices = self.change(|table, links| {
+            let key = TopicKey(topic.clone());
+            table.advertise(ids, name, key, cross_uid, Instant::now(), links)
+        });
         self.deliver(name, topic, notices.map_err(refused)?);
         drop(order);
         Ok(())
@@ -495,13 +504,7 @@ impl Shared {
         let Some((uid, _)) = kernel_ids(caller) else {
             return;
         };
-        let mut inner = self.lock();
-        let Inner { table, linked, .. } = &mut *inner;
-        let mut links = ShellLinks {
-            linked,
-            this: &self.this,
-        };
-        table.withdraw(uid, name, &TopicKey(topic.clone()), &mut links);
+        self.change(|table, links| table.withdraw(uid, name, &TopicKey(topic.clone()), links));
     }
 
     pub(crate) fn lookup_as(&self, caller: &Caller, name: &str) -> TopicRef {
@@ -556,13 +559,7 @@ impl Shared {
         key: &WatcherKey,
         caller: &Caller,
     ) -> Result<(Option<TopicKey>, u64), Refused> {
-        let mut inner = self.lock();
-        let Inner { table, linked, .. } = &mut *inner;
-        let mut links = ShellLinks {
-            linked,
-            this: &self.this,
-        };
-        table.watch(name, key.clone(), caller.clone(), &mut links)
+        self.change(|table, links| table.watch(name, key.clone(), caller.clone(), links))
     }
 
     pub(crate) fn unwatch_as(&self, name: &str, watcher: &Strong<dyn ITopicWatcher>) {
@@ -570,13 +567,7 @@ impl Shared {
     }
 
     fn unwatch_all(&self, name: &str, watchers: &[WatcherKey]) {
-        let mut inner = self.lock();
-        let Inner { table, linked, .. } = &mut *inner;
-        let mut links = ShellLinks {
-            linked,
-            this: &self.this,
-        };
-        table.unwatch(name, watchers, &mut links);
+        self.change(|table, links| table.unwatch(name, watchers, links));
     }
 
     pub(crate) fn list_as(&self, caller: &Caller, prefix: &str) -> BinderResult<Vec<TopicInfo>> {

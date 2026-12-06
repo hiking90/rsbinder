@@ -129,6 +129,11 @@ fn poll_all(waits: &[&mut dyn Wait], deadline: Option<Instant>) -> io::Result<bo
         .filter_map(|wait| wait.wait_fd())
         .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
         .collect();
+    poll_until(&mut fds, deadline)
+}
+
+/// `poll` `fds` until one is ready or `deadline` passes: `Ok(false)` when it passed first.
+pub(crate) fn poll_until(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> io::Result<bool> {
     loop {
         let timeout = match deadline {
             None => None,
@@ -140,7 +145,7 @@ fn poll_all(waits: &[&mut dyn Wait], deadline: Option<Instant>) -> io::Result<bo
                 Timespec::try_from(left.min(MAX_POLL)).ok()
             }
         };
-        match poll(&mut fds, timeout.as_ref()) {
+        match poll(fds, timeout.as_ref()) {
             // A timeout: the next turn finds the deadline passed, or polls for the rest.
             Ok(0) | Err(Errno::INTR) => {}
             Ok(_) => return Ok(true),

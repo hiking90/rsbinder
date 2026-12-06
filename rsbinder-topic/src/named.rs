@@ -1160,84 +1160,42 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
         drop(gone);
         RecvError::Disconnected(why)
     }
+}
 
+#[cfg(all(
+    test,
+    not(loom),
+    not(miri),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
+    any(
+        target_pointer_width = "64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        all(target_arch = "arm", target_has_atomic = "64")
+    )
+))]
+impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
     /// What ends the wait of the connection taken, as `registered` holds it, for a test.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn connection_wake(&self) -> Option<Interrupter> {
         self.named.lock().wake.clone()
     }
 
     /// Receives in a row of the connection's drain that did not move it, for a test.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn drain_stalls(&self) -> u32 {
         let drain = self.current.as_ref().and_then(|c| c.drain.as_ref());
         drain.map_or(0, |drain| drain.stalls)
     }
 
     /// The publishers remembered as connected to before, for a test.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn remembered(&self) -> usize {
         self.named.lock().joined.len()
     }
 
     /// What the death of the watch's host does, for a test whose resolver has no host process.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn resolver_dies(&self) {
         self.named.resolver_died();
     }
 
     /// The connection's position and the end of its drain, for a test.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn drain_position(&self) -> Option<(u64, u64)> {
         let connection = self.current.as_ref()?;
         let end = connection.drain.as_ref()?.end;
@@ -1245,34 +1203,12 @@ impl<T: Payload + 'static, M: Trust> NamedSubscriber<T, M> {
     }
 
     /// The waiting state of the connection taken, for a test that raises a bit on it.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn connection_local(&self) -> Option<Arc<crate::wait::Local<crate::wait::Parts>>> {
         let connection = self.current.as_ref()?;
         Some(connection.subscriber.local().clone())
     }
 
     /// The death recipient of the connection taken, for a test that runs it.
-    #[cfg(all(
-        test,
-        not(loom),
-        not(miri),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-        any(
-            target_pointer_width = "64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            all(target_arch = "arm", target_has_atomic = "64")
-        )
-    ))]
     pub(crate) fn connection_death(&self) -> Option<crate::wait::Died> {
         Some(self.current.as_ref()?.subscriber.death_notice())
     }
