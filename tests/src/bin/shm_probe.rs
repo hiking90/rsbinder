@@ -35,21 +35,11 @@ use rsbinder::shared_memory::{
     export_heap, BpMemory, IMemory, IMemoryHeap, MemoryBase, MemoryHeapBase,
 };
 use rsbinder::*;
+use tests::harness::{byte_at, checksum_step};
 
 const RUST_TAIL: &[u8; 16] = b"rust-large-tail\0";
 const TAIL_LEN: usize = 16;
 const CHUNK: usize = 1 << 20;
-
-fn byte_at(i: usize) -> u8 {
-    (i % 251) as u8
-}
-
-/// Same order-sensitive sum as the C++ half and `blob_probe`.
-fn checksum_step(acc: u32, off: usize, bytes: &[u8]) -> u32 {
-    bytes.iter().enumerate().fold(acc, |acc, (i, b)| {
-        acc.wrapping_add(((off + i) as u32) ^ (*b as u32))
-    })
-}
 
 fn serve(name: &str, len: usize) -> Result<()> {
     let server = rsbinder::serve(Uri::kernel())?;

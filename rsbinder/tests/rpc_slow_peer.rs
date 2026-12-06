@@ -52,9 +52,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rsbinder::rpc::rustls::{ClientConfig, ServerConfig};
 use rsbinder::rpc::transport::TcpDebugTransport;
 use rsbinder::rpc::{RpcClientConfig, RpcProxy, RpcServer, RpcServerHandle, RpcSession};
 use rsbinder::{
@@ -66,9 +64,7 @@ const DESC: &str = "rsbinder.test.ISlowPeer";
 const TX_ECHO: TransactionCode = FIRST_CALL_TRANSACTION;
 const TX_BIG: TransactionCode = FIRST_CALL_TRANSACTION + 1;
 
-const CA: &str = include_str!("tls_fixtures/ca.crt");
-const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
+mod tls_fixtures;
 
 /// The deadline every case arms.
 const D: Duration = Duration::from_secs(1);
@@ -103,32 +99,12 @@ impl Remotable for Svc {
     }
 }
 
-fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<std::result::Result<_, _>>()
-        .expect("parse certs")
-}
-
 fn server_config() -> Arc<ServerConfig> {
-    let key = PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("parse key");
-    Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs(SRV_CRT), key)
-            .expect("server config"),
-    )
+    tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY)
 }
 
 fn client_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for c in certs(CA) {
-        roots.add(c).expect("add ca");
-    }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    tls_fixtures::client_config_trusting(tls_fixtures::CA)
 }
 
 /// Named by a counter: the tests share `tag`s, and macOS `SystemTime` is µs.

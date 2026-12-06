@@ -242,6 +242,9 @@ use rsbinder::{
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
 
+#[cfg(feature = "rpc-tls")]
+mod tls_fixtures;
+
 const DESC: &str = "rsbinder.test.IEcho2";
 const TX_ECHO: TransactionCode = FIRST_CALL_TRANSACTION;
 const TX_BUMP: TransactionCode = FIRST_CALL_TRANSACTION + 1; // oneway
@@ -1381,40 +1384,10 @@ fn abstract_unix_socket_e2e() {
 fn tls_android13plus_nested_callback_e2e() {
     use std::net::TcpListener;
 
-    use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-    use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use rsbinder::rpc::transport::TlsTransport;
 
-    const CA: &str = include_str!("tls_fixtures/ca.crt");
-    const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-    const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-
-    fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-        CertificateDer::pem_slice_iter(pem.as_bytes())
-            .collect::<std::result::Result<_, _>>()
-            .expect("parse certs")
-    }
-    fn key(pem: &str) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::from_pem_slice(pem.as_bytes()).expect("parse key")
-    }
-    let srv_cfg = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs(SRV_CRT), key(SRV_KEY))
-            .expect("server config"),
-    );
-    let cli_cfg = {
-        let mut roots = RootCertStore::empty();
-        for c in certs(CA) {
-            roots.add(c).expect("add ca");
-        }
-        Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    };
+    let srv_cfg = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
+    let cli_cfg = tls_fixtures::client_config_trusting(tls_fixtures::CA);
 
     for (smax, cmax, expect) in [
         (0u32, 0u32, 0u32),
@@ -2570,22 +2543,11 @@ fn android13plus_attach_from_another_uid_is_refused() {
 #[cfg(feature = "rpc-tls")]
 #[test]
 fn r34_join_on_a_tls_server_is_refused() {
-    use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-    use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rsbinder::rpc::rustls::ServerConfig;
     use rsbinder::rpc::{CertId, PeerIdentity};
 
-    let certs = CertificateDer::pem_slice_iter(include_str!("tls_fixtures/srv.crt").as_bytes())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("parse certs");
-    let key = PrivateKeyDer::from_pem_slice(include_str!("tls_fixtures/srv.key").as_bytes())
-        .expect("parse key");
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("server config");
+    let config = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
     let path = tmp_sock("r34tls");
-    let server = RpcServer::setup_unix_server_tls(&path, Arc::new(config)).expect("bind");
+    let server = RpcServer::setup_unix_server_tls(&path, config).expect("bind");
     server.set_max_threads(3).expect("set_max_threads");
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))

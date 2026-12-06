@@ -28,9 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rsbinder::rpc::rustls::{ClientConfig, ServerConfig};
 use rsbinder::rpc::transport::TcpDebugTransport;
 use rsbinder::rpc::{
     PeerIdentity, RpcClientConfig, RpcError, RpcProxy, RpcServer, RpcServerHandle, RpcSession,
@@ -53,9 +51,7 @@ const TX_RELEASE_AND_WAIT: TransactionCode = FIRST_CALL_TRANSACTION + 4;
 /// Call the binder in the request, then answer how many children live.
 const TX_CALL_AND_COUNT: TransactionCode = FIRST_CALL_TRANSACTION + 5;
 
-const CA: &str = include_str!("tls_fixtures/ca.crt");
-const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
+mod tls_fixtures;
 
 fn call_binder(
     target: &SIBinder,
@@ -252,28 +248,11 @@ enum Link {
 }
 
 fn tls_server_config() -> Arc<ServerConfig> {
-    let certs = CertificateDer::pem_slice_iter(SRV_CRT.as_bytes())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("server certificate");
-    let key = PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("server key");
-    Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server config"),
-    )
+    tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY)
 }
 
 fn tls_client_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for ca in CertificateDer::pem_slice_iter(CA.as_bytes()) {
-        roots.add(ca.expect("CA")).expect("add CA");
-    }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    tls_fixtures::client_config_trusting(tls_fixtures::CA)
 }
 
 fn holding_pins(stream: TcpStream) -> Result<Box<dyn RpcTransport>> {

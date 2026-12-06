@@ -2602,8 +2602,7 @@ fn test_kernel_strong_ref_count_one_per_proxy_handle() {
     );
 }
 
-/// `ITestService` node registered for the reproducer alone. Must match `test_service.rs`.
-const CACHE_PIN_SERVICE_NAME: &str = "rsbinder.test.cache_pin";
+use crate::services::{CACHE_PIN_SERVICE_NAME, SHM_PATTERN, SHM_SERVICE_NAME};
 
 /// Per round, one thread's last proxy or `WIBinder` drop races 15 threads' lookups (cases (a)/(b)).
 #[test]
@@ -3346,7 +3345,7 @@ fn test_shared_memory_window_over_kernel_binder() {
     use rsbinder::shared_memory::{BpMemory, IMemory, IMemoryHeap};
     init_test();
 
-    let binder = hub::try_get_service("rsbinder.test.shm")
+    let binder = hub::try_get_service(SHM_SERVICE_NAME)
         .expect("service manager")
         .expect("rsbinder.test.shm registered");
     let bp = BpMemory::new(binder);
@@ -3361,16 +3360,15 @@ fn test_shared_memory_window_over_kernel_binder() {
     assert_eq!(IMemory::memory(&bp).size(), page * 2);
 
     // Written by the server process through its own mapping.
-    let pattern = b"kernel-shm-from-server";
-    let mut buf = vec![0u8; pattern.len()];
+    let mut buf = vec![0u8; SHM_PATTERN.len()];
     bp.read_at(0, &mut buf).unwrap();
-    assert_eq!(&buf, pattern);
+    assert_eq!(buf, SHM_PATTERN);
 
     // Our write is visible through a second, independent mapping obtained
     // via a fresh proxy (new HEAP_ID round-trip, new fd, new mmap).
     bp.write_at(64, b"client-wrote").unwrap();
     let bp2 = BpMemory::new(
-        hub::try_get_service("rsbinder.test.shm")
+        hub::try_get_service(SHM_SERVICE_NAME)
             .expect("service manager")
             .unwrap(),
     );
@@ -3398,7 +3396,7 @@ fn stage3_cpp_imemory_client_marker_visible() {
     use rsbinder::shared_memory::BpMemory;
     init_test();
     let bp = BpMemory::new(
-        hub::try_get_service("rsbinder.test.shm")
+        hub::try_get_service(SHM_SERVICE_NAME)
             .expect("service manager")
             .expect("rsbinder.test.shm"),
     );

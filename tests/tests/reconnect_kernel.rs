@@ -16,14 +16,14 @@
 
 #![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rsbinder::reconnect::Reconnecting;
 use rsbinder::*;
+use tests::harness::spawn_reconnect_service;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -53,17 +53,7 @@ fn service_bin() -> std::ffi::OsString {
 struct Service(Child);
 impl Service {
     fn start(name: &str, tag: &str) -> Self {
-        let mut child = Command::new(service_bin())
-            .args([name, tag])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn reconnect_service");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("read ready");
-        assert_eq!(line.trim(), "ready");
-        Service(child)
+        Service(spawn_reconnect_service(service_bin(), &[name, tag]))
     }
 }
 impl Drop for Service {
@@ -73,15 +63,8 @@ impl Drop for Service {
     }
 }
 
-fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    f()
+fn eventually(f: impl FnMut() -> bool) -> bool {
+    tests::harness::eventually(Duration::from_secs(10), f)
 }
 
 fn kernel(name: &str) -> Uri {

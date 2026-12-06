@@ -77,8 +77,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rsbinder::entry::{WireProfile, WireVersion};
-use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rsbinder::rpc::transport::TlsTransport;
 use rsbinder::rpc::{AddressSpace, PeerIdentity, RpcError, RpcSession, RpcTransport};
@@ -87,43 +85,13 @@ use rsbinder::{
     StatusCode, TransactionCode, Uri, FIRST_CALL_TRANSACTION,
 };
 
+mod tls_fixtures;
+use tls_fixtures::{
+    certs, client_config_trusting, key, server_config, CA, ROGUE_CRT, ROGUE_KEY, SRV_CRT, SRV_KEY,
+};
+
 const DESC: &str = "rsbinder.test.IPing";
 const TX_PING: TransactionCode = FIRST_CALL_TRANSACTION;
-
-const CA: &str = include_str!("tls_fixtures/ca.crt");
-const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-const ROGUE_CRT: &str = include_str!("tls_fixtures/rogue.crt");
-const ROGUE_KEY: &str = include_str!("tls_fixtures/rogue.key");
-
-fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<std::result::Result<_, _>>()
-        .expect("parse certs")
-}
-fn key(pem: &str) -> PrivateKeyDer<'static> {
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).expect("parse key")
-}
-
-fn server_config(cert_pem: &str, key_pem: &str) -> Arc<ServerConfig> {
-    Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs(cert_pem), key(key_pem))
-            .expect("server config"),
-    )
-}
-fn client_config_trusting(ca_pem: &str) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for c in certs(ca_pem) {
-        roots.add(c).expect("add ca");
-    }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
-}
 
 // ---- minimal echo fixture (server stub reused unmodified) ----------
 

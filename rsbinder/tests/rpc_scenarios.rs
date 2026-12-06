@@ -340,16 +340,6 @@ fn tmp_sock(tag: &str) -> std::path::PathBuf {
     p
 }
 
-fn wait_for_sock(path: &std::path::Path) {
-    for _ in 0..400 {
-        if path.exists() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("server socket {path:?} never appeared");
-}
-
 /// RAII teardown: stop, join, terminate and remove the socket on any drop path.
 struct ServeCleanup {
     bg: Option<RpcServerHandle>,
@@ -388,7 +378,6 @@ fn boot(tag: &str) -> Booted {
         bg: Some(bg),
         path: path.clone(),
     };
-    wait_for_sock(&path);
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     let proxy = ScenarioProxy(client.get_root().expect("get_root"));
     Booted {

@@ -9,25 +9,14 @@
 //! a `Tagged<Tag>` of its own whose parameter is a phantom.
 
 use rsbinder::fmq::{MQDescriptor, SynchronizedReadWrite};
-use rsbinder::{Interface, NativeHandle, Parcel, Parcelable};
+use rsbinder::{Interface, NativeHandle};
+use tests::harness::round_trip;
 
 include!(concat!(env!("OUT_DIR"), "/fmq_demo.rs"));
 
 use fmqdemo::IFmqDemo::{BnFmqDemo, IFmqDemo};
 use fmqdemo::QueueBundle::QueueBundle;
 use fmqdemo::Tagged::Tagged;
-
-fn round_trip<T>(value: &T) -> T
-where
-    T: Parcelable + Default,
-{
-    let mut parcel = Parcel::new();
-    value.write_to_parcel(&mut parcel).unwrap();
-    parcel.set_data_position(0);
-    let mut back = T::default();
-    back.read_from_parcel(&mut parcel).unwrap();
-    back
-}
 
 /// The phantom parameter is not written: two instantiations produce the same bytes.
 #[test]

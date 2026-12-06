@@ -69,6 +69,9 @@ use std::time::Duration;
 use rsbinder::rpc::transport::{MemTransport, UnixTransport};
 use rsbinder::rpc::{RpcError, RpcTransport};
 
+#[cfg(feature = "rpc-tls")]
+mod tls_fixtures;
+
 type Shared = Arc<dyn RpcTransport>;
 
 /// What a reader gets after a local shutdown when a frame was already queued locally.
@@ -578,21 +581,8 @@ mod tcp {
 #[cfg(feature = "rpc-tls")]
 mod tls {
     use super::*;
-    use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-    use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use rsbinder::rpc::transport::TlsTransport;
     use std::os::unix::net::UnixStream;
-
-    const CA: &str = include_str!("tls_fixtures/ca.crt");
-    const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-    const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-
-    fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-        CertificateDer::pem_slice_iter(pem.as_bytes())
-            .collect::<Result<_, _>>()
-            .expect("parse certs")
-    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
@@ -611,27 +601,11 @@ mod tls {
     /// TLS pair with both handshakes done, so no post-handshake write is pending at shutdown.
     fn tls_pair() -> (Shared, Shared) {
         let (s_srv, s_cli) = UnixStream::pair().expect("unix socketpair");
-        let srv_cfg = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    certs(SRV_CRT),
-                    PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("key"),
-                )
-                .expect("server config"),
-        );
+        let srv_cfg = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
         let server = std::thread::spawn(move || {
             TlsTransport::accept_stream(Box::new(s_srv), srv_cfg).expect("server handshake")
         });
-        let mut roots = RootCertStore::empty();
-        for c in certs(CA) {
-            roots.add(c).expect("add ca");
-        }
-        let cli_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let cli_cfg = tls_fixtures::client_config_trusting(tls_fixtures::CA);
         let client = TlsTransport::connect_stream(Box::new(s_cli), "localhost", cli_cfg)
             .expect("client handshake");
         let server = server.join().expect("server thread");

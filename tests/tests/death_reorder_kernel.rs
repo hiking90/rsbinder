@@ -22,13 +22,13 @@
 
 #![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rsbinder::*;
+use tests::harness::spawn_reconnect_service;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -44,17 +44,7 @@ fn service_bin() -> std::ffi::OsString {
 struct Service(Child);
 impl Service {
     fn start(name: &str) -> Self {
-        let mut child = Command::new(service_bin())
-            .args([name, "death"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn reconnect_service");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("read ready");
-        assert_eq!(line.trim(), "ready");
-        Service(child)
+        Service(spawn_reconnect_service(service_bin(), &[name, "death"]))
     }
 
     fn kill(&mut self) {

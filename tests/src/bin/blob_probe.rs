@@ -29,21 +29,10 @@
 //! can check it without shipping the bytes back.
 
 use rsbinder::*;
+use tests::harness::{checksum, pattern};
 
 const DESCRIPTOR: &str = "rsbinder.test.blob.IProbe";
 const GET: TransactionCode = FIRST_CALL_TRANSACTION;
-
-/// Same generator as the C++ half.
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
-}
-
-/// Cheap, order-sensitive check the C++ half computes the same way.
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().enumerate().fold(0u32, |acc, (i, b)| {
-        acc.wrapping_add((i as u32) ^ (*b as u32))
-    })
-}
 
 struct Probe;
 

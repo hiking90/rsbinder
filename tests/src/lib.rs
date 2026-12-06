@@ -3,6 +3,9 @@
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub mod fmq_peer;
+pub mod harness;
+pub mod mesh;
+pub mod services;
 mod test_accessor_rsb_hub;
 mod test_client;
 mod test_sm;

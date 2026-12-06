@@ -166,15 +166,6 @@ fn tmp_sock(tag: &str) -> std::path::PathBuf {
     ));
     p
 }
-fn wait_sock(p: &std::path::Path) {
-    for _ in 0..400 {
-        if p.exists() {
-            return;
-        }
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    panic!("socket never appeared");
-}
 
 /// Both peers opt in over UDS ⇒ fd passes both ways, valid + O_CLOEXEC at the receiver.
 #[test]
@@ -186,7 +177,6 @@ fn fd_roundtrip_when_both_opt_in_over_uds() {
         .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
         .expect("set_root");
     let bg = server.run_background().expect("run_background");
-    wait_sock(&path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     assert_eq!(
@@ -240,7 +230,6 @@ fn fd_rejected_without_mutual_opt_in() {
         .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
         .expect("set_root");
     let bg = server.run_background().expect("run_background");
-    wait_sock(&path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     assert_eq!(
@@ -271,7 +260,6 @@ fn fd_rejected_without_mutual_opt_in() {
         .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
         .expect("set_root");
     let bg = server.run_background().expect("run_background");
-    wait_sock(&path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     let root = client.get_root().unwrap();
@@ -322,7 +310,6 @@ fn a13_server_refuses_a_client_requesting_an_unsupported_fd_mode() {
         .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
         .expect("set_root");
     let bg = server.run_background().expect("run_background");
-    wait_sock(&path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).fd_mode(FdMode::Unix),
@@ -387,7 +374,6 @@ fn a_parcel_naming_an_fd_that_did_not_arrive_is_refused_before_the_handler() {
             .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
             .expect("set_root");
         let bg = server.run_background().expect("run_background");
-        wait_sock(&path);
 
         let client = RpcSession::setup_unix_client_android13plus_fd(&path, ver, FdMode::Unix)
             .expect("android-13+ fd connect");
@@ -426,7 +412,6 @@ fn fd_v1plus_aosp_roundtrip_both_directions() {
             .set_root(Interface::as_binder(&Binder::new(BnFd(Box::new(FdSvc)))))
             .expect("set_root");
         let bg = server.run_background().expect("run_background");
-        wait_sock(&path);
 
         // FD mode rides the connection header, not the R34 GET_FD_MODE special-transact.
         let client = RpcSession::setup_unix_client_android13plus_fd(&path, ver, FdMode::Unix)

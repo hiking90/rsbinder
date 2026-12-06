@@ -16,13 +16,13 @@
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rsbinder::reconnect::Reconnecting;
 use rsbinder::*;
+use tests::harness::spawn_reconnect_service;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -60,28 +60,14 @@ fn hub() -> Killed {
 }
 
 fn service(name: &str, tag: &str) -> Killed {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_reconnect_service"))
-        .args([name, tag])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn reconnect_service");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .expect("read ready");
-    assert_eq!(line.trim(), "ready");
-    Killed(child)
+    Killed(spawn_reconnect_service(
+        env!("CARGO_BIN_EXE_reconnect_service"),
+        &[name, tag],
+    ))
 }
 
-fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    f()
+fn eventually(f: impl FnMut() -> bool) -> bool {
+    tests::harness::eventually(Duration::from_secs(10), f)
 }
 
 #[test]

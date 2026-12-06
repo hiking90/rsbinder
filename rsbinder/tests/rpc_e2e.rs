@@ -44,6 +44,9 @@ use rsbinder::{
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
 
+#[cfg(feature = "rpc-tls")]
+mod tls_fixtures;
+
 // ---- interface definitions (hand-written minimal fixture) -----------
 
 const ISMOKE_DESC: &str = "rsbinder.test.ISmoke";
@@ -1297,47 +1300,17 @@ fn a_oneway_only_client_drains_past_the_hold_android13plus_tcp_debug() {
 #[cfg(feature = "rpc-tls")]
 mod tls_flood {
     use super::*;
-    use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-    use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use rsbinder::rpc::transport::TlsTransport;
-    use std::sync::Arc;
-
-    const CA: &str = include_str!("tls_fixtures/ca.crt");
-    const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-    const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-
-    fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-        CertificateDer::pem_slice_iter(pem.as_bytes())
-            .collect::<std::result::Result<_, _>>()
-            .expect("parse certs")
-    }
 
     /// TLS over a small-buffered unix socketpair, both handshakes done.
     fn small_tls_ends() -> Ends {
         let (s_srv, s_cli) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let (s_srv, s_cli) = (small_buffers(s_srv), small_buffers(s_cli));
-        let srv_cfg = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    certs(SRV_CRT),
-                    PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("key"),
-                )
-                .expect("server config"),
-        );
+        let srv_cfg = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
         let server = thread::spawn(move || {
             TlsTransport::accept_stream(Box::new(s_srv), srv_cfg).expect("server handshake")
         });
-        let mut roots = RootCertStore::empty();
-        for c in certs(CA) {
-            roots.add(c).expect("add ca");
-        }
-        let cli_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let cli_cfg = tls_fixtures::client_config_trusting(tls_fixtures::CA);
         let client = TlsTransport::connect_stream(Box::new(s_cli), "localhost", cli_cfg)
             .expect("client handshake");
         (

@@ -49,13 +49,15 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 #![allow(non_snake_case)]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(target_os = "android")]
+use std::process::Command;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use rsbinder::*;
+use tests::harness::spawn_reconnect_service;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -76,17 +78,7 @@ fn service_bin() -> std::ffi::OsString {
 struct Service(Child);
 impl Service {
     fn start(name: &str) -> Self {
-        let mut child = Command::new(service_bin())
-            .args([name, "freeze"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn reconnect_service");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("read ready");
-        assert_eq!(line.trim(), "ready");
-        Service(child)
+        Service(spawn_reconnect_service(service_bin(), &[name, "freeze"]))
     }
 
     fn pid(&self) -> i32 {

@@ -32,20 +32,10 @@
 use std::io::{Read, Write};
 
 use rsbinder::*;
+use tests::harness::{byte_at, checksum};
 
 const DESCRIPTOR: &str = "rsbinder.test.pipe.IProbe";
 const OPEN: TransactionCode = FIRST_CALL_TRANSACTION;
-
-fn byte_at(i: usize) -> u8 {
-    (i % 251) as u8
-}
-
-/// Same order-sensitive check the C++ half computes.
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().enumerate().fold(0u32, |acc, (i, b)| {
-        acc.wrapping_add((i as u32) ^ (*b as u32))
-    })
-}
 
 struct Probe;
 
