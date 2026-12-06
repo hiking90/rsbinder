@@ -177,6 +177,40 @@ listed=$(grep '^LIST ' "$OUT"); sorted=$(printf '%s\n' "$listed" | sort)
 [ "$listed" = "$sorted" ] && ok "L-1  listServices output is sorted" || bad "unsorted: $listed"
 
 ######################################################################
+# Plan 6-6: checkServiceAccess. The asker is this uid; the uid asked about is
+# an argument, so here the second uid of the policy is not a second process.
+note "6-6  rsb access: the asker's own permission, then the uid asked about"
+# A hub on a host with SELinux refuses an empty sidName; its value is not judged.
+SID_ARGS=
+[ -e /sys/fs/selinux/enforce ] && SID_ARGS="--sid u:r:any:s0"
+# shellcheck disable=SC2086
+ask_access() { run_svc access $SID_ARGS "$@"; }
+ask_access "$MY_UID" find ac61.allowed.svc
+want_rc 0 "a uid the rule names may find"; want_out ": allowed" "and the answer is printed"
+ask_access 0 find ac61.allowed.svc
+want_rc 1 "a uid the rule does not name may not (exit 1)"; want_out ": denied" "and the answer is printed"
+run_svc access --sid u:r:any:s0 --pid 99 "$MY_UID" find ac61.allowed.svc
+want_rc 0 "--sid and --pid do not change the answer"
+ask_access 4294967295 find ac61.allowed.svc
+want_rc 1 "the uid of an unmapped sender is denied"
+ask_access "$MY_UID" add ac61.hidden.svc
+want_rc 0 "add is judged apart from find"
+# This uid may add ac61.hidden.* and not find it: it may not ask about find.
+ask_access "$MY_UID" find ac61.hidden.svc
+want_rc 2 "an asker without the permission gets no answer (exit 2, not 1)"
+want_out "not allowed to delegate" "and is told the question was refused"
+ask_access 0 find ac61.denied.svc
+want_rc 2 "whatever the uid asked about"
+ask_access "$MY_UID" list ac61.no.rule.names.this
+want_rc 0 "list is the global gate, the name not judged"
+ask_access 0 list ac61.allowed.svc
+want_rc 1 "list for a uid the gate does not name"
+ask_access "$MY_UID" find ""
+want_rc 2 "an empty name is refused"; want_out "incomplete arguments" "as AOSP words it"
+ask_access "$MY_UID" read ac61.allowed.svc
+want_rc 2 "a permission that is not add, find or list is a usage error"
+
+######################################################################
 # Plan 6 H-1 / H-1b: the hub keeps one kernel death subscription per binder,
 # reference-counted by how many registry entries depend on it. Observable
 # from outside in exactly one way — one binder published under several names
