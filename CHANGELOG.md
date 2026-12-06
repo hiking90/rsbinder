@@ -52,7 +52,8 @@ peers; peers of either release still subscribe to each other.
 - An interface method named `shell_command` is refused by `rsbinder-aidl` and
   `#[rsbinder::interface]` ("collides with an item of the generated Rust
   trait"), as `dump` is: `Interface::shell_command` is new. AIDL's
-  `shellCommand` is unaffected.
+  `shellCommand` is unaffected. A method named `dump_fd` is refused the same
+  way, where its generated code failed to compile (E0034).
 - `SHELL_COMMAND_TRANSACTION` is answered, where it failed with
   `INVALID_OPERATION`: see "Shell commands" under Added for what a service
   without a handler now answers.
@@ -251,7 +252,8 @@ peers; peers of either release still subscribe to each other.
     terminal's stdin, stdout and stderr. It exits with the handler's status,
     0 to 254, and with 255 and a line on stderr for everything else: a
     service that is not registered, refused the caller, has no handler, died,
-    or returned a status outside that range.
+    or returned a status outside that range. A command line `rsb_service`
+    itself refuses exits 2, as for its other commands.
 - FreeBSD: shared memory heaps (`MemoryHeapBase`, `SharedMemory`, large
   blobs), FMQ, a stream's ring and topics, over the broker below (plan 22).
   `rsbinder_fmq::shm` makes memfds and waits on a shared word with

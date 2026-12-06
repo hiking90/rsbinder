@@ -257,12 +257,21 @@ against rsbinder, C++, NDK and Java services alike.
   service runs as. The handler can narrow that with
   `cmd.calling_uid()`. The handler runs with the service's privileges on
   arguments the caller chose, so treat them as input.
-- **Exit status.** `rsb_service cmd` exits with the handler's `Ok(code)` for
-  0 to 254. Everything else is 255 with a line on stderr saying which: the
-  name is not registered, the service refused the caller, it has no shell
-  command, it died, or it returned an error or a code outside that range.
-  This differs from the other commands' `1` and `2`, which a handler returns
-  itself.
+- **Exit status.** Once `rsb_service` has parsed `cmd` and `NAME`, it exits
+  with the handler's `Ok(code)` for 0 to 254. Everything else from there on is
+  255 with a line on stderr saying which: the name is not registered, the
+  service refused the caller, it has no shell command, it died, or it returned
+  an error or a code outside that range. This differs from the other commands'
+  `1` and `2`, which a handler returns itself. A command line `rsb_service`
+  itself refuses (no `NAME`, an unknown option before `cmd`) exits `2` with a
+  usage message, as for every other command, so that `2` is also what a
+  handler returning 2 exits with. After `cmd`, a word that is not an
+  option `cmd` takes is `NAME` even when it starts with `-`:
+  `rsb_service cmd --alow-open foo` looks up a service named `--alow-open`
+  and exits 255. It differs from AOSP `cmd` too, which exits
+  20 for a missing service and otherwise with the low 8 bits of the status or result (a result of 256
+  is 0 there): a script that branches on `adb shell cmd`'s status sees 255
+  for all of those here.
 - **Everything after `NAME` is the service's**, options of `rsb_service`
   included: `rsb_service cmd foo --help` asks `foo` for help.
 - **The handler holds a binder thread** until it returns, and reads the

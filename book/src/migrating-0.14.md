@@ -43,7 +43,8 @@ The additions and fixes themselves are listed in
   by `#[rsbinder::interface]`: `Interface` now has an item of that name, and a
   second one on the interface's trait is ambiguous on `dyn IFoo` (E0034), as
   `dump` already was. Rename the method. AIDL's own spelling, `shellCommand`,
-  is another name and is unaffected.
+  is another name and is unaffected. A method named `dump_fd` is refused the
+  same way: in 0.13.0 its generated code did not compile, for the same E0034.
 - A service sent `SHELL_COMMAND_TRANSACTION` (`adb shell cmd <service>`)
   answers it. In 0.13.0 the transaction failed with `INVALID_OPERATION`, and
   `cmd` printed `Failure calling service`. Now the transaction succeeds, the
