@@ -342,10 +342,8 @@ impl<T: Payload + 'static> Publisher<T> {
     /// and go.
     pub fn subscriber_count(&self) -> usize {
         let mut state = self.shared.writer.lock();
-        let gone = state.links.prune();
-        let count = state.links.len();
-        self.shared.writer.unlock(state, gone);
-        count
+        state.prune();
+        state.links.len()
     }
 
     /// The subscriptions the topic holds now, after taking out those that ended, and the
@@ -962,7 +960,7 @@ impl<T: Payload + 'static> Accept for Shared<T> {
         let link = Arc::new(link);
 
         let mut state = self.writer.lock();
-        let gone = state.links.prune();
+        state.prune();
         let taken = if link.dead() {
             Err(StatusCode::DeadObject.into())
         } else if state.writer.ended() {
@@ -980,7 +978,7 @@ impl<T: Payload + 'static> Accept for Shared<T> {
             Ok((start, state.writer.next_index(), id))
         };
         // Unmapped and unlinked after the lock: `link` too, when it was refused.
-        self.writer.unlock(state, gone);
+        drop(state);
         drop(link);
         let (start, index, id) = taken?;
         Ok(TopicEndpoint {
