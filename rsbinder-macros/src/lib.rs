@@ -447,20 +447,7 @@ pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 fn expand(args: &Args, item: &ItemTrait) -> syn::Result<proc_macro2::TokenStream> {
     let rendered = render_source(args, item)?;
-
-    let file = syn::parse_file(&rendered).map_err(|e| {
-        syn::Error::new_spanned(
-            &item.ident,
-            format!("generated code did not parse ({e}); generated source follows:\n{rendered}"),
-        )
-    })?;
-    let mut items = file.items.into_iter();
-    let (Some(syn::Item::Mod(mut module)), None) = (items.next(), items.next()) else {
-        return Err(syn::Error::new_spanned(
-            &item.ident,
-            "generated code was not a single module (generator contract changed)",
-        ));
-    };
+    let mut module = parse_single_module(&rendered, &item.ident)?;
 
     // Renamed: a module named like the trait would shadow the trait's glob re-export.
     let raw_name = item.ident.to_string();
@@ -1026,6 +1013,44 @@ fn check_attrs(attrs: &[syn::Attribute], allowed: &[&str]) -> syn::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The one module a template renders; errors land on `at`, the item the user wrote.
+pub(crate) fn parse_single_module(rendered: &str, at: &syn::Ident) -> syn::Result<syn::ItemMod> {
+    let file = syn::parse_file(rendered).map_err(|e| {
+        syn::Error::new_spanned(
+            at,
+            format!("generated code did not parse ({e}); generated source follows:\n{rendered}"),
+        )
+    })?;
+    let mut items = file.items.into_iter();
+    let (Some(syn::Item::Mod(module)), None) = (items.next(), items.next()) else {
+        return Err(syn::Error::new_spanned(
+            at,
+            "generated code was not a single module (generator contract changed)",
+        ));
+    };
+    Ok(module)
+}
+
+/// Every identifier inside the item's `#[repr(..)]` attributes, in source order.
+pub(crate) fn repr_idents(attrs: &[syn::Attribute]) -> Vec<syn::Ident> {
+    let mut idents = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        // Token scan: `parse_nested_meta` chokes on `align(8)`'s list with `expected ,`.
+        let Ok(list) = attr.meta.require_list() else {
+            continue;
+        };
+        for token in list.tokens.clone() {
+            if let proc_macro2::TokenTree::Ident(ident) = token {
+                idents.push(ident);
+            }
+        }
+    }
+    idents
 }
 
 fn trim_comma(mut s: String) -> String {

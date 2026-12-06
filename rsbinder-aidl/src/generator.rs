@@ -1539,23 +1539,11 @@ fn make_fn_member(
         }
     }
 
-    let func_call_params = if func_call_params.chars().count() > 2 {
-        func_call_params
-            .chars()
-            .take(func_call_params.chars().count() - 2)
-            .collect::<String>()
-    } else {
-        func_call_params
-    };
-
-    let transaction_params = if transaction_params.chars().count() > 2 {
-        transaction_params
-            .chars()
-            .take(transaction_params.chars().count() - 2)
-            .collect::<String>()
-    } else {
-        transaction_params
-    };
+    for params in [&mut func_call_params, &mut transaction_params] {
+        if params.ends_with(", ") {
+            params.truncate(params.len() - 2);
+        }
+    }
 
     let generator =
         if parser::has_annotation(&method.annotation_list, parser::AnnotationType::IsNullable) {
@@ -1866,13 +1854,10 @@ impl Generator {
     ) -> Result<(), AidlError> {
         let mut names = std::collections::HashSet::new();
         for decl in decls {
-            let span = match decl {
-                parser::Declaration::Interface(d) => d.name_span,
-                parser::Declaration::Parcelable(d) => d.name_span,
-                parser::Declaration::Enum(d) => d.name_span,
-                parser::Declaration::Union(d) => d.name_span,
-                parser::Declaration::Variable(_) => continue,
-            };
+            if decl.is_variable().is_some() {
+                continue;
+            }
+            let span = decl.name_span();
             let name = decl.name();
             if Some(name) == owner {
                 return Err(Self::decl_error(
@@ -1893,18 +1878,11 @@ impl Generator {
 
     /// Diagnostic, with the current source context, for a declaration Rust cannot represent.
     fn decl_error(message: impl Into<String>, span: Option<(usize, usize)>) -> AidlError {
-        let (start, end) = span.unwrap_or((0, 0));
-        let source = parser::current_source_text();
-        let (start, end) = if source.is_empty() {
-            (start, end)
-        } else {
-            let start = start.min(source.len());
-            (start, end.clamp(start, source.len()))
-        };
+        let (src, span) = Self::diagnostic_at(span);
         SemanticError::InvalidOperation {
             message: message.into(),
-            src: NamedSource::new(parser::current_source_name(), source),
-            span: SourceSpan::new(start.into(), end - start),
+            src,
+            span,
         }
         .into()
     }
@@ -2186,13 +2164,10 @@ impl Generator {
             generated_types.push(format!("{}AsyncService", decl.name));
         }
         for member in &decl.members {
-            let span = match member {
-                parser::Declaration::Interface(d) => d.name_span,
-                parser::Declaration::Parcelable(d) => d.name_span,
-                parser::Declaration::Enum(d) => d.name_span,
-                parser::Declaration::Union(d) => d.name_span,
-                parser::Declaration::Variable(_) => continue,
-            };
+            if member.is_variable().is_some() {
+                continue;
+            }
+            let span = member.name_span();
             if generated_types.iter().any(|g| g == member.name()) {
                 return Err(Generator::decl_error(
                     format!(
@@ -2827,19 +2802,12 @@ pub mod {mod} {{
             ));
         }
         if let Some(clash) = declarations.iter().find(|d| d.name() == "Tag") {
-            let span = match clash {
-                parser::Declaration::Interface(d) => d.name_span,
-                parser::Declaration::Parcelable(d) => d.name_span,
-                parser::Declaration::Enum(d) => d.name_span,
-                parser::Declaration::Union(d) => d.name_span,
-                parser::Declaration::Variable(_) => decl.name_span,
-            };
             return Err(Self::decl_error(
                 format!(
                     "union '{}' has a duplicate nested type 'Tag' (the implicit union tag)",
                     decl.name
                 ),
-                span,
+                clash.name_span(),
             ));
         }
         Self::ensure_nested_names(Some(&decl.name), &declarations)?;

@@ -450,6 +450,15 @@ fn with_decl<R>(key: &Namespace, f: impl FnOnce(&Declaration) -> R) -> Option<R>
     DECLARATION_MAP.with(|map| map.borrow().get(key).map(f))
 }
 
+/// [`lookup_decl_from_name`] lending the declaration and its namespace; `f` must not re-enter.
+pub(crate) fn with_decl_named<R>(
+    name: &str,
+    f: impl FnOnce(&Declaration, &Namespace) -> R,
+) -> Option<R> {
+    let found = locate_decl(name, Namespace::AIDL)?;
+    with_decl(&found.key, |decl| f(decl, &found.ns))
+}
+
 fn locate_decl(name: &str, style: &str) -> Option<DeclLocation> {
     let namespace = Namespace::new(name, style);
     let key = bind_type_name(&namespace)?;
@@ -1374,6 +1383,16 @@ impl Declaration {
         }
     }
 
+    pub(crate) fn name_span(&self) -> Option<(usize, usize)> {
+        match self {
+            Declaration::Parcelable(decl) => decl.name_span,
+            Declaration::Interface(decl) => decl.name_span,
+            Declaration::Enum(decl) => decl.name_span,
+            Declaration::Union(decl) => decl.name_span,
+            Declaration::Variable(_) => None,
+        }
+    }
+
     /// Records the `@deprecated` note resolved from the declaration's leading
     /// javadoc. Set by the parse sites, which are the only place the
     /// declaration's own start offset is still in hand.
@@ -2172,18 +2191,7 @@ fn parse_const_expr(pair: pest::iterators::Pair<Rule>) -> Result<ConstExpr, Aidl
             for pair in pair.into_inner() {
                 match pair.as_rule() {
                     Rule::const_expr => {
-                        // An empty `{}` has no inner pair: diagnose, don't `unwrap()`.
-                        let span = pair.as_span();
-                        match pair.into_inner().next() {
-                            Some(inner) => value_list.push(parse_const_expr(inner)?),
-                            None => {
-                                return Err(make_parse_error(
-                                    "empty `{}` is not a valid constant expression",
-                                    span.start(),
-                                    span.end(),
-                                ))
-                            }
-                        }
+                        value_list.push(parse_const_expr_body(pair, "constant expression")?)
                     }
                     _ => unreachable!("Unexpected rule in Rule::constant_value_list: {}", pair),
                 }
@@ -2238,6 +2246,22 @@ fn parse_const_expr(pair: pest::iterators::Pair<Rule>) -> Result<ConstExpr, Aidl
     }
 }
 
+/// The expression inside a `const_expr` pair; an empty `{}` has none and is not a valid `role`.
+fn parse_const_expr_body(
+    pair: pest::iterators::Pair<Rule>,
+    role: &str,
+) -> Result<ConstExpr, AidlError> {
+    let span = pair.as_span();
+    match pair.into_inner().next() {
+        Some(inner) => parse_const_expr(inner),
+        None => Err(make_parse_error(
+            format!("empty `{{}}` is not a valid {role}"),
+            span.start(),
+            span.end(),
+        )),
+    }
+}
+
 fn parse_parameter(pairs: pest::iterators::Pairs<Rule>) -> Result<Parameter, AidlError> {
     let mut parameter = Parameter {
         identifier: "".to_string(),
@@ -2250,17 +2274,7 @@ fn parse_parameter(pairs: pest::iterators::Pairs<Rule>) -> Result<Parameter, Aid
                 parameter.identifier = pair.as_str().into();
             }
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => parameter.const_expr = parse_const_expr(inner)?,
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid annotation parameter value",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                parameter.const_expr = parse_const_expr_body(pair, "annotation parameter value")?;
             }
             _ => unreachable!("Unexpected rule in parse_parameter(): {}", pair),
         }
@@ -2298,25 +2312,13 @@ fn parse_annotation(pairs: pest::iterators::Pairs<Rule>) -> Result<Annotation, A
             }
 
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => {
-                        let value = parse_const_expr(inner)?;
-                        // AOSP `aidl_language_y.yy`: `@A(expr)` is `@A(value = expr)`.
-                        annotation.parameter_list = vec![Parameter {
-                            identifier: "value".into(),
-                            const_expr: value.clone(),
-                        }];
-                        annotation.const_expr = Some(value);
-                    }
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid annotation argument",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                let value = parse_const_expr_body(pair, "annotation argument")?;
+                // AOSP `aidl_language_y.yy`: `@A(expr)` is `@A(value = expr)`.
+                annotation.parameter_list = vec![Parameter {
+                    identifier: "value".into(),
+                    const_expr: value.clone(),
+                }];
+                annotation.const_expr = Some(value);
             }
 
             Rule::parameter_list => {
@@ -2544,17 +2546,7 @@ fn parse_array_type(pairs: pest::iterators::Pairs<Rule>) -> Result<ArrayType, Ai
     for pair in pairs {
         match pair.as_rule() {
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => array_type.const_expr = Some(parse_const_expr(inner)?),
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid array dimension",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                array_type.const_expr = Some(parse_const_expr_body(pair, "array dimension")?);
             }
             _ => unreachable!("Unexpected rule in parse_array_type(): {}", pair),
         }
@@ -3047,17 +3039,7 @@ fn parse_enumerator(pairs: pest::iterators::Pairs<Rule>) -> Result<Enumerator, A
                 res.identifier = pair.as_str().into();
             }
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => res.const_expr = Some(parse_const_expr(inner)?),
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid enumerator value",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                res.const_expr = Some(parse_const_expr_body(pair, "enumerator value")?);
             }
             _ => unreachable!("Unexpected rule in parse_enumerator(): {}", pair),
         }

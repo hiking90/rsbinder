@@ -16,6 +16,8 @@ pub const VEC: &str = "::std::vec::Vec";
 pub const BOX: &str = "::std::boxed::Box";
 /// `String` as generated code names it; see [`OPTION`].
 pub const STRING: &str = "::std::string::String";
+// Absolute: `#[rsbinder::interface]` renders this under its parent's glob import.
+const DEFAULT_INIT: &str = "::core::default::Default::default()";
 
 /// Source and span for a type-level diagnostic; placeholder name without source context.
 fn diagnostic_source(span: Option<(usize, usize)>) -> (NamedSource<String>, SourceSpan) {
@@ -488,8 +490,9 @@ impl TypeGenerator {
             return false;
         }
         match &self.value_type {
-            ValueType::UserDefined(name) => lookup_decl_from_name(name, crate::Namespace::AIDL)
-                .is_some_and(|lookup| parser::is_vintf_scoped(&lookup.ns)),
+            // `is_vintf_scoped` reads the declaration map itself, so it runs on a copy of the ns.
+            ValueType::UserDefined(name) => parser::with_decl_named(name, |_, ns| ns.clone())
+                .is_some_and(|ns| parser::is_vintf_scoped(&ns)),
             _ => false,
         }
     }
@@ -600,11 +603,10 @@ impl TypeGenerator {
             | ValueType::Array(_)
             | ValueType::FileDescriptor
             | ValueType::IBinder => true,
+            // Unknown types are treated as nullable (non-primitive).
             ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => !matches!(lookup_decl.decl, Declaration::Enum(_)),
-                    None => true, // Unknown types are treated as nullable (non-primitive)
-                }
+                parser::with_decl_named(name, |decl, _| !matches!(decl, Declaration::Enum(_)))
+                    .unwrap_or(true)
             }
             _ => false,
         }
@@ -689,11 +691,10 @@ impl TypeGenerator {
     // AIDL Enum is a kind of primitive type.
     fn is_primitive(value_type: &ValueType) -> bool {
         match value_type {
+            // Unknown types are not primitive.
             ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => matches!(lookup_decl.decl, Declaration::Enum(_)),
-                    None => false, // Unknown types are not primitive
-                }
+                parser::with_decl_named(name, |decl, _| matches!(decl, Declaration::Enum(_)))
+                    .unwrap_or(false)
             }
             ValueType::Reference { .. } => true,
             _ => value_type.is_primitive(),
@@ -745,22 +746,18 @@ impl TypeGenerator {
             | ValueType::Int64(_)
             | ValueType::Float(_)
             | ValueType::Double(_) => true,
-            ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => match &lookup_decl.decl {
-                        Declaration::Enum(_) => true,
-                        // `@FixedSize` is not scoped: nested declarations do not inherit it.
-                        Declaration::Parcelable(decl) => {
-                            has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
-                        }
-                        Declaration::Union(decl) => {
-                            has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
-                        }
-                        _ => false,
-                    },
-                    None => false,
+            ValueType::UserDefined(name) => parser::with_decl_named(name, |decl, _| match decl {
+                Declaration::Enum(_) => true,
+                // `@FixedSize` is not scoped: nested declarations do not inherit it.
+                Declaration::Parcelable(decl) => {
+                    has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
                 }
-            }
+                Declaration::Union(decl) => {
+                    has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
+                }
+                _ => false,
+            })
+            .unwrap_or(false),
             _ => false,
         }
     }
@@ -864,45 +861,28 @@ impl TypeGenerator {
 
     // Check if this type can be initialized with Default::default().
     pub fn can_be_defaulted(value_type: &ValueType, is_struct: bool) -> bool {
-        if is_struct {
-            Self::is_primitive(value_type)
-                || match value_type {
-                    ValueType::String(_)
-                    | ValueType::Array(_)
-                    | ValueType::Map(_, _)
-                    | ValueType::Holder => true,
-                    ValueType::UserDefined(name) => {
-                        match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                            // `Strong<dyn IFoo>` has no Default: fields are `Option<Strong<_>>`.
-                            Some(lookup_decl) => {
-                                !matches!(lookup_decl.decl, Declaration::Interface(_))
-                            }
-                            None => true,
-                        }
+        Self::is_primitive(value_type)
+            || match value_type {
+                ValueType::String(_)
+                | ValueType::Array(_)
+                | ValueType::Map(_, _)
+                | ValueType::Holder => true,
+                ValueType::UserDefined(name) => parser::with_decl_named(name, |decl, _| {
+                    if is_struct {
+                        // `Strong<dyn IFoo>` has no Default: fields are `Option<Strong<_>>`.
+                        !matches!(decl, Declaration::Interface(_))
+                    } else {
+                        matches!(
+                            decl,
+                            Declaration::Enum(_)
+                                | Declaration::Parcelable(_)
+                                | Declaration::Union(_)
+                        )
                     }
-                    _ => false,
-                }
-        } else {
-            Self::is_primitive(value_type)
-                || match value_type {
-                    ValueType::String(_)
-                    | ValueType::Array(_)
-                    | ValueType::Map(_, _)
-                    | ValueType::Holder => true,
-                    ValueType::UserDefined(name) => {
-                        match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                            Some(lookup_decl) => matches!(
-                                lookup_decl.decl,
-                                Declaration::Enum(_)
-                                    | Declaration::Parcelable(_)
-                                    | Declaration::Union(_)
-                            ),
-                            None => false,
-                        }
-                    }
-                    _ => false,
-                }
-        }
+                })
+                .unwrap_or(is_struct),
+                _ => false,
+            }
     }
 
     pub fn nullable_at(
@@ -959,19 +939,22 @@ impl TypeGenerator {
                         .iter()
                         .any(|a| a.annotation == "@JavaOnlyImmutable")
                 };
-                let found = lookup_decl_from_name(name, crate::Namespace::AIDL)?;
-                match found.decl {
-                    Declaration::Parcelable(decl) if is_immutable(&decl.annotation_list) => {
-                        ("@JavaOnlyImmutable", IN)
-                    }
-                    Declaration::Union(decl) if is_immutable(&decl.annotation_list) => {
-                        ("@JavaOnlyImmutable", IN)
-                    }
-                    Declaration::Parcelable(_) | Declaration::Union(_) => ("parcelable/union", ALL),
-                    Declaration::Interface(_) => ("interface", IN),
-                    Declaration::Enum(_) => ("enum", IN),
-                    Declaration::Variable(_) => return None,
-                }
+                parser::with_decl_named(name, |decl, _| {
+                    Some(match decl {
+                        Declaration::Parcelable(decl) if is_immutable(&decl.annotation_list) => {
+                            ("@JavaOnlyImmutable", IN)
+                        }
+                        Declaration::Union(decl) if is_immutable(&decl.annotation_list) => {
+                            ("@JavaOnlyImmutable", IN)
+                        }
+                        Declaration::Parcelable(_) | Declaration::Union(_) => {
+                            ("parcelable/union", ALL)
+                        }
+                        Declaration::Interface(_) => ("interface", IN),
+                        Declaration::Enum(_) => ("enum", IN),
+                        Declaration::Variable(_) => return None,
+                    })
+                })??
             }
             _ => return None,
         })
@@ -1481,14 +1464,8 @@ impl TypeGenerator {
     pub fn transaction_decl(&self, reader: &str) -> String {
         self.check_identifier();
 
-        // Absolute: `#[rsbinder::interface]` renders this under its parent's glob import.
-        const OUT_DEFAULT: &str = "::core::default::Default::default()";
         let (mutable, init) = match self.direction {
-            Direction::Out => (
-                "mut ",
-                self.fixed_array_init(OUT_DEFAULT, "::core::array::from_fn")
-                    .unwrap_or_else(|| OUT_DEFAULT.to_owned()),
-            ),
+            Direction::Out => ("mut ", self.default_value()),
             Direction::Inout => ("mut ", format!("{reader}.read()?")),
             _ => ("", format!("{reader}.read()?")),
         };
@@ -1502,14 +1479,6 @@ impl TypeGenerator {
 
     /// `std::array::from_fn` init for a non-nullable array with a dim > 32 (no `Default` impl).
     fn fixed_array_default(&self) -> Option<String> {
-        self.fixed_array_init(
-            "::core::default::Default::default()",
-            "::core::array::from_fn",
-        )
-    }
-
-    /// `from_fn` once per dimension around `leaf`, spelled by the caller.
-    fn fixed_array_init(&self, leaf: &str, from_fn: &str) -> Option<String> {
         if self.is_nullable {
             return None;
         }
@@ -1517,16 +1486,16 @@ impl TypeGenerator {
         if !info.is_fixed() || info.sizes.iter().all(|&n| n <= 32) {
             return None;
         }
-        let mut init = leaf.to_string();
+        let mut init = DEFAULT_INIT.to_string();
         for _ in 0..info.sizes.len() {
-            init = format!("{from_fn}(|_| {init})");
+            init = format!("::core::array::from_fn(|_| {init})");
         }
         Some(init)
     }
 
     pub fn default_value(&self) -> String {
         self.fixed_array_default()
-            .unwrap_or_else(|| "::core::default::Default::default()".to_owned())
+            .unwrap_or_else(|| DEFAULT_INIT.to_owned())
     }
 
     fn enum_lookup(&self) -> Option<LookupDecl> {
