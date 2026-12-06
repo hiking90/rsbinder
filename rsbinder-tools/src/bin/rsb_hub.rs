@@ -1871,7 +1871,7 @@ fn context_manager_hint(errno: Option<i32>, binder_path: &str, device: &str, uid
         Some(libc::EBUSY) => format!(
             "A binder device has exactly one service manager, and one is running on\n\
              {binder_path}. Check with:\n    \
-             rsb_service --device {device} check manager\n\n\
+             rsb --device {device} check manager\n\n\
              To run a second, independent service manager, give it its own device:\n    \
              sudo rsb_device other --group binder --mode 0660 && rsb_hub --device other"
         ),
@@ -3256,10 +3256,7 @@ mod tests {
             busy.contains("one is running on\n/dev/binderfs/b"),
             "{busy}"
         );
-        assert!(
-            busy.contains("rsb_service --device b check manager"),
-            "{busy}"
-        );
+        assert!(busy.contains("rsb --device b check manager"), "{busy}");
 
         let perm = hint(Some(libc::EPERM));
         assert!(perm.contains("No service manager is running"), "{perm}");

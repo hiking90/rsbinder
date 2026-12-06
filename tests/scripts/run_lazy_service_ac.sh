@@ -10,7 +10,7 @@
 # Needs a Linux host with a working binder device and nothing else already
 # holding handle 0.
 #
-#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb_service
+#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb
 #   cargo build -p example-hello --bin hello_callback_demo --bin hello_client
 #   ./tests/scripts/run_lazy_service_ac.sh
 set -u
@@ -18,7 +18,7 @@ set -u
 cd "$(dirname "$0")/../.." || exit 1
 
 HUB=./target/debug/rsb_hub
-SVC=./target/debug/rsb_service
+SVC=./target/debug/rsb
 DEMO=./target/debug/hello_callback_demo
 CLIENT=./target/debug/hello_client
 # Not under /tmp: it is world-writable and rsb_hub refuses a configuration there.
@@ -73,7 +73,7 @@ name = "$SERVICE"
 add  = { uid = [$MY_UID] }
 find = { uid = [$MY_UID] }
 
-# rsb_service looks the hub up by name like any other client.
+# rsb looks the hub up by name like any other client.
 [[rule]]
 name = "manager"
 find = { uid = [$MY_UID] }
@@ -110,7 +110,7 @@ $SVC dump manager > "$OUT" 2>&1
 # callback but no registration — the opposite of what this gates.
 want_out "^  $SERVICE\$" "the service is registered"
 # The whole point of the flag: without it the hub cannot tell a lazy service
-# from an ordinary one, and `rsb_service dump` reports it as ordinary.
+# from an ordinary one, and `rsb dump` reports it as ordinary.
 if grep -A2 "^  $SERVICE\$" "$OUT" | grep -q 'lazy=yes'; then
     ok "registered with FLAG_IS_LAZY_SERVICE"
 else

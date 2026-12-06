@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shell command probe (plan 24): a service whose shell handler does what
-//! its first argument says, for `rsb_service cmd` and Android's `cmd` to
+//! its first argument says, for `rsb cmd` and Android's `cmd` to
 //! call from another process.
 //!
 //! ```text

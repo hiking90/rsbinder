@@ -1,7 +1,7 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rsb_service` — ask the running service manager what it knows.
+//! `rsb` — ask the running service manager what it knows.
 //!
 //! The Linux counterpart of Android's `service` and `dumpsys -l`: what is
 //! registered, who registered it, what is declared but not started, and
@@ -12,8 +12,12 @@
 //! outside its publisher: its status, the rate of its records, the records
 //! themselves (`rsbinder_tools::topic_cmd`).
 //!
+//! `rsb hub ARGS` and `rsb device ARGS` run this package's `rsb_hub` and
+//! `rsb_device` in place of this process, so one command name reaches all
+//! three; the two programs are installed under their own names as well.
+//!
 //! Every question goes over binder, as an ordinary client, so `rsb_hub`'s
-//! policy applies to `rsb_service` exactly as it does to anything else —
+//! policy applies to `rsb` exactly as it does to anything else —
 //! running it does not grant a view a normal caller would not have. Where
 //! the policy withholds an answer, the tool says so rather than reporting
 //! an empty result (see [`report`]); the one deliberate exception is
@@ -35,7 +39,7 @@ use rsbinder::{hub, ExceptionCode, ProcessState, SIBinder, Status, DEFAULT_BINDE
 mod exit {
     /// The question was answered, and the answer is yes.
     pub const OK: u8 = 0;
-    /// Answered no; `test`-style so `rsb_service check foo || start-foo` reads right.
+    /// Answered no; `test`-style so `rsb check foo || start-foo` reads right.
     pub const NO: u8 = 1;
     /// Unanswerable: no hub to ask, or its policy denied the request.
     pub const ERR: u8 = 2;
@@ -43,7 +47,7 @@ mod exit {
 
 /// rsb_hub's message says why and for which uid, which only it knows; the hint says where to grant.
 fn report(what: &str, status: &Status) -> ExitCode {
-    eprintln!("rsb_service: {what} failed: {status}");
+    eprintln!("rsb: {what} failed: {status}");
     if status.exception_code() == ExceptionCode::Security {
         eprintln!(
             "  If the hub's policy is the reason, grant it in the hub's \
@@ -202,7 +206,7 @@ fn cmd_topics(prefix: &str) -> ExitCode {
         Ok(resolver) => resolver,
         Err(status) => {
             eprintln!(
-                "rsb_service: no topic registry: {status} (rsb_hub serves one with its `topic` \
+                "rsb: no topic registry: {status} (rsb_hub serves one with its `topic` \
                  feature, to callers its policy lets find it)"
             );
             return ExitCode::from(exit::ERR);
@@ -264,7 +268,7 @@ fn read_dump(reader: std::os::fd::OwnedFd, deadline: std::time::Instant) -> (Vec
             Ok(0) | Err(rustix::io::Errno::INTR) => continue,
             Ok(_) => {}
             Err(e) => {
-                eprintln!("rsb_service: waiting for the dump failed: {e}");
+                eprintln!("rsb: waiting for the dump failed: {e}");
                 return (text, false);
             }
         }
@@ -273,7 +277,7 @@ fn read_dump(reader: std::os::fd::OwnedFd, deadline: std::time::Instant) -> (Vec
             Ok(n) => text.extend_from_slice(chunk.get(..n).unwrap_or_default()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                eprintln!("rsb_service: reading the dump failed: {e}");
+                eprintln!("rsb: reading the dump failed: {e}");
                 return (text, false);
             }
         }
@@ -283,19 +287,19 @@ fn read_dump(reader: std::os::fd::OwnedFd, deadline: std::time::Instant) -> (Vec
 /// `dumpsys <service>`: the service writes to a pipe only this process reads, as `dumpsys` has it.
 fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCode {
     let Some(binder) = hub::check_service(name) else {
-        eprintln!("rsb_service: {name}: not registered (or not visible to this caller)");
+        eprintln!("rsb: {name}: not registered (or not visible to this caller)");
         return ExitCode::from(exit::NO);
     };
     // A kernel proxy, or the RPC proxy of a service the hub reaches through an accessor.
     if binder.as_remote().is_none() {
-        // Only a binder local to this process lacks a proxy; `rsb_service` registers none.
-        eprintln!("rsb_service: {name}: not a remote binder, nothing to dump");
+        // Only a binder local to this process lacks a proxy; `rsb` registers none.
+        eprintln!("rsb: {name}: not a remote binder, nothing to dump");
         return ExitCode::from(exit::ERR);
     }
     let (reader, writer) = match rustix::pipe::pipe() {
         Ok(pipe) => pipe,
         Err(e) => {
-            eprintln!("rsb_service: cannot make the pipe the dump is read from: {e}");
+            eprintln!("rsb: cannot make the pipe the dump is read from: {e}");
             return ExitCode::from(exit::ERR);
         }
     };
@@ -304,7 +308,7 @@ fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCo
     let passed = args.to_vec();
     // A kernel binder call has no deadline: one to a stopped service waits for ever.
     let asking = std::thread::Builder::new()
-        .name("rsb_service-dump".into())
+        .name("rsb-dump".into())
         .spawn(move || {
             // The parcel closes `writer` as the call returns, so end-of-file is the service's.
             let reply = match binder.as_remote() {
@@ -314,7 +318,7 @@ fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCo
             let _ = sent.send(reply);
         });
     if asking.is_err() {
-        eprintln!("rsb_service: cannot start the thread that asks");
+        eprintln!("rsb: cannot start the thread that asks");
         return ExitCode::from(exit::ERR);
     }
     // Read whole before any goes to stdout: a pager the user has not paged would stall the service.
@@ -323,21 +327,21 @@ fn cmd_dump(name: &str, args: &[String], timeout: std::time::Duration) -> ExitCo
     let reply = ended.then(|| answered.recv_timeout(left).ok()).flatten();
     let mut stdout = std::io::stdout().lock();
     if let Err(e) = stdout.write_all(&text).and_then(|()| stdout.flush()) {
-        // `rsb_service dump NAME | head -1`: the reader has what it wanted.
+        // `rsb dump NAME | head -1`: the reader has what it wanted.
         if e.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("rsb_service: writing the dump to stdout failed: {e}");
+            eprintln!("rsb: writing the dump to stdout failed: {e}");
             return ExitCode::from(exit::ERR);
         }
     }
     match reply {
         // The asking thread may be left waiting; the process ends with it.
         None => {
-            eprintln!("rsb_service: dump of {name} timed out after {timeout:?}");
+            eprintln!("rsb: dump of {name} timed out after {timeout:?}");
             ExitCode::from(exit::ERR)
         }
         Some(Ok(())) => ExitCode::from(exit::OK),
         Some(Err(code)) => {
-            eprintln!("rsb_service: dump of {name} failed: {code:?}");
+            eprintln!("rsb: dump of {name} failed: {code:?}");
             if code == rsbinder::StatusCode::PermissionDenied {
                 eprintln!(
                     "  The service refused the dump. For rsb_hub itself this is the \
@@ -404,7 +408,7 @@ fn say(line: std::fmt::Arguments<'_>) {
 /// The one way out of a parsed `cmd`: the status is `code` whatever becomes of the line.
 fn cmd_end((code, said): (u8, Option<String>)) -> ! {
     if let Some(said) = said {
-        say(format_args!("rsb_service: {said}"));
+        say(format_args!("rsb: {said}"));
     }
     std::process::exit(i32::from(code))
 }
@@ -442,13 +446,11 @@ fn cmd_cmd(name: &str, args: &[String], allow_open: bool) -> (u8, Option<String>
     };
     let service = name.to_owned();
     let opener = opener.on_refusal(move |path, why| {
-        say(format_args!(
-            "rsb_service: {service} asked to open {path:?}: {why}"
-        ));
+        say(format_args!("rsb: {service} asked to open {path:?}: {why}"));
         if matches!(why, OpenRefusal::OtherUid(_)) {
             say(format_args!(
                 "  The file would be opened with this user's access. \
-                 `rsb_service cmd --allow-open` opens it."
+                 `rsb cmd --allow-open` opens it."
             ));
         }
     });
@@ -500,7 +502,7 @@ fn commands() -> clap::Command {
             .index(1)
     };
 
-    clap::Command::new("rsb_service")
+    clap::Command::new("rsb")
         .version(env!("CARGO_PKG_VERSION"))
         .author(env!("CARGO_PKG_AUTHORS"))
         .about("Inspect the services registered with the binder service manager")
@@ -612,7 +614,7 @@ fn commands() -> clap::Command {
                      not be run or did not end with such a status (the service is not \
                      registered, refused the caller, has no shell command, or died); stderr \
                      then says which. The other commands' 1 is not used here, and 2 only \
-                     for a command line rsb_service itself refuses (no NAME, an unknown \
+                     for a command line rsb itself refuses (no NAME, an unknown \
                      option before `cmd`), which a service returning 2 also exits with. \
                      After `cmd`, a word that is not an option `cmd` takes is NAME even \
                      when it starts with `-`, a mistyped option included.\n\n\
@@ -640,28 +642,36 @@ fn commands() -> clap::Command {
                         .allow_hyphen_values(true)
                         .help(
                             "The service, then its arguments. Everything after NAME is the \
-                             service's, options of rsb_service included",
+                             service's, options of rsb included",
                         ),
                 ),
         )
         .after_help(
             "Examples:\n    \
             What is registered right now?\n    \
-            $ rsb_service list\n\n    \
+            $ rsb list\n\n    \
             Who owns each of them?\n    \
-            $ rsb_service info\n\n    \
+            $ rsb info\n\n    \
             Is a service up yet? (exit status 0 = yes, 1 = no)\n    \
-            $ rsb_service check com.example.IFoo/default\n\n    \
+            $ rsb check com.example.IFoo/default\n\n    \
             Is it even installed? (`declared` answers before anything registers)\n    \
-            $ rsb_service declared com.example.IFoo/default\n    \
-            $ rsb_service instances com.example.IFoo\n\n    \
+            $ rsb declared com.example.IFoo/default\n    \
+            $ rsb instances com.example.IFoo\n\n    \
             What does rsb_hub itself see?\n    \
-            $ rsb_service dump manager\n    \
-            $ rsb_service dump manager com.example    # narrow it by substring\n\n    \
+            $ rsb dump manager\n    \
+            $ rsb dump manager com.example    # narrow it by substring\n\n    \
             Exit status: 0 the answer is yes, 1 the answer is no, 2 the question \n    \
             could not be answered (no service manager, or its policy denied it).\n    \
-            `cmd` exits with the service's own status instead: see `rsb_service cmd --help`.",
+            `cmd` exits with the service's own status instead: see `rsb cmd --help`.",
         )
+        .subcommand(other_program(
+            "hub",
+            "Run the service manager: `rsb hub ARGS` is `rsb_hub ARGS`",
+        ))
+        .subcommand(other_program(
+            "device",
+            "Create a binder device: `rsb device ARGS` is `rsb_device ARGS`",
+        ))
         // Also without the feature, hidden: a usage error would exit 2 with nothing said of why.
         .subcommand(
             list_command("topics")
@@ -710,6 +720,21 @@ fn commands() -> clap::Command {
                                 .help("The file to write"),
                         ),
                 )),
+        )
+}
+
+/// A word of `PROGRAMS`, for the list `--help` prints; `main` runs the program before clap parses.
+fn other_program(name: &'static str, about: &'static str) -> clap::Command {
+    clap::Command::new(name)
+        .about(about)
+        .disable_help_flag(true)
+        .arg(
+            clap::Arg::new("args")
+                .value_name("ARGS")
+                .num_args(0..)
+                .trailing_var_arg(true)
+                .allow_hyphen_values(true)
+                .help("Passed to the program as they are; `--help` prints its own"),
         )
 }
 
@@ -779,7 +804,7 @@ fn cmd_topic(command: &str, m: &clap::ArgMatches) -> ExitCode {
                 .get_one::<f64>("timeout")
                 .expect("timeout has a default value");
             let Ok(timeout) = std::time::Duration::try_from_secs_f64(secs) else {
-                eprintln!("rsb_service: --timeout {secs} is not a duration");
+                eprintln!("rsb: --timeout {secs} is not a duration");
                 return ExitCode::from(exit::ERR);
             };
             topic_cmd::stat(name, &source, timeout)
@@ -817,8 +842,50 @@ fn connect(matches: &clap::ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
+/// `rsb hub` and `rsb device`: the word, and the program of this package it stands for.
+const PROGRAMS: [(&str, &str); 2] = [("hub", "rsb_hub"), ("device", "rsb_device")];
+
+/// The program `rsb WORD ARGS...` runs, when WORD is the first argument.
+fn program_for(first: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    let word = first?.to_str()?;
+    PROGRAMS
+        .iter()
+        .find(|(name, _)| *name == word)
+        .map(|(_, program)| *program)
+}
+
+/// Where `program` is run from: beside this executable if it is there, else by `PATH`.
+fn program_path(program: &str, this: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    this.and_then(|exe| Some(exe.parent()?.join(program)))
+        .filter(|beside| beside.exists())
+        .unwrap_or_else(|| program.into())
+}
+
+/// Replaces this process with `program`: the pid, the signals and the exit status are its own.
+fn run_program(program: &str, args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    let path = program_path(program, std::env::current_exe().ok());
+    let error = std::process::Command::new(&path).args(args).exec();
+    eprintln!("rsb: cannot run {}: {error}", path.display());
+    ExitCode::from(exit::ERR)
+}
+
 fn main() -> ExitCode {
+    // Before clap: the words after `hub` or `device` are the other program's, `--help` included.
+    let mut args = std::env::args_os().skip(1);
+    if let Some(program) = program_for(args.next().as_deref()) {
+        return run_program(program, args);
+    }
+
     let matches = cli().get_matches();
+
+    if let Some(word) = matches
+        .subcommand_name()
+        .filter(|word| program_for(Some(word.as_ref())).is_some())
+    {
+        eprintln!("rsb: `{word}` comes first, its options after it: rsb {word} [OPTIONS]");
+        return ExitCode::from(exit::ERR);
+    }
 
     // A parsed `cmd` ends in `cmd_end` alone: 1 and 2 are the service's own status from here on.
     if let Some(("cmd", m)) = matches.subcommand() {
@@ -829,7 +896,7 @@ fn main() -> ExitCode {
 
     #[cfg(not(feature = "topic"))]
     if let Some(command @ ("topics" | "topic")) = matches.subcommand_name() {
-        eprintln!("rsb_service: built without the `topic` feature, so it has no `{command}`");
+        eprintln!("rsb: built without the `topic` feature, so it has no `{command}`");
         return ExitCode::from(exit::ERR);
     }
 
@@ -845,7 +912,7 @@ fn main() -> ExitCode {
     };
 
     if let Err(said) = connect(&matches) {
-        eprintln!("rsb_service: {said}");
+        eprintln!("rsb: {said}");
         return ExitCode::from(exit::ERR);
     }
 
@@ -877,7 +944,7 @@ fn main() -> ExitCode {
                 Some(priority) => cmd_list(priority),
                 None => {
                     eprintln!(
-                        "rsb_service: unknown priority class {spec:?} (expected one of: \
+                        "rsb: unknown priority class {spec:?} (expected one of: \
                          all, default, critical, high, normal, proto)"
                     );
                     ExitCode::from(exit::ERR)
@@ -891,7 +958,7 @@ fn main() -> ExitCode {
                 Some(secs) => match std::time::Duration::try_from_secs_f64(*secs) {
                     Ok(timeout) => Some(timeout),
                     Err(_) => {
-                        eprintln!("rsb_service: --timeout takes seconds, 0 or more; got {secs}");
+                        eprintln!("rsb: --timeout takes seconds, 0 or more; got {secs}");
                         return ExitCode::from(exit::ERR);
                     }
                 },
@@ -914,7 +981,7 @@ fn main() -> ExitCode {
             let timeout = match std::time::Duration::try_from_secs_f64(secs) {
                 Ok(timeout) if !timeout.is_zero() => timeout,
                 _ => {
-                    eprintln!("rsb_service: --timeout takes seconds, more than 0; got {secs}");
+                    eprintln!("rsb: --timeout takes seconds, more than 0; got {secs}");
                     return ExitCode::from(exit::ERR);
                 }
             };
@@ -949,21 +1016,21 @@ mod tests {
     /// `--timeout` is this command's wherever it stands; after `--` it is the service's.
     #[test]
     fn dump_keeps_its_timeout_apart_from_the_arguments_of_the_service() {
-        let (timeout, args) = dump_line(&["rsb_service", "dump", "--timeout", "3", "manager"]);
+        let (timeout, args) = dump_line(&["rsb", "dump", "--timeout", "3", "manager"]);
         assert_eq!((timeout, args.len()), (3.0, 0));
-        let (timeout, args) = dump_line(&["rsb_service", "dump", "manager", "--timeout", "3"]);
+        let (timeout, args) = dump_line(&["rsb", "dump", "manager", "--timeout", "3"]);
         assert_eq!((timeout, args.len()), (3.0, 0));
-        let line = ["rsb_service", "dump", "manager", "--", "--timeout", "3"];
+        let line = ["rsb", "dump", "manager", "--", "--timeout", "3"];
         let (timeout, args) = dump_line(&line);
         assert_eq!(
             (timeout, args),
             (10.0, vec!["--timeout".into(), "3".into()])
         );
-        let (timeout, args) = dump_line(&["rsb_service", "dump", "manager", "-a", "x"]);
+        let (timeout, args) = dump_line(&["rsb", "dump", "manager", "-a", "x"]);
         assert_eq!((timeout, args), (10.0, vec!["-a".into(), "x".into()]));
     }
 
-    /// Plan 24 AC-24.12: after NAME nothing is `rsb_service`'s, its own options included.
+    /// Plan 24 AC-24.12: after NAME nothing is `rsb`'s, its own options included.
     #[test]
     fn cmd_passes_everything_after_the_name_to_the_service() {
         let parse = |line: &[&str]| {
@@ -973,11 +1040,8 @@ mod tests {
             (m.get_flag("allow-open"), name, args)
         };
         let words = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            parse(&["rsb_service", "cmd", "svc"]),
-            (false, "svc".into(), vec![])
-        );
-        let line = ["rsb_service", "cmd", "--allow-open", "svc", "-a", "--", "x"];
+        assert_eq!(parse(&["rsb", "cmd", "svc"]), (false, "svc".into(), vec![]));
+        let line = ["rsb", "cmd", "--allow-open", "svc", "-a", "--", "x"];
         assert_eq!(
             parse(&line),
             (true, "svc".into(), words(&["-a", "--", "x"]))
@@ -990,9 +1054,9 @@ mod tests {
             "d",
             "--timeout=1",
         ];
-        let line = [&["rsb_service", "cmd", "svc"][..], &theirs[..]].concat();
+        let line = [&["rsb", "cmd", "svc"][..], &theirs[..]].concat();
         assert_eq!(parse(&line), (false, "svc".into(), words(&theirs)));
-        assert!(cli().try_get_matches_from(["rsb_service", "cmd"]).is_err());
+        assert!(cli().try_get_matches_from(["rsb", "cmd"]).is_err());
     }
 
     /// AOSP `cmd` passes an argument that is not UTF-8 on; so does this, converted.
@@ -1001,7 +1065,7 @@ mod tests {
     fn cmd_takes_an_argument_that_is_not_utf8() {
         use std::os::unix::ffi::OsStringExt;
 
-        let mut line: Vec<OsString> = ["rsb_service", "cmd", "svc"].map(Into::into).into();
+        let mut line: Vec<OsString> = ["rsb", "cmd", "svc"].map(Into::into).into();
         line.push(OsString::from_vec(vec![b'a', 0xff]));
         let matches = cli().try_get_matches_from(line).expect("parses");
         let (_, m) = matches.subcommand().expect("a subcommand");
@@ -1073,6 +1137,41 @@ mod tests {
         assert_eq!(dump_priority("nonsense"), None);
         // Case-sensitive, so a future flag cannot silently collide with `Default`.
         assert_eq!(dump_priority("All"), None);
+    }
+
+    #[test]
+    fn hub_and_device_name_the_other_programs_as_the_first_word_only() {
+        let first = |word: &str| program_for(Some(word.as_ref()));
+        assert_eq!(first("hub"), Some("rsb_hub"));
+        assert_eq!(first("device"), Some("rsb_device"));
+        assert_eq!(first("list"), None);
+        assert_eq!(first("--device"), None);
+        assert_eq!(program_for(None), None);
+        // Each word is in `--help`, and takes any words after it, options included.
+        for (word, _) in PROGRAMS {
+            let line = ["rsb", word, "--help", "-d", "x"];
+            let matches = cli().try_get_matches_from(line).expect("parses");
+            assert_eq!(matches.subcommand_name(), Some(word));
+        }
+    }
+
+    #[test]
+    fn a_program_runs_from_beside_this_one_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("rsb-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let this = dir.join("rsb");
+        assert_eq!(
+            program_path("rsb_hub", Some(this.clone())),
+            std::path::PathBuf::from("rsb_hub"),
+            "not beside: left to PATH"
+        );
+        std::fs::write(dir.join("rsb_hub"), b"").expect("write");
+        assert_eq!(program_path("rsb_hub", Some(this)), dir.join("rsb_hub"));
+        assert_eq!(
+            program_path("rsb_hub", None),
+            std::path::PathBuf::from("rsb_hub")
+        );
+        std::fs::remove_dir_all(&dir).expect("rmdir");
     }
 
     /// `--help` documents these values, so they are an interface.

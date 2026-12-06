@@ -30,7 +30,7 @@ all_stopped() {
 }
 
 # Without a binder device the hub serves on the broker's socket (rsbinder-tools feature
-# `broker`), the clients are built to reach it, and rsb_service is told to.
+# `broker`), the clients are built to reach it, and rsb is told to.
 if [ -e /dev/binderfs/binder ] || [ -e /dev/binder ]; then
     BROKER_FEATURE=
     HUB_SOCKET=()

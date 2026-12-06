@@ -7,13 +7,13 @@
 #
 #   ./tests/scripts/run_topic_registry_ac.sh
 #
-# It builds what it runs: `rsb_hub` and `rsb_service` with the `topic`
-# feature, copied to target/debug/rsb_hub_topic and rsb_service_topic, then
+# It builds what it runs: `rsb_hub` and `rsb` with the `topic`
+# feature, copied to target/debug/rsb_hub_topic and rsb_topic, then
 # both again without it, so target/debug/rsb_hub stays the hub every other
 # script runs (the feature is part of the artifact hash, so the dependencies
 # are built once); and `topic_probe`, the client. The copies go when it ends.
 # Without a binder device every build adds the `broker` feature, the hubs
-# serve on the socket and rsb_service is told to use it (tests/scripts/portable.sh).
+# serve on the socket and rsb is told to use it (tests/scripts/portable.sh).
 #
 # Runs as the invoking user. Allowed and refused are told apart by name, as
 # in run_hub_policy_ac.sh; the subject sets themselves are the unit tests'.
@@ -30,7 +30,7 @@ cd "$(dirname "$0")/../.." || exit 1
 
 HUB=./target/debug/rsb_hub
 HUB_TOPIC=./target/debug/rsb_hub_topic
-SVC_TOPIC=./target/debug/rsb_service_topic
+SVC_TOPIC=./target/debug/rsb_topic
 PROBE=./target/debug/topic_probe
 MY_UID=$(id -u)
 PASS=0; FAIL=0
@@ -50,13 +50,13 @@ fi
 PLAIN=0
 # Inode and ctime: cargo's uplift replaces the file, by a hard link or a copy, and so changes one.
 built() { file_id "target/debug/$1"; }
-PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb_service)
+PRE_HUB=$(built rsb_hub); PRE_SVC=$(built rsb)
 trap '[ "$PLAIN" -eq 1 ] || { [ "$(built rsb_hub)" = "$PRE_HUB" ] || rm -f target/debug/rsb_hub
-      [ "$(built rsb_service)" = "$PRE_SVC" ] || rm -f target/debug/rsb_service; }
+      [ "$(built rsb)" = "$PRE_SVC" ] || rm -f target/debug/rsb; }
       rm -f "$HUB_TOPIC" "$SVC_TOPIC"' EXIT
-cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb_service || exit 1
-cp -f target/debug/rsb_hub "$HUB_TOPIC" && cp -f target/debug/rsb_service "$SVC_TOPIC" || exit 1
-cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb_service || exit 1
+cargo build -q -p rsbinder-tools $(features topic) --bin rsb_hub --bin rsb || exit 1
+cp -f target/debug/rsb_hub "$HUB_TOPIC" && cp -f target/debug/rsb "$SVC_TOPIC" || exit 1
+cargo build -q -p rsbinder-tools $(features) --bin rsb_hub --bin rsb || exit 1
 PLAIN=1
 cargo build -q -p tests $(features) --bin topic_probe || exit 1
 SVC=("$SVC_TOPIC" "${SVC_SOCKET[@]}")
@@ -255,7 +255,7 @@ fi
 stop_probes; stop_hub
 
 ######################################################################
-note "AC-15.5.7/8  permissive-topic.toml, --allow-cross-uid-overwrite; rsb_service topics"
+note "AC-15.5.7/8  permissive-topic.toml, --allow-cross-uid-overwrite; rsb topics"
 config "$PERMISSIVE" "$PERMISSIVE_TOPIC"
 if start_hub "$HUB_TOPIC" --config "$CFG" --allow-cross-uid-overwrite; then
     probe "$WORK/a" addreserved publish:ls.b:v publish:ls.a:v publish:other.a:v say:done hold

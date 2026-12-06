@@ -22,7 +22,7 @@ The `rsbinder::bus` module and the `rsbinder-topic` crate are
 | Signal | An [event topic](./topics.md) |
 | `Properties.Get`, `PropertiesChanged` | A [state topic](./topics.md#getting-and-setting-a-value) beside a getter, or [a list and its changes](#a-list-and-its-changes) |
 | Session bus | `bus::session()` |
-| `busctl list`, `busctl monitor` (signals) | `rsb_service list`, [`rsb_service topic echo`](./topics.md#inspecting-a-topic) |
+| `busctl list`, `busctl monitor` (signals) | `rsb list`, [`rsb topic echo`](./topics.md#inspecting-a-topic) |
 
 ## The system bus and the session bus
 
@@ -45,7 +45,7 @@ pool.
 
 A session name is a name of the system's service manager with `user/<uid>/`
 in front: `example.topic.units` of uid 1000 is `user/1000/example.topic.units`,
-which is what `rsb_service` and the hub's log show, and what `Bus::name`
+which is what `rsb` and the hub's log show, and what `Bus::name`
 returns. The service manager's policy keeps each uid's names to that uid with
 one rule:
 
@@ -192,14 +192,14 @@ running.
 ## Looking at a running system
 
 ```bash
-$ rsb_service list                         # names with a service
-$ rsb_service wait user/1000/example.topic.units --timeout 30
-$ rsb_service dump user/1000/example.topic.units
-$ rsb_service topic echo NAME              # the records of a topic, as they are published
-$ rsb_service topic stat NAME              # its subscribers, their lag and losses
+$ rsb list                         # names with a service
+$ rsb wait user/1000/example.topic.units --timeout 30
+$ rsb dump user/1000/example.topic.units
+$ rsb topic echo NAME              # the records of a topic, as they are published
+$ rsb topic stat NAME              # its subscribers, their lag and losses
 ```
 
-`rsb_service topic` needs the `topic` feature of `rsbinder-tools`; it finds a
+`rsb topic` needs the `topic` feature of `rsbinder-tools`; it finds a
 topic in the hub's topic registry, or with `--service` under a service name.
 It prints a record's type name and bytes: it has no schema to decode them
 with.

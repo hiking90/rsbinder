@@ -23,6 +23,10 @@ The book's
 says what to change for each. The items marked **wire** change bytes between
 peers; peers of either release still subscribe to each other.
 
+- `rsbinder-tools`: the binary `rsb_service` is named `rsb`. It is a
+  command-line client of the service manager, not a service; its subcommands
+  and exit statuses are the same. Below, an item about something this
+  release removes names the tool as 0.13.0 did.
 - `try_get_interface_async`, `check_interface_async`,
   `wait_for_interface_async` and `get_interface_async` are `fn`s returning
   `impl Future + Send + 'static`. Called while handling a transaction, they
@@ -198,7 +202,7 @@ peers; peers of either release still subscribe to each other.
   by the subscriber with `InvalidOperation`. A 0.1.0 subscriber ignores the
   new fields and never calls the new methods: its drop is seen at the next
   publish, as before.
-- `rsb_service dump` passes the service a pipe of its own, as AOSP `dumpsys`
+- `rsb dump` passes the service a pipe of its own, as AOSP `dumpsys`
   does, and prints what it read once the service has closed it; the service
   wrote to a duplicate of the command's stdout. Output no longer appears
   while the dump is being written. A dump that has not ended after 10
@@ -229,6 +233,10 @@ peers; peers of either release still subscribe to each other.
 
 ### Added
 
+- `rsbinder-tools`: `rsb hub ARGS` and `rsb device ARGS` run `rsb_hub ARGS`
+  and `rsb_device ARGS`, replacing the `rsb` process with the program
+  installed beside it or found on `PATH`. The two programs keep their own
+  names as well.
 - Shell commands (plan 24): AOSP's `SHELL_COMMAND_TRANSACTION`, the
   transaction under `adb shell cmd <service> <args>`, on kernel binder, the
   broker and Unix RPC sessions that carry file descriptors.
@@ -248,11 +256,11 @@ peers; peers of either release still subscribe to each other.
     the service's death; `RemoteProxy::shell_command` is the transaction
     alone. `shell::FileOpener` opens the files a service asks for, for a
     service of the caller's own uid (`same_uid`) or of any (`any_uid`).
-  - `rsb_service cmd [--allow-open] NAME [ARGS]...` runs a command with the
+  - `rsb cmd [--allow-open] NAME [ARGS]...` runs a command with the
     terminal's stdin, stdout and stderr. It exits with the handler's status,
     0 to 254, and with 255 and a line on stderr for everything else: a
     service that is not registered, refused the caller, has no handler, died,
-    or returned a status outside that range. A command line `rsb_service`
+    or returned a status outside that range. A command line `rsb`
     itself refuses exits 2, as for its other commands.
 - FreeBSD: shared memory heaps (`MemoryHeapBase`, `SharedMemory`, large
   blobs), FMQ, a stream's ring and topics, over the broker below (plan 22).
@@ -288,7 +296,7 @@ peers; peers of either release still subscribe to each other.
     `--owner` and `--group` do for a device node (default `0600`).
     `--socket-threads N` spreads the reading and writing of the broker's
     sockets over N threads (default 1); what the broker decides stays behind
-    one lock. `rsb_service --socket[=PATH]` reaches it. One hub serves a
+    one lock. `rsb --socket[=PATH]` reaches it. One hub serves a
     path at a time: it holds a lock (`flock`) on `<path>.lock`, a file it
     creates beside the socket and leaves there, so a second hub fails with
     `AddrInUse` and the socket of a hub that ended, however it ended, is
@@ -370,7 +378,7 @@ peers; peers of either release still subscribe to each other.
     processes with their threads, handles, objects, the bytes each is
     receiving and what waits for it; the `stats` file of binderfs on this
     path. Only the context manager may read it, and
-    `rsb_service --socket dump manager` prints it after the hub's own
+    `rsb --socket dump manager` prints it after the hub's own
     dump. A text longer than one frame (4 MB) is cut at the end of a line,
     with a last line that says so.
   - The book has a chapter, *Without a Binder Driver (broker)*.
@@ -423,7 +431,7 @@ peers; peers of either release still subscribe to each other.
   later dumps off until it closes the fd. A dump refused with `WOULD_BLOCK`
   no longer makes its text, and its log line is written at most once a
   minute.
-- `rsb_service wait NAME [--timeout SECS] [--start]` returns once the name
+- `rsb wait NAME [--timeout SECS] [--start]` returns once the name
   is registered: exit 0, 1 when the timeout passes first, 2 when the hub
   denies `find` on the name or cannot be reached. `--start` looks up with
   `getService`, which starts a declared service.
@@ -475,7 +483,7 @@ peers; peers of either release still subscribe to each other.
   goes in the session's fd table, so the session must have negotiated
   `FileDescriptorTransportMode::Unix`; any other is `FdsNotAllowed` before
   anything is sent. `ProxyHandle::dump` keeps its signature and calls it.
-  `rsb_service dump` uses it, so a service the service manager hands out as
+  `rsb dump` uses it, so a service the service manager hands out as
   an RPC binder (an Android 16 accessor's) is sent the dump too; an
   accessor's session carries no fds, as in AOSP, and the tool says so.
 - `rsbinder-topic`: state topics. `Publisher::state()` makes a topic whose
@@ -515,7 +523,7 @@ peers; peers of either release still subscribe to each other.
   without mapping it.
 - `rsbinder-topic`: the `tracing` feature, events of each subscription's life
   under the target `rsbinder_topic`, none per record.
-- `rsbinder-tools`: `rsb_service topic list|stat|hz|echo|record` (feature
+- `rsbinder-tools`: `rsb topic list|stat|hz|echo|record` (feature
   `topic`), a topic's status, rate and records from outside its publisher;
   `topics` stays as `topic list`; the module `rsbinder_tools::topic_cmd`
   (feature `topic`) with the `record` file constants.

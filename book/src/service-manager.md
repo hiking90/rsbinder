@@ -132,19 +132,19 @@ means restarting them too.
 
 ### Inspecting a running HUB
 
-The `rsb_service` CLI, also from `rsbinder-tools`, is the Linux counterpart of
+The `rsb` CLI, also from `rsbinder-tools`, is the Linux counterpart of
 Android's `service` and `dumpsys -l`:
 
 ```bash
-$ rsb_service list                                  # what is registered
-$ rsb_service info                                  # ... and which pid owns each
-$ rsb_service check com.example.IFoo/default        # is it up yet?
-$ rsb_service wait com.example.IFoo/default --timeout 30   # hold a script until it is up
-$ rsb_service declared com.example.IFoo/default     # is it even configured?
-$ rsb_service instances com.example.IFoo            # every declared instance
-$ rsb_service connection com.example.IFoo/default   # declared ip:port, if any
-$ rsb_service dump manager                          # rsb_hub's own registry
-$ rsb_service cmd com.example.IFoo/default status   # a service's own command line
+$ rsb list                                  # what is registered
+$ rsb info                                  # ... and which pid owns each
+$ rsb check com.example.IFoo/default        # is it up yet?
+$ rsb wait com.example.IFoo/default --timeout 30   # hold a script until it is up
+$ rsb declared com.example.IFoo/default     # is it even configured?
+$ rsb instances com.example.IFoo            # every declared instance
+$ rsb connection com.example.IFoo/default   # declared ip:port, if any
+$ rsb dump manager                          # rsb_hub's own registry
+$ rsb cmd com.example.IFoo/default status   # a service's own command line
 ```
 
 `dump manager` is the one with no Android equivalent — AOSP's
@@ -187,11 +187,11 @@ left out and not counted.
 
 The last section is usually the one you came for: a name something is
 waiting on that nothing has registered. Arguments narrow the listing by
-substring (`rsb_service dump manager com.example`), and `dump` works on any
+substring (`rsb dump manager com.example`), and `dump` works on any
 service, not just the HUB — it sends `DUMP_TRANSACTION`, which for an
 rsbinder service lands in its `Interface::dump` implementation.
 
-The service writes to a pipe that only `rsb_service` reads, as with
+The service writes to a pipe that only `rsb` reads, as with
 `dumpsys`: the command reads until the service closes its end, then prints.
 Nothing appears before the dump has ended, and a pager on the command's
 stdout cannot hold the service's write. If the dump has not ended after 10
@@ -210,7 +210,7 @@ so does a hub that cannot be reached, or one that goes away during the wait.
 
 Exit status is the answer: `0` yes, `1` no, `2` the question could not be
 answered (no service manager, or its policy denied it), so
-`rsb_service check foo || start-foo` reads the way it looks. `rsb_service` is
+`rsb check foo || start-foo` reads the way it looks. `rsb` is
 an ordinary binder client, so the HUB's policy applies to it like anything
 else — `list` and `info` need `list`, and every name they report is
 filtered by `find`; `dump <name>` needs `find` on `<name>`, and for
@@ -222,7 +222,7 @@ caller that holds `list`.
 
 ### Shell commands
 
-`rsb_service cmd NAME ARGS...` is Android's `cmd`: it hands the service a
+`rsb cmd NAME ARGS...` is Android's `cmd`: it hands the service a
 command line and this terminal's stdin, stdout and stderr, the service
 interprets the arguments inside its own process, and its answer is the exit
 status. A service gets an operator's command line this way without a method
@@ -257,23 +257,23 @@ against rsbinder, C++, NDK and Java services alike.
   service runs as. The handler can narrow that with
   `cmd.calling_uid()`. The handler runs with the service's privileges on
   arguments the caller chose, so treat them as input.
-- **Exit status.** Once `rsb_service` has parsed `cmd` and `NAME`, it exits
+- **Exit status.** Once `rsb` has parsed `cmd` and `NAME`, it exits
   with the handler's `Ok(code)` for 0 to 254. Everything else from there on is
   255 with a line on stderr saying which: the name is not registered, the
   service refused the caller, it has no shell command, it died, or it returned
   an error or a code outside that range. This differs from the other commands'
-  `1` and `2`, which a handler returns itself. A command line `rsb_service`
+  `1` and `2`, which a handler returns itself. A command line `rsb`
   itself refuses (no `NAME`, an unknown option before `cmd`) exits `2` with a
   usage message, as for every other command, so that `2` is also what a
   handler returning 2 exits with. After `cmd`, a word that is not an
   option `cmd` takes is `NAME` even when it starts with `-`:
-  `rsb_service cmd --alow-open foo` looks up a service named `--alow-open`
+  `rsb cmd --alow-open foo` looks up a service named `--alow-open`
   and exits 255. It differs from AOSP `cmd` too, which exits
   20 for a missing service and otherwise with the low 8 bits of the status or result (a result of 256
   is 0 there): a script that branches on `adb shell cmd`'s status sees 255
   for all of those here.
-- **Everything after `NAME` is the service's**, options of `rsb_service`
-  included: `rsb_service cmd foo --help` asks `foo` for help.
+- **Everything after `NAME` is the service's**, options of `rsb`
+  included: `rsb cmd foo --help` asks `foo` for help.
 - **The handler holds a binder thread** until it returns, and reads the
   terminal directly, so a command may prompt. Leaving the caller with Ctrl-C
   does not stop the handler. There is no timeout: run the command under
@@ -281,7 +281,7 @@ against rsbinder, C++, NDK and Java services alike.
 - **Files.** A handler that takes a file name asks the caller to open it
   (`cmd.open_file(path, "r")`), so the path is the operator's, relative to
   the operator's directory, and opened with the operator's access.
-  `rsb_service cmd` does that for a service running as the same uid. For a
+  `rsb cmd` does that for a service running as the same uid. For a
   service of another uid it refuses and says so, since the service would be
   reading or truncating files with the caller's access (as root, any file);
   `--allow-open` before `NAME` permits it.
@@ -510,7 +510,7 @@ its message — that `rsb_hub` sends on a denial. The same pairing exists for
 `is_declared` / `try_is_declared`, `get_declared_instances` /
 `try_get_declared_instances`, `get_connection_info` /
 `try_get_connection_info`, and `get_service_debug_info` /
-`try_get_service_debug_info`. This is exactly what `rsb_service` uses to
+`try_get_service_debug_info`. This is exactly what `rsb` uses to
 report a denial as a denial.
 
 ## Service Notifications
@@ -748,7 +748,7 @@ exits 0 if it loads, 1 with the error if not. It opens no binder device,
 so it runs beside a serving hub. Run it as the hub's user: whether
 a file is trusted depends on who reads it. A file can still change between
 the check and the signal, so the hub also keeps the outcome of its last
-reload: `rsb_service dump manager` prints `last reload: ok, N s ago` or
+reload: `rsb dump manager` prints `last reload: ok, N s ago` or
 `last reload: FAILED N s ago`, and under systemd the unit's status line says
 the same. The dump leaves the error itself to the log, as a parser's message
 can quote the file and a dump takes `list` only. The reload also
@@ -867,7 +867,7 @@ A hub built without the feature refuses a file that holds `[[topic]]` or
 already in force. On such a hub `rsbinder.topic.registry` is an ordinary
 service name, so a policy should grant no `add` on it.
 
-`rsb_service dump manager` adds a line on the registry, whether its name
+`rsb dump manager` adds a line on the registry, whether its name
 holds it and how many topic rules are in force, and its counters as
 `key=value` (`notices_failed` counts the sends of a notice that failed, for
 want of room or otherwise, those sent again included).
@@ -919,7 +919,7 @@ output, and, on macOS, one that passes a pipe whose buffer cannot grow to
 16 KiB because the system's pipes hold `kern.ipc.maxpipekva`. Each holds
 later dumps off until it closes the fd or exits, and nothing else: the
 caller is one the policy allows `list`, and every other call is answered.
-`rsb_service dump` passes a pipe it reads itself, so it is none of these.
+`rsb dump` passes a pipe it reads itself, so it is none of these.
 On macOS the writer sets `F_SETNOSIGPIPE` on the fd, so a write the caller
 makes through its own copy of it after the reader is gone fails with
 `EPIPE` instead of raising `SIGPIPE`.
@@ -1059,9 +1059,9 @@ What the declaration changes:
   client built with rsbinder's `rpc` feature bridges the accessor; without it
   `try_get_service` and `check_service` of the instance return nothing, and
   `wait_for_service` keeps waiting, or, for an instance that is its own
-  accessor, returns the accessor binder (below). `rsb_service` is built without it unless
+  accessor, returns the accessor binder (below). `rsb` is built without it unless
   `rsbinder-tools`' `rpc` feature is on, so its `check` and `dump` report the
-  instance not registered; `rsb_service check` of the accessor name, when it
+  instance not registered; `rsb check` of the accessor name, when it
   is not the instance name, shows whether the accessor is up.
 - A `getService2` / `checkService2` lookup judges `find` on both names, and
   so do the calls Android judges
@@ -1112,7 +1112,7 @@ Android's native `servicemanager`:
 | **Binder device**       | Must be created with `rsb_device`       | Managed by Android init                 |
 | **Version selection**   | Always uses Android 16 protocol         | Auto-detected from SDK version          |
 | **Death notifications** | Supported                               | Supported                               |
-| **Diagnostics**         | `rsb_service`, and `dump` on the HUB itself | `dumpsys` / `service`; `servicemanager` has no `dump` |
+| **Diagnostics**         | `rsb`, and `dump` on the HUB itself | `dumpsys` / `service`; `servicemanager` has no `dump` |
 | **Readiness**           | `sd_notify(READY=1)` under `Type=notify` | `servicemanager.ready` property         |
 
 On Android, rsbinder automatically detects the SDK version and uses the
@@ -1175,7 +1175,7 @@ service manager as a parameter or store it in a struct.
   `register_for_notifications` when you need every (re-)registration over
   time — it, too, needs the thread pool.
 
-- **Reach for the shell before writing a program.** `rsb_service list` /
+- **Reach for the shell before writing a program.** `rsb list` /
   `info` / `check` / `dump manager` answer most "is it registered, and who
   owns it" questions directly — see
   [Inspecting a running HUB](#inspecting-a-running-hub).

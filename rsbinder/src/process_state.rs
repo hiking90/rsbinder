@@ -2118,7 +2118,7 @@ impl ProcessState {
     /// device. The wording is no interface and changes with any release.
     ///
     /// Only the context manager may ask, so this is for a service manager's
-    /// own dump: `rsb_service --socket dump manager` prints it.
+    /// own dump: `rsb --socket dump manager` prints it.
     ///
     /// # Errors
     ///

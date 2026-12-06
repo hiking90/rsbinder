@@ -1,7 +1,7 @@
 // Copyright 2026 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rsb_service topic`: a topic as a process outside its publisher sees it — its status, the rate
+//! `rsb topic`: a topic as a process outside its publisher sees it — its status, the rate
 //! of its records, the records themselves, and a file of them.
 //!
 //! Each command finds the topic by its name once, through one of two sources: `rsb_hub`'s topic
@@ -37,7 +37,7 @@ use rsbinder_topic::aidl::TopicStatus::TopicStatus;
 use rsbinder_topic::registry::RegistryResolver;
 use rsbinder_topic::{AnyType, Closed, RecvError, Start, Subscriber, SubscriberBuilder, TopicKind};
 
-/// The exit codes of `rsb_service`: answered, the name has no topic, not answerable.
+/// The exit codes of `rsb`: answered, the name has no topic, not answerable.
 const OK: u8 = 0;
 const NO: u8 = 1;
 const ERR: u8 = 2;
@@ -74,7 +74,7 @@ fn find(name: &str, source: &Source) -> Result<SIBinder, u8> {
         Source::Registry => {
             let resolver = RegistryResolver::find().map_err(|status| {
                 eprintln!(
-                    "rsb_service: no topic registry: {status} (rsb_hub serves one with its \
+                    "rsb: no topic registry: {status} (rsb_hub serves one with its \
                      `topic` feature, to callers its policy lets find it)"
                 );
                 ERR
@@ -87,14 +87,14 @@ fn find(name: &str, source: &Source) -> Result<SIBinder, u8> {
         Source::Service => hub::check_service(name),
     };
     found.ok_or_else(|| {
-        eprintln!("rsb_service: {name}: no topic (or not one this caller may reach)");
+        eprintln!("rsb: {name}: no topic (or not one this caller may reach)");
         NO
     })
 }
 
 /// The reason a call failed, with where to look for a refusal; exit 1 for a name with no topic.
 fn failed(what: &str, status: &Status) -> u8 {
-    eprintln!("rsb_service: {what} failed: {status}");
+    eprintln!("rsb: {what} failed: {status}");
     match status.exception_code() {
         ExceptionCode::Security => {
             eprintln!(
@@ -121,12 +121,12 @@ pub fn stat(name: &str, source: &Source, timeout: Duration) -> u8 {
     let (sent, answered) = mpsc::channel();
     // A kernel binder call has no deadline: one to a stopped publisher waits for ever.
     let asking = std::thread::Builder::new()
-        .name("rsb_service-stat".into())
+        .name("rsb-stat".into())
         .spawn(move || {
             let _ = sent.send(ask_status(found));
         });
     if asking.is_err() {
-        eprintln!("rsb_service: cannot start the thread that asks");
+        eprintln!("rsb: cannot start the thread that asks");
         return ERR;
     }
     match answered.recv_timeout(timeout) {
@@ -137,9 +137,7 @@ pub fn stat(name: &str, source: &Source, timeout: Duration) -> u8 {
         Ok(Err(status)) => failed("ITopic.status", &status),
         // The thread is left waiting; the process ends with it.
         Err(_) => {
-            eprintln!(
-                "rsb_service: {name}: no answer within {timeout:?} (is the publisher stopped?)"
-            );
+            eprintln!("rsb: {name}: no answer within {timeout:?} (is the publisher stopped?)");
             ERR
         }
     }
@@ -172,7 +170,7 @@ pub fn watch(name: &str, source: &Source, watch: &Watch, count: Option<u64>) -> 
         Watch::Record(path) => match Recorder::create(path, &subscriber) {
             Ok(recorder) => Box::new(recorder),
             Err(error) => {
-                eprintln!("rsb_service: cannot write {}: {error}", path.display());
+                eprintln!("rsb: cannot write {}: {error}", path.display());
                 return ERR;
             }
         },
@@ -219,27 +217,27 @@ fn receive(mut subscriber: Subscriber<AnyType>, mut sink: Box<dyn Sink>, count: 
             Err(other) => break Some(other),
         };
         if let Err(error) = step {
-            eprintln!("rsb_service: cannot write: {error}");
+            eprintln!("rsb: cannot write: {error}");
             return ERR;
         }
     };
     if let Err(error) = sink.finish() {
-        eprintln!("rsb_service: cannot write: {error}");
+        eprintln!("rsb: cannot write: {error}");
         return ERR;
     }
     match ended {
         None => OK,
         // The topic's memory failed a check: what was received is not all there was.
         Some(error @ RecvError::Closed(Closed::Corrupted)) => {
-            eprintln!("rsb_service: {error}");
+            eprintln!("rsb: {error}");
             ERR
         }
         Some(error @ RecvError::Closed(_)) => {
-            eprintln!("rsb_service: {error}");
+            eprintln!("rsb: {error}");
             OK
         }
         Some(error) => {
-            eprintln!("rsb_service: the subscription failed: {error}");
+            eprintln!("rsb: the subscription failed: {error}");
             ERR
         }
     }

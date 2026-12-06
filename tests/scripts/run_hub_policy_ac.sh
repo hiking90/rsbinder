@@ -8,7 +8,7 @@
 # policy matches on is filled in by the binder driver. Nothing in-process can
 # stand in for it, which is why none of this can run on macOS.
 #
-#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb_service
+#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb
 #   cargo build -p tests --bin ac61_probe --bin topic_probe
 #   ./tests/scripts/run_hub_policy_ac.sh
 #
@@ -24,7 +24,7 @@ set -u
 cd "$(dirname "$0")/../.." || exit 1
 
 HUB=./target/debug/rsb_hub
-SVC=./target/debug/rsb_service
+SVC=./target/debug/rsb
 PROBE=./target/debug/ac61_probe
 TOPIC_PROBE=./target/debug/topic_probe
 # Not under /tmp: it is world-writable and rsb_hub refuses a configuration there (gated below).
@@ -142,7 +142,7 @@ name = "ac61.shared.*"
 add  = { uid = [$MY_UID] }
 find = { uid = [$MY_UID] }
 
-# rsb_service dump manager looks the hub up by name like any other client,
+# rsb dump manager looks the hub up by name like any other client,
 # so it needs find on it. The dump itself is gated on list separately, which
 # is what the denial gate at the end of this script revokes.
 [[rule]]
@@ -312,7 +312,7 @@ grep -q "start of ac61.declared.IFalse/default ended with nothing registered" "$
 # Plan 6-5: the diagnostic CLI. It is a plain binder client, so these gates
 # also re-prove the policy from a second, independent implementation of the
 # client side.
-note "6-5  rsb_service answers the operator's questions"
+note "6-5  rsb answers the operator's questions"
 # A registrant that outlives one shell command, so a *second* process can
 # see the registry. Everywhere else in this script the probe registers and
 # exits, which is what the death-cleanup gates depend on -- and what makes a
@@ -359,11 +359,11 @@ want_out "10.0.0.1:4242" "connection reports the declared pair"
 run_svc connection ac61.declared.IFoo/secondary
 want_rc 1 "connection exits 1 when none is declared"
 
-note "6-5  rsb_service check must not start a declared service"
+note "6-5  rsb check must not start a declared service"
 rm -f "$MARKER"
 run_svc check ac61.declared.IFoo/default
 sleep 1
-[ -e "$MARKER" ] && bad "rsb_service check started a service" || ok "check is side-effect free"
+[ -e "$MARKER" ] && bad "rsb check started a service" || ok "check is side-effect free"
 
 note "6-5  dump: the hub reports its own registry"
 run_svc dump manager
@@ -418,7 +418,7 @@ kill -HUP "$HUB_PID"; sleep 1
 run_svc dump manager
 want_out "last reload: ok"            "and the next good reload replaces it"
 
-note "6-7 O5  rsb_service wait"
+note "6-7 O5  rsb wait"
 run_svc wait ac61.allowed.live --timeout 5
 want_rc 0 "wait for a registered name exits 0"
 run_svc wait ac61.allowed.absent --timeout 0.5
@@ -532,7 +532,7 @@ want_result debuginfo ""                 FAILEDTXN "AC-6.1.7c previous policy's 
 
 stop_hub
 
-note "6-7 O5  rsb_service wait with no hub"
+note "6-7 O5  rsb wait with no hub"
 run_svc wait ac61.allowed.live --timeout 0.5
 want_rc 2 "wait with no hub to ask exits 2"
 

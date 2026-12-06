@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Plan 24: `rsb_service cmd` against a service's shell handler, across a real
+# Plan 24: `rsb cmd` against a service's shell handler, across a real
 # binder transaction (AC-24.2, .3, .7, .8, .9, .12, .15, .16).
 #
 # The caller's stdin, stdout and stderr cross as descriptors, the result comes
 # back as a oneway call into the caller, and a file the handler asks for is
 # opened by the caller: each needs two processes.
 #
-#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb_service
+#   cargo build -p rsbinder-tools --bin rsb_hub --bin rsb
 #   cargo build -p tests --bin shell_probe
 #   ./tests/scripts/run_shell_cmd_ac.sh
 #
@@ -18,7 +18,7 @@ set -u
 cd "$(dirname "$0")/../.." || exit 1
 
 HUB=./target/debug/rsb_hub
-SERVICE=./target/debug/rsb_service
+SERVICE=./target/debug/rsb
 PROBE=./target/debug/shell_probe
 TMP=target/tmp/shell-cmd-ac
 # How many times a service that answers and exits at once is called (AC-24.16).
@@ -121,8 +121,8 @@ timeout 30 $SERVICE -d p24-no-such-device cmd p24.shell echo > /dev/null 2>&9 < 
 expect "255 also when stderr cannot be written: no binder device" 255
 exec 9>&-
 run
-expect "a line rsb_service refuses exits 2, as for its other commands" 2
-said "with the usage" '^Usage: rsb_service cmd'
+expect "a line rsb refuses exits 2, as for its other commands" 2
+said "with the usage" '^Usage: rsb cmd'
 
 note "AC-24.7  the three descriptors"
 printf 'typed\nlines\n' | timeout 30 $SERVICE "${SVC_ARGS[@]}" cmd p24.shell cat > "$TMP/out" 2> "$TMP/err"

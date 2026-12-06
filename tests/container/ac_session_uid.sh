@@ -7,7 +7,7 @@
 # `run_hub_policy_ac.sh` runs as one uid, so it refuses another uid's names by their spelling
 # only; this has the name registered for real. Two uids need a container, as root. Exit 77 when
 # docker is not available, unless RSB_CONTAINER_REQUIRED=1. Needs
-# target/debug/{rsb_device,rsb_hub,rsb_service,ac61_probe}.
+# target/debug/{rsb_device,rsb_hub,rsb,ac61_probe}.
 set -u
 
 cd "$(dirname "$0")/../.." || exit 1
@@ -33,7 +33,7 @@ reject() { # WHAT LINE
 # Each probe line comes out as `<who> <line>`, so one container serves the whole script.
 OUT=$("$RUN" --as-root -- sh -c '
     HUB=target/debug/rsb_hub
-    SVC=target/debug/rsb_service
+    SVC=target/debug/rsb
     PROBE=target/debug/ac61_probe
     as_uid() { uid=$1; shift; setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"; }
     tagged() { sed "s/^/$1 /"; }

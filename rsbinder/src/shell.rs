@@ -61,7 +61,7 @@
 //!
 //! # Caller
 //!
-//! [`run`] sends the command and waits for the exit code; `rsb_service cmd`
+//! [`run`] sends the command and waits for the exit code; `rsb cmd`
 //! is a command line around it. [`RemoteProxy::shell_command`](crate::RemoteProxy::shell_command)
 //! is the transaction alone.
 //!

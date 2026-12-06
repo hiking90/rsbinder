@@ -19,7 +19,7 @@ env_logger.workspace = true
 anstyle.workspace = true
 clap.workspace = true
 libc.workspace = true
-# `time`: the receive time `rsb_service topic record` writes (`CLOCK_MONOTONIC`).
+# `time`: the receive time `rsb topic record` writes (`CLOCK_MONOTONIC`).
 rustix = { workspace = true, features = ["fs", "process", "time", "pipe", "event"] }
 thiserror.workspace = true
 serde.workspace = true
@@ -43,5 +43,5 @@ rpc = ["rsbinder/rpc"]
 # that holds either is refused.
 topic = ["dep:rsbinder-topic"]
 # Experimental (plan 21): `rsb_hub --socket` runs a user-space broker in place
-# of a binder device, and `rsb_service --socket` reaches one. Off by default.
+# of a binder device, and `rsb --socket` reaches one. Off by default.
 broker = ["rsbinder/broker", "dep:rsbinder-broker"]

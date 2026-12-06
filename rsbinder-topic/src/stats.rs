@@ -110,7 +110,7 @@ pub struct SubscriberStats {
 }
 
 /// The text of a topic's binder dump: one line for the topic, then one per subscription, each
-/// ending in a newline. `rsb_service topic stat` prints the same.
+/// ending in a newline. `rsb topic stat` prints the same.
 impl std::fmt::Display for crate::aidl::TopicStatus::TopicStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match crate::TopicKind::from_wire(self.topicKind) {
