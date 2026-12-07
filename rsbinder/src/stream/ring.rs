@@ -17,7 +17,6 @@ use crate::error::{Result, StatusCode};
 use crate::fmq::{MQDescriptor, SynchronizedReadWrite};
 use crate::parcel::Parcel;
 use crate::parcelable::{Deserialize, Serialize};
-use crate::signal::PoolGate;
 use crate::status::{BinderResult, ExceptionCode, Status};
 use crate::SIBinder;
 
@@ -25,8 +24,8 @@ use super::generated::rsbinder::stream::IStreamSink::{BnStreamSink, IStreamSink}
 #[cfg(feature = "tokio")]
 use super::pool::{on_wait_thread_reclaimable, wait_on_thread, Reclaim};
 use super::{
-    decode_item, dropped_terminator, encode_item, end_decision, status_from_fields, watch_death,
-    Book, Ping, PingPolicy, ReceiverPolicy, SinkPolicy, END_RESERVE,
+    decode_item, dropped_terminator, end_decision, status_from_fields, watch_death, Ping,
+    PingPolicy, ReceiverPolicy, SinkPolicy, Transit, END_RESERVE,
 };
 
 /// The descriptor type the endpoint carries: a ring of bytes.
@@ -88,6 +87,11 @@ impl Shared {
             activity: std::sync::OnceLock::new(),
             spin: SpinGauge::default(),
         }
+    }
+
+    /// The largest item's payload: what the end record's reserve and a header leave.
+    fn max_item_bytes(&self) -> usize {
+        self.capacity - END_RESERVE - HEADER
     }
 
     fn queue(&self) -> std::sync::MutexGuard<'_, MessageQueue<u8>> {
@@ -154,17 +158,16 @@ impl Shared {
     /// Write one record: no room is `Ok(false)` for `Wait::Never`; only an item yields to `CANCEL`.
     fn write_record(
         &self,
-        header: u32,
-        payload: &[u8],
+        record: &[u8],
+        is_end: bool,
         wait: Wait,
     ) -> std::result::Result<bool, WriteFailure> {
-        let is_end = header & KIND_END != 0;
         let limit = if is_end {
             self.capacity
         } else {
             self.capacity - END_RESERVE
         };
-        let n = HEADER + payload.len();
+        let n = record.len();
         let spin_deadline = SpinDeadline::of(wait);
         // After a wait, a bit the consumer left set ends the next wait at once: no second spin.
         let mut woke = false;
@@ -187,10 +190,7 @@ impl Shared {
                     .begin_write_cached(n, limit)
                     .map_err(WriteFailure::broken)?
                 {
-                    txn.write_at(0, &header.to_le_bytes())
-                        .map_err(WriteFailure::broken)?;
-                    txn.write_at(HEADER, payload)
-                        .map_err(WriteFailure::broken)?;
+                    txn.write_at(0, record).map_err(WriteFailure::broken)?;
                     txn.commit().map_err(WriteFailure::broken)?;
                     drop(queue);
                     self.bump_activity();
@@ -292,92 +292,6 @@ impl WriteFailure {
     }
 }
 
-/// What a pool task left behind: one at most, which the owner waits for before writing or waiting.
-#[derive(Default)]
-struct Transit {
-    /// Up while a token is on the pool; lowered as it settles into the book.
-    gate: PoolGate<Book>,
-    /// `unreported` or `broken` was ever set; never cleared, so while it is down neither is.
-    flagged: std::sync::atomic::AtomicBool,
-    /// A pool thread took a `recv_async` wait, which its future can no longer take back.
-    #[cfg(all(test, feature = "tokio"))]
-    wait_started: std::sync::atomic::AtomicBool,
-}
-
-impl Transit {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
-        self.gate.lock()
-    }
-
-    #[cfg(feature = "tokio")]
-    fn begin(&self) {
-        self.gate.begin();
-    }
-
-    fn in_transit(&self) -> bool {
-        self.gate.busy()
-    }
-
-    fn lost(&self) -> i32 {
-        self.lock().lost
-    }
-
-    fn take_unreported(&self) -> Option<StatusCode> {
-        self.lock().unreported.take()
-    }
-
-    fn broken(&self) -> Option<StatusCode> {
-        self.lock().broken
-    }
-
-    fn mark_broken(&self, e: StatusCode) {
-        self.lock().broken.get_or_insert(e);
-        self.flagged.store(true, Ordering::SeqCst);
-    }
-
-    /// Nothing to wait out and nothing ever left to report: the owner may skip the lock.
-    fn quiet(&self) -> bool {
-        // `settle` raises `flagged` before it lowers the gate, so this order sees both.
-        !self.gate.busy() && !self.flagged.load(Ordering::SeqCst)
-    }
-
-    /// The token is done: leave `failure` for the next call; `lost` = its item did not go in.
-    #[cfg(feature = "tokio")]
-    fn settle(&self, failure: Option<StatusCode>, lost: bool, broken: bool) {
-        self.gate.settle(|book| {
-            book.add_lost(i32::from(lost));
-            if let Some(e) = failure {
-                book.record_failure(e, broken);
-                self.flagged.store(true, Ordering::SeqCst);
-            }
-        });
-    }
-
-    /// The awaiting future takes back its own record's failure: reported to it, so not lost, as
-    /// a sync `send` that fails counts nothing lost. `broken` stays, as `mark_broken` leaves it.
-    #[cfg(feature = "tokio")]
-    fn reclaim_reported(&self) -> Option<StatusCode> {
-        let mut state = self.lock();
-        let failure = state.unreported.take()?;
-        state.lost = state.lost.saturating_sub(1);
-        Some(failure)
-    }
-
-    /// Block until nothing is in transit; `false` if `deadline` passes first.
-    fn wait_idle_until(&self, deadline: Option<Instant>) -> bool {
-        self.gate.join(deadline)
-    }
-
-    fn wait_idle(&self) {
-        self.gate.join(None);
-    }
-
-    #[cfg(feature = "tokio")]
-    async fn idle_async(&self) {
-        self.gate.join_async().await;
-    }
-}
-
 /// `BadValue` if past the end record's reserve no header plus one payload byte fits (both ends).
 fn room_for_an_item(capacity: usize, who: &str) -> Result<()> {
     if capacity <= END_RESERVE + HEADER {
@@ -459,16 +373,12 @@ impl RecordInTransit {
     fn send(mut self) {
         // What an unwind out of the write leaves it as.
         self.outcome = Err(WriteFailure::Broken(StatusCode::Unknown));
-        self.outcome =
-            match self
-                .shared
-                .write_record(item_header(self.bytes.len()), &self.bytes, self.wait)
-            {
-                Ok(true) => Ok(()),
-                // Never `Wait::Never`: it returns only with the record in or a failure.
-                Ok(false) => Err(WriteFailure::Broken(StatusCode::BadValue)),
-                Err(failure) => Err(failure),
-            };
+        self.outcome = match self.shared.write_record(&self.bytes, false, self.wait) {
+            Ok(true) => Ok(()),
+            // Never `Wait::Never`: it returns only with the record in or a failure.
+            Ok(false) => Err(WriteFailure::Broken(StatusCode::BadValue)),
+            Err(failure) => Err(failure),
+        };
     }
 }
 
@@ -476,10 +386,10 @@ impl RecordInTransit {
 impl Drop for RecordInTransit {
     fn drop(&mut self) {
         match self.outcome {
-            Ok(()) => self.transit.settle(None, false, false),
+            Ok(()) => self.transit.settle(None, 0, false),
             Err(failure) => self.transit.settle(
                 Some(failure.code()),
-                true,
+                1,
                 matches!(failure, WriteFailure::Broken(_)),
             ),
         }
@@ -493,8 +403,7 @@ struct Unhanded<'a>(&'a Transit);
 #[cfg(feature = "tokio")]
 impl Drop for Unhanded<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.lost = state.lost.saturating_add(1);
+        self.0.add_lost(1);
     }
 }
 
@@ -543,20 +452,29 @@ impl<T: Serialize + ?Sized> Producer<T> {
         })
     }
 
-    /// Encode `item` into `scratch` and check it against the ring. Nothing is written.
+    /// Encode `item` into `scratch` as its record and check it against the ring. Nothing is written.
     fn encode(&mut self, item: &T) -> Result<()> {
         self.usable()?;
-        let encoded = encode_item(&mut self.scratch, item).and_then(|()| {
-            let len = self.scratch.ipc_data_size();
-            if len > self.max_item_bytes() {
+        let scratch = &mut *self.scratch;
+        // The header's four bytes go in first, so the record is one run of bytes for one copy.
+        let staged = scratch
+            .set_data_size(0)
+            .and_then(|()| scratch.write(&0u32))
+            .and_then(|()| scratch.write(item));
+        let encoded = staged.and_then(|()| {
+            let len = self.scratch.ipc_data_size() - HEADER;
+            if len > self.shared.max_item_bytes() {
                 log::error!(
                     "stream: an item of {len} bytes does not fit a ring of {} bytes, whose \
                      largest item is {} bytes",
                     self.shared.capacity,
-                    self.max_item_bytes()
+                    self.shared.max_item_bytes()
                 );
                 return Err(StatusCode::BadValue);
             }
+            self.scratch.set_data_position(0);
+            self.scratch.write(&item_header(len))?;
+            self.scratch.set_data_position(HEADER + len);
             Ok(())
         });
         if encoded.is_err() {
@@ -566,10 +484,10 @@ impl<T: Serialize + ?Sized> Producer<T> {
         encoded
     }
 
-    /// Write an item record; `Ok(false)` only for `Wait::Never` and a full ring.
-    fn write_item(&self, bytes: &[u8], wait: Wait) -> Result<bool> {
+    /// Write an item record `encode` made; `Ok(false)` only for `Wait::Never` and a full ring.
+    fn write_item(&self, record: &[u8], wait: Wait) -> Result<bool> {
         self.shared
-            .write_record(item_header(bytes.len()), bytes, wait)
+            .write_record(record, false, wait)
             .map_err(|failure| self.failed(failure))
     }
 
@@ -606,7 +524,7 @@ impl<T: Serialize + ?Sized> Producer<T> {
         self.ended = true;
         // The end record must not overtake a record still on the pool.
         let failed = if self.transit.wait_idle_until(deadline) {
-            self.transit.take_unreported().or(self.transit.broken())
+            self.reported().err()
         } else {
             // Out of time: give the record up as `Drop` does; `finish` reports it lost.
             self.give_up_in_transit();
@@ -663,11 +581,6 @@ impl<T: Serialize + ?Sized> Producer<T> {
 
 // Writing the end record, and what `Drop` needs, take no `Serialize`.
 impl<T: ?Sized> Producer<T> {
-    /// The largest item this ring takes.
-    fn max_item_bytes(&self) -> usize {
-        self.shared.capacity - END_RESERVE - HEADER
-    }
-
     /// Give up the pool's record, woken via this side's own mask; it settles as lost at once.
     fn give_up_in_transit(&self) {
         // Still queued: no pool thread would see `abandoned` until one is free, so drop it here.
@@ -682,10 +595,7 @@ impl<T: ?Sized> Producer<T> {
 
     /// The error that broke the ring, if one has.
     fn usable(&self) -> Result<()> {
-        if !self.transit.flagged.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.transit.lock().usable()
+        self.transit.usable()
     }
 
     /// The code of a failed write; a `Broken` one breaks the ring first.
@@ -698,7 +608,7 @@ impl<T: ?Sized> Producer<T> {
 
     /// A transit failure, returned once; a broken ring's error, returned on every call.
     fn reported(&self) -> Result<()> {
-        self.transit.lock().reported()
+        self.transit.reported()
     }
 
     /// Write the end record; `failed` is what an earlier record left unreported.
@@ -733,10 +643,10 @@ impl<T: ?Sized> Producer<T> {
         message: Option<&str>,
     ) -> Result<()> {
         let payload = end_payload(exception, service_specific, message);
-        match self
-            .shared
-            .write_record(end_header(payload.len()), &payload, Wait::Never)
-        {
+        let mut record = Vec::with_capacity(HEADER + payload.len());
+        record.extend_from_slice(&end_header(payload.len()).to_le_bytes());
+        record.extend_from_slice(&payload);
+        match self.shared.write_record(&record, true, Wait::Never) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 log::error!(
@@ -766,7 +676,7 @@ impl<T: ?Sized> Producer<T> {
         message: Option<String>,
     ) -> Result<()> {
         self.transit.idle_async().await;
-        let failed = self.transit.take_unreported().or(self.transit.broken());
+        let failed = self.reported().err();
         // Set only after the wait: a future dropped there must leave `Drop` a stream to end.
         self.ended = true;
         self.finish(failed, exception, service_specific, message.as_deref())
@@ -906,7 +816,7 @@ impl WaitInTransit {
 impl Drop for WaitInTransit {
     fn drop(&mut self) {
         // Not handed on: the consumer joins this wait before it looks, so it looks after the wake.
-        self.transit.settle(self.failure, false, false);
+        self.transit.settle(self.failure, 0, false);
     }
 }
 
@@ -1073,9 +983,7 @@ impl<T: Deserialize> Consumer<T> {
                 if !self.transit.wait_idle_until(deadline) {
                     return None;
                 }
-                if let Some(e) = self.transit.take_unreported() {
-                    self.fail(Status::from(e));
-                }
+                self.fail_unreported();
                 continue;
             }
             // Only a call that may wait, and not after a park: the producer was not just writing.
@@ -1119,9 +1027,7 @@ impl<T: Deserialize> Consumer<T> {
             // As in `next`: a wait left on the pool is joined before the look.
             if self.transit.in_transit() {
                 self.transit.idle_async().await;
-                if let Some(e) = self.transit.take_unreported() {
-                    self.fail(Status::from(e));
-                }
+                self.fail_unreported();
                 continue;
             }
             match self.step() {
@@ -1144,9 +1050,7 @@ impl<T: Deserialize> Consumer<T> {
                 self.fail(Status::from(e));
                 continue;
             }
-            if let Some(e) = self.transit.take_unreported() {
-                self.fail(Status::from(e));
-            }
+            self.fail_unreported();
         }
     }
 
@@ -1213,7 +1117,7 @@ impl<T: Deserialize> Consumer<T> {
         let most = if is_end {
             self.shared.capacity - HEADER
         } else {
-            self.shared.capacity - END_RESERVE - HEADER
+            self.shared.max_item_bytes()
         };
         if len > most || (is_end && len < END_FIELDS) {
             return Err(format!("a record header claiming {len} bytes"));
@@ -1315,6 +1219,13 @@ impl<T: Deserialize> Consumer<T> {
         Step::End(status)
     }
 
+    /// A pool wait that failed ends the stream.
+    fn fail_unreported(&mut self) {
+        if let Some(e) = self.transit.take_unreported() {
+            self.fail(Status::from(e));
+        }
+    }
+
     /// The end has been reached: report it once, then read as finished.
     fn finish(&mut self, status: Status) -> Option<BinderResult<T>> {
         self.finished = true;
@@ -1360,10 +1271,10 @@ impl<T> Drop for Consumer<T> {
     any(target_os = "linux", target_os = "android", target_os = "freebsd")
 ))]
 mod tests {
+    #[cfg(feature = "tokio")]
+    use super::super::rt_tests::{a_full_blocking_pool, one_worker, pending_after_a_poll};
     use super::*;
     use rsbinder_fmq::shm::spin::SPIN;
-    #[cfg(feature = "tokio")]
-    use std::future::Future;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::thread;
@@ -1389,6 +1300,17 @@ mod tests {
     /// How many eight-byte `i32` records fill the part of the ring items may use.
     fn item_records(ring_bytes: usize) -> usize {
         (ring_bytes - END_RESERVE) / 8
+    }
+
+    /// Both ends of a 512-byte ring that items `0..fill` have filled, and `fill`.
+    #[cfg(feature = "tokio")]
+    fn full_pair() -> (Producer<i32>, Consumer<i32>, i32) {
+        let (mut tx, rx) = pair::<i32>(512);
+        let fill = item_records(512) as i32;
+        for item in 0..fill {
+            tx.send(&item, None).expect("fills the ring");
+        }
+        (tx, rx, fill)
     }
 
     /// The producer ends cleanly and dies after the consumer's look found nothing: the end is read.
@@ -1446,6 +1368,20 @@ mod tests {
         end(tx).expect("end");
         assert_eq!(rx.recv().expect("the item").expect("ok"), fits);
         assert!(rx.recv().is_none(), "the refused item never went in");
+    }
+
+    /// The scratch holds the record as the ring gets it: the length, little-endian, then the item.
+    #[test]
+    fn an_encoded_item_is_its_header_and_then_its_bytes() {
+        let (mut tx, _rx) = pair::<Vec<u8>>(1024);
+        tx.encode(&vec![9u8; 5]).expect("encode");
+        // A `Vec<u8>` encodes as a length and the bytes, padded to four.
+        let mut expected = vec![12, 0, 0, 0, 5, 0, 0, 0];
+        expected.extend_from_slice(&[9, 9, 9, 9, 9, 0, 0, 0]);
+        assert_eq!(tx.scratch.as_bytes().expect("bytes"), expected);
+        tx.encode(&Vec::new()).expect("encode over it");
+        let shorter = [4, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(tx.scratch.as_bytes().expect("bytes"), shorter);
     }
 
     /// Plan 10-7b AC-7b.2, in one process: the producer stops at item capacity until reads.
@@ -1969,9 +1905,11 @@ mod tests {
     fn a_record_that_does_not_decode_ends_the_stream() {
         let (tx, mut rx) = pair::<i64>(512);
         // Two bytes cannot be an `i64`.
+        let mut record = item_header(2).to_le_bytes().to_vec();
+        record.extend_from_slice(&[1, 2]);
         assert!(tx
             .shared
-            .write_record(item_header(2), &[1, 2], Wait::Never)
+            .write_record(&record, false, Wait::Never)
             .expect("write"));
         assert!(rx.recv().expect("a report").is_err());
         assert!(rx.recv().is_none());
@@ -2076,19 +2014,13 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_finished_recv_async_wait_leaves_the_futex_clear() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (mut tx, mut rx) = pair::<i32>(512);
         for (item, parked) in [(7, true), (8, false)] {
             let got = runtime.block_on(async {
                 let mut pending = std::pin::pin!(rx.recv_async());
                 // One poll: nothing to read, so the wait goes to the pool.
-                let polled = std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-                })
-                .await;
+                let polled = pending_after_a_poll(pending.as_mut()).await;
                 assert!(polled);
                 if parked {
                     // Far past the spin: the pool thread is asleep on the futex.
@@ -2110,10 +2042,7 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_dropped_recv_async_does_not_lose_the_next_record() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (mut tx, mut rx) = pair::<i32>(512);
         park_an_orphan(&runtime, &mut rx);
 
@@ -2160,25 +2089,6 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(5));
     }
 
-    /// A runtime whose blocking pool is full: tokio's pool with its one thread taken.
-    #[cfg(feature = "tokio")]
-    fn a_full_blocking_pool() -> (tokio::runtime::Runtime, mpsc::Sender<()>) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
-            .build()
-            .expect("runtime");
-        let (holding, held) = mpsc::channel();
-        let (release, hold) = mpsc::channel::<()>();
-        runtime.spawn_blocking(move || {
-            holding.send(()).expect("the test waits");
-            let _ = hold.recv_timeout(Duration::from_secs(30));
-        });
-        held.recv_timeout(Duration::from_secs(5))
-            .expect("the pool's one thread is taken");
-        (runtime, release)
-    }
-
     /// A wait does not take a thread of the runtime's blocking pool, so a full one holds none up.
     #[cfg(feature = "tokio")]
     #[test]
@@ -2223,10 +2133,7 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_failure_reported_to_send_async_is_not_counted_lost() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (mut tx, mut rx) = pair::<i32>(512);
         let sent = fill_with_ones(&mut tx);
         // No thread will run the record: it settles unrun, as a failure the future reports.
@@ -2269,10 +2176,7 @@ mod tests {
         let sent = fill_with_ones(&mut tx);
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&2, None));
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "the ring is full, so the record waits for room");
         });
         assert!(tx.transit.in_transit(), "the record waits on a wait thread");
@@ -2310,10 +2214,7 @@ mod tests {
         transit.wait_started.store(false, Ordering::SeqCst);
         runtime.block_on(async {
             let mut pending = std::pin::pin!(rx.recv_async());
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "nothing to read, so the wait goes to the pool");
             // Dropped sooner, the future would take the wait back.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2370,10 +2271,7 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_record_that_lands_after_the_look_is_not_slept_through_by_recv() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (tx, mut rx) = pair::<i32>(512);
         park_an_orphan(&runtime, &mut rx);
         let (got, rx) = a_record_lands_in_the_window(rx, tx, |rx| {
@@ -2391,10 +2289,7 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_record_that_lands_after_the_look_is_not_slept_through_by_recv_async() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (tx, mut rx) = pair::<i32>(512);
         park_an_orphan(&runtime, &mut rx);
         let handle = runtime.handle().clone();
@@ -2417,21 +2312,11 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_dropped_send_async_keeps_its_place_and_is_given_up_on_drop() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&fill, None));
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "no room, so the record went to the pool");
         });
         assert_eq!(tx.pending(), 1);
@@ -2472,8 +2357,7 @@ mod tests {
         }
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&fill, None));
-            let _ =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx))).await;
+            let _ = pending_after_a_poll(pending.as_mut()).await;
         });
         let (done, watch) = mpsc::channel();
         thread::spawn(move || {
@@ -2506,22 +2390,12 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_send_async_dropped_behind_an_orphan_is_counted_lost() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         runtime.block_on(async {
             for item in [fill, fill + 1] {
                 let mut pending = std::pin::pin!(tx.send_async(&item, None));
-                let polled = std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-                })
-                .await;
+                let polled = pending_after_a_poll(pending.as_mut()).await;
                 assert!(polled, "item {item} waits");
             }
         });
@@ -2549,15 +2423,8 @@ mod tests {
     #[test]
     fn a_send_async_that_times_out_returns_its_pool_thread_and_loses_nothing() {
         let timeout = Duration::from_millis(50);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         let (done, watch) = mpsc::channel();
         let handle = runtime.handle().clone();
         thread::spawn(move || {
@@ -2598,22 +2465,12 @@ mod tests {
     #[test]
     fn a_dropped_send_async_gives_its_pool_thread_back_at_the_deadline() {
         let timeout = Duration::from_millis(50);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         let before = Instant::now();
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&-1, Some(timeout)));
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "no room, so the record went to the pool");
         });
         assert!(
@@ -2652,21 +2509,11 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn a_failure_a_dropped_send_async_left_is_returned_by_the_next_send() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&-1, Some(Duration::from_millis(50))));
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "no room, so the record went to the pool");
         });
         assert!(tx
@@ -2702,20 +2549,12 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn an_end_past_its_deadline_gives_up_the_record_in_transit() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let (mut tx, mut rx) = pair::<i32>(512);
-        let fill = item_records(512) as i32;
-        for item in 0..fill {
-            tx.send(&item, None).expect("fills the ring");
-        }
+        let runtime = one_worker();
+        let (mut tx, mut rx, fill) = full_pair();
         // An unbounded record on the pool, so only `end`'s own deadline can end the wait.
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&-1, None));
-            let _ =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx))).await;
+            let _ = pending_after_a_poll(pending.as_mut()).await;
         });
         assert!(tx.transit.in_transit());
         let (done, watch) = mpsc::channel();

@@ -20,35 +20,12 @@ mod common;
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use common::{expected_sum, policy, COUNT as ITEMS, WAIT};
+use common::{child_sock, expected_sum, is_child, policy, spawn_child, COUNT as ITEMS, WAIT};
 use rsbinder_fmq::{MessageQueue, NOT_EMPTY};
 
-const CHILD_ENV: &str = "RSBINDER_FMQ_CHILD";
-const SOCK_ENV: &str = "RSBINDER_FMQ_SOCK";
 const CAPACITY: usize = 64;
-
-fn spawn_child(test_name: &str, sock: &PathBuf) -> Child {
-    let exe = std::env::current_exe().expect("current_exe");
-    common::spawn(
-        Command::new(exe)
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-            .env(CHILD_ENV, "1")
-            .env(SOCK_ENV, sock),
-    )
-}
-
-fn is_child() -> bool {
-    std::env::var_os(CHILD_ENV).is_some()
-}
-
-fn child_sock() -> std::os::unix::net::UnixStream {
-    let path: PathBuf = std::env::var_os(SOCK_ENV).unwrap().into();
-    common::connect_with_retry(&path)
-}
 
 /// Parent writes, child reads; the ring is far smaller than the stream, so both sides block.
 #[test]

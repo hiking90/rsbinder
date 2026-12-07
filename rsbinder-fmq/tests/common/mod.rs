@@ -221,6 +221,33 @@ pub fn accept_from(listener: &UnixListener, child: &mut Child) -> UnixStream {
     }
 }
 
+const CHILD_ENV: &str = "RSBINDER_FMQ_CHILD";
+const SOCK_ENV: &str = "RSBINDER_FMQ_SOCK";
+
+/// This test binary re-run as the child of `test_name`, told where the parent's socket is.
+pub fn child_command(test_name: &str, sock: &PathBuf) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .env(SOCK_ENV, sock);
+    cmd
+}
+
+pub fn spawn_child(test_name: &str, sock: &PathBuf) -> Child {
+    spawn(&mut child_command(test_name, sock))
+}
+
+/// Whether this process is a child made by [`child_command`].
+pub fn is_child() -> bool {
+    std::env::var_os(CHILD_ENV).is_some()
+}
+
+/// The child's connection to its parent's socket.
+pub fn child_sock() -> UnixStream {
+    let path: PathBuf = std::env::var_os(SOCK_ENV).unwrap().into();
+    connect_with_retry(&path)
+}
+
 pub fn spawn(cmd: &mut Command) -> Child {
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::inherit())

@@ -266,21 +266,9 @@ mod tests {
 
     /// The first page of one unlinked file, mapped read-write and read-only, each carved.
     pub(super) fn two_mappings() -> (Carve, RoCarve) {
+        use crate::shm::mapping::{read_write, unlinked_pages};
         use std::os::fd::AsFd;
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let page = rustix::param::page_size();
-        let path = std::env::temp_dir().join(format!(
-            "rsbinder-fmq-word-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, vec![0u8; page]).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
+        let (file, page) = unlinked_pages(1, &read_write());
         let rw = Mapping::map(file.as_fd(), 0, page as u64).unwrap();
         let ro = RoMapping::map(file.as_fd(), 0, page as u64).unwrap();
         (rw.carve(), ro.carve())

@@ -16,7 +16,7 @@ use crate::binder::{FromIBinder, Interface, Strong};
 use crate::error::{Result, StatusCode};
 use crate::parcel::Parcel;
 use crate::parcelable::{Deserialize, Serialize};
-use crate::signal::{PoolGate, Signal};
+use crate::signal::Signal;
 use crate::status::{BinderResult, ExceptionCode, Status};
 use crate::SIBinder;
 
@@ -26,11 +26,9 @@ use super::generated::rsbinder::stream::IStreamSource::{
 };
 #[cfg(feature = "tokio")]
 use super::pool::{on_pool, on_pool_reclaimable, on_wait_thread, Reclaim};
-#[cfg(feature = "tokio")]
-use super::EndDecision;
 use super::{
-    end_decision, status_from_fields, watch_death, Book, Ping, PingPolicy, ReceiverPolicy,
-    SinkPolicy,
+    end_decision, status_from_fields, watch_death, EndDecision, Ping, PingPolicy, ReceiverPolicy,
+    SinkPolicy, Transit,
 };
 
 // ---- Pinging a quiet peer (plan 2-24 D9) ----
@@ -323,45 +321,6 @@ where
 
 // ---- Producer ----
 
-/// Batch outcomes, written by the pool task: dropping a `*_async` future detaches, not cancels it.
-#[derive(Default)]
-struct Ledger {
-    /// Up while a batch is on its way; nothing may be sent past it, lest it arrive out of order.
-    gate: PoolGate<Book>,
-}
-
-impl Ledger {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
-        self.gate.lock()
-    }
-
-    fn lost(&self) -> i32 {
-        self.lock().lost
-    }
-
-    fn add_lost(&self, count: i32) {
-        self.lock().add_lost(count);
-    }
-
-    fn take_unreported(&self) -> Option<StatusCode> {
-        self.lock().unreported.take()
-    }
-
-    fn broken(&self) -> Option<StatusCode> {
-        self.lock().broken
-    }
-
-    /// Block until no batch is in transit.
-    fn wait_idle(&self) {
-        self.gate.join(None);
-    }
-
-    #[cfg(feature = "tokio")]
-    async fn idle_async(&self) {
-        self.gate.join_async().await;
-    }
-}
-
 /// What became of a batch, as far as the sender can tell.
 enum Outcome {
     /// Never handed to the transport, so it did not arrive.
@@ -387,7 +346,7 @@ fn certainly_not_delivered(e: StatusCode) -> bool {
 /// Batch and credit; `Drop`, the only exit, refunds an undelivered batch and counts it lost.
 struct BatchInTransit {
     credit: Arc<Credit>,
-    ledger: Arc<Ledger>,
+    ledger: Arc<Transit>,
     bytes: Vec<u8>,
     count: i32,
     outcome: Outcome,
@@ -395,8 +354,8 @@ struct BatchInTransit {
 
 impl BatchInTransit {
     /// The caller has taken one credit for `count` items.
-    fn new(credit: Arc<Credit>, ledger: Arc<Ledger>, count: i32) -> Self {
-        ledger.gate.begin();
+    fn new(credit: Arc<Credit>, ledger: Arc<Transit>, count: i32) -> Self {
+        ledger.begin();
         BatchInTransit {
             credit,
             ledger,
@@ -430,14 +389,9 @@ impl Drop for BatchInTransit {
             // The consumer never grants this credit back; the items are counted lost, not resent.
             self.credit.grant(1);
         }
-        // One critical section with the gate's lowering: a waiter that sees it down sees this.
-        self.ledger.gate.settle(|book| {
-            if let Some(e) = failure {
-                book.add_lost(self.count);
-                // Delivery unknown: the credit can neither be given back nor kept safely.
-                book.record_failure(e, !not_delivered);
-            }
-        });
+        let lost = if failure.is_some() { self.count } else { 0 };
+        // Delivery unknown breaks the stream: the credit can neither be given back nor kept safely.
+        self.ledger.settle(failure, lost, !not_delivered);
     }
 }
 
@@ -494,8 +448,8 @@ pub(super) struct Producer<T: ?Sized> {
     max_batch_bytes: usize,
     /// Set once a terminator has gone out, so `Drop` does not send a second one.
     ended: bool,
-    /// What became of the batches that left; shared with a pool task.
-    ledger: Arc<Ledger>,
+    /// What became of the batches that left; a pool task writes it even if its future is dropped.
+    ledger: Arc<Transit>,
     /// Lives as long as the producer; the consumer got its own reference in `onStart`.
     _source: SIBinder,
     /// The consumer's sink, pinged by a quiet credit wait.
@@ -541,7 +495,7 @@ impl<T: Serialize + ?Sized> Producer<T> {
             count: 0,
             max_batch_bytes: policy.max_batch_bytes.max(1),
             ended: false,
-            ledger: Arc::new(Ledger::default()),
+            ledger: Arc::new(Transit::default()),
             _source: source,
             sink: sink.clone(),
             ping: policy.ping,
@@ -571,7 +525,7 @@ impl<T: Serialize + ?Sized> Producer<T> {
 
     /// The error that broke the stream, if one has: a send whose delivery is unknown breaks it.
     fn usable(&self) -> Result<()> {
-        self.ledger.lock().usable()
+        self.ledger.usable()
     }
 
     /// Queue one item; `true` when the batch has reached its threshold and should go out.
@@ -634,7 +588,7 @@ impl<T: Serialize + ?Sized> Producer<T> {
 
     /// The last batch's failure, reported once; a broken stream reports it on every call.
     fn reported(&self) -> Result<()> {
-        self.ledger.lock().reported()
+        self.ledger.reported()
     }
 
     pub(super) fn terminate(
@@ -649,16 +603,8 @@ impl<T: Serialize + ?Sized> Producer<T> {
         // Don't overtake a pool batch; take its failure so the flush still sends what is queued.
         self.join_pool_batch();
         let stale = self.ledger.take_unreported();
-        let failed = match (self.flush(deadline), stale) {
-            (Err(e), _) => {
-                // Nothing will send what that flush left queued.
-                self.abandon_pending();
-                Some(e)
-            }
-            (Ok(()), stale) => stale,
-        };
-        let canceled = self.credit.is_canceled();
-        let decision = end_decision(failed, false, canceled, self.ledger.lost(), exception);
+        let flushed = self.flush(deadline);
+        let decision = self.decide_end(flushed, stale, exception);
         decision.send(|truncated| match truncated {
             Some(truncated) => {
                 self.peer
@@ -741,7 +687,7 @@ impl<T: Serialize + ?Sized> Producer<T> {
         // As in `terminate`.
         self.ledger.idle_async().await;
         // Put back if the future is dropped at the await below, so `Drop` still reports it.
-        struct Stale(Arc<Ledger>, Option<StatusCode>);
+        struct Stale(Arc<Transit>, Option<StatusCode>);
         impl Stale {
             fn take(mut self) -> Option<StatusCode> {
                 self.1.take()
@@ -750,23 +696,14 @@ impl<T: Serialize + ?Sized> Producer<T> {
         impl Drop for Stale {
             fn drop(&mut self) {
                 if let Some(e) = self.1.take() {
-                    self.0.lock().unreported.get_or_insert(e);
+                    self.0.put_back_unreported(e);
                 }
             }
         }
         let stale = Stale(self.ledger.clone(), self.ledger.take_unreported());
         let flushed = self.flush_async(deadline).await;
-        let failed = match (flushed, stale.take()) {
-            (Err(e), _) => {
-                // Nothing will send what that flush left queued.
-                self.abandon_pending();
-                Some(e)
-            }
-            (Ok(()), stale) => stale,
-        };
         // As in `terminate`; the end goes out from the pool, so the decision is taken apart here.
-        let canceled = self.credit.is_canceled();
-        let decision = end_decision(failed, false, canceled, self.ledger.lost(), exception);
+        let decision = self.decide_end(flushed, stale.take(), exception);
         let EndDecision::Send { truncated, failed } = decision else {
             self.ended = true;
             return Err(StatusCode::DeadObject);
@@ -843,6 +780,25 @@ impl<T: ?Sized> Producer<T> {
                 None
             }
         }
+    }
+
+    /// How the stream ends after the last flush; `stale` is the failure taken before that flush.
+    fn decide_end(
+        &mut self,
+        flushed: Result<()>,
+        stale: Option<StatusCode>,
+        exception: i32,
+    ) -> EndDecision {
+        let failed = match flushed {
+            Err(e) => {
+                // Nothing will send what that flush left queued.
+                self.abandon_pending();
+                Some(e)
+            }
+            Ok(()) => stale,
+        };
+        let canceled = self.credit.is_canceled();
+        end_decision(failed, false, canceled, self.ledger.lost(), exception)
     }
 
     /// Give up on what is queued: counted lost and taken out, so nothing counts it twice.
@@ -1648,6 +1604,8 @@ impl Peer<dyn IStreamSource> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "tokio")]
+    use super::super::rt_tests::{a_full_blocking_pool, one_worker, pending_after_a_poll};
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -1848,12 +1806,12 @@ mod tests {
             .expect("a local sink");
             let credit = Arc::new(Credit::default());
             credit.grant(1);
-            let ledger = Arc::new(Ledger::default());
+            let ledger = Arc::new(Transit::default());
 
             assert!(credit.try_credit());
             let mut batch = BatchInTransit::new(credit.clone(), ledger.clone(), 3);
             batch.bytes = vec![0; 12];
-            assert!(ledger.gate.busy(), "{way:?}");
+            assert!(ledger.in_transit(), "{way:?}");
 
             match way {
                 Way::Accepted => batch.send(&peer),
@@ -1877,7 +1835,7 @@ mod tests {
 
             let delivered = matches!(way, Way::Accepted);
             let unknown = matches!(way, Way::FailedWithoutSayingWhich | Way::UnwoundInTheCall);
-            assert!(!ledger.gate.busy(), "{way:?}: nothing may wait on it");
+            assert!(!ledger.in_transit(), "{way:?}: nothing may wait on it");
             assert_eq!(
                 credit.lock().available,
                 u64::from(!delivered && !unknown),
@@ -2123,10 +2081,7 @@ mod tests {
         let binder = BnStreamSink::new_binder(RefusingSink(recorded.clone())).as_binder();
         let sink = Producer::<i32>::open(&binder, &SinkPolicy::default()).expect("a local sink");
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let handle = runtime.handle().clone();
         runtime.shutdown_background();
 
@@ -2172,10 +2127,7 @@ mod tests {
         sink.r#onStart(&source, 4).expect("onStart");
         rx.stream.lock().drained = 1;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let handle = runtime.handle().clone();
         runtime.shutdown_background();
 
@@ -2455,10 +2407,7 @@ mod tests {
     #[test]
     fn a_send_async_out_of_credit_times_out_and_the_item_is_not_queued() {
         let timeout = Duration::from_millis(50);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let (mut rx, sink_binder) = Consumer::<i32>::new(&receiver_policy(1, 4));
         let mut sink = Producer::<i32>::open(&sink_binder, &sink_policy(4, 1)).expect("open");
         runtime
@@ -2969,28 +2918,13 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn dropping_a_producer_sends_a_batch_the_pool_never_started() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
-            .build()
-            .expect("runtime");
-        let (holding, held) = mpsc::channel();
-        let (release, hold) = mpsc::channel::<()>();
-        let blocker = runtime.spawn_blocking(move || {
-            holding.send(()).expect("the test waits");
-            let _ = hold.recv();
-        });
-        held.recv_timeout(Duration::from_secs(5))
-            .expect("the pool's one thread is taken");
+        let (runtime, release) = a_full_blocking_pool();
 
         // One `i32` fills a 4-byte batch, and the opening credit covers it.
         let (mut tx, mut rx) = pair::<i32>(4, 4, 4);
         runtime.block_on(async {
             let mut pending = std::pin::pin!(tx.send_async(&7, None));
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(pending.as_mut(), cx).is_pending())
-            })
-            .await;
+            let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(
                 polled,
                 "the batch goes to the pool, which has no free thread"
@@ -3004,7 +2938,6 @@ mod tests {
         });
         let ended = dropped.recv_timeout(Duration::from_secs(2));
         release.send(()).expect("the blocker waits");
-        runtime.block_on(blocker).expect("blocker");
         ended.expect("the drop waited for a pool thread to start the batch");
 
         assert_eq!(
@@ -3092,10 +3025,7 @@ mod tests {
         // Only the ping target is remote; this test takes no death link on it.
         rx.stream.lock().source_binder = Some(remote_source);
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
+        let runtime = one_worker();
         let handle = runtime.handle().clone();
         runtime.shutdown_background();
 
