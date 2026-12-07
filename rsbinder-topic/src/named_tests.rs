@@ -22,6 +22,7 @@ use crate::aidl::SubscribeRequest::SubscribeRequest;
 use crate::aidl::TopicEndpoint::TopicEndpoint;
 use crate::connect_tests::Unflagged;
 use crate::layout::{self, Stored, HEADER_OFFSET, MIN_RING, VERSION};
+use crate::loan_tests::lend;
 use crate::named::{
     BEFORE_DRAIN_ENDS, BEFORE_INTERRUPT, BEFORE_LOOKING, BEFORE_REPLACE, BETWEEN_LOOKS,
 };
@@ -404,15 +405,6 @@ fn pooled(depth: usize) -> PublisherBuilder<Bytes, EventTopic> {
         .lend(4096)
         .lend_keep(depth)
         .max_loans(1)
-}
-
-/// Lend a slot, write `value` into it and publish it; the slot's number.
-fn lend(publisher: &Publisher<Bytes>, value: &[u8]) -> u32 {
-    let mut loan = publisher.loan_slice(value.len()).unwrap();
-    loan.copy_from_slice(value);
-    let slot = loan.slot();
-    loan.publish().unwrap();
-    slot
 }
 
 /// Samples drain a replaced publisher as values do, each in its slot, then read the next one.

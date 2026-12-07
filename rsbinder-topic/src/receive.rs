@@ -276,41 +276,39 @@ impl<T: Payload, L: Loads> TypedReader<T, L> {
         latest: bool,
         copy: impl Fn(&PoolReader, Loan, &mut Vec<u8>) -> Result<(), Unpinned>,
     ) -> Result<T, RecvError> {
-        if self.corrupted {
-            return Err(RecvError::Closed(Closed::Corrupted));
-        }
-        self.gave_up_loans = false;
-        let mut retries = 0;
-        loop {
-            let taken = if latest {
-                self.reader.try_latest()
-            } else {
-                self.reader.try_recv()
-            };
-            let loan = match taken {
-                Ok(Taken::Item { mut record, .. }) => {
-                    return T::decode(&mut record).map_err(RecvError::Decode)
-                }
-                Ok(Taken::Loan { loan, .. }) => loan,
-                // The loan lost last was the newest: `lost_loan` decides what the caller gets.
-                Ok(Taken::Empty) if retries > 0 => return Err(self.lost_loan()),
-                other => return Err(not_a_value(other)),
-            };
-            let copied = match &self.pool {
-                Some(pool) => copy(pool, loan, &mut self.loaned),
-                None => Err(NO_POOL),
-            };
-            if goes_on(latest, &copied, &mut retries) {
-                continue;
+        let decode = |mut record: Record<'_>| T::decode(&mut record).map_err(RecvError::Decode);
+        match self.take(latest, decode, copy)? {
+            Took::Item(value) => Ok(value),
+            Took::Loan(..) => {
+                let len = self.loaned.len();
+                T::decode(&mut Record::new(&mut self.loaned, len)).map_err(RecvError::Decode)
             }
-            self.loaned(copied)?;
-            let len = self.loaned.len();
-            return T::decode(&mut Record::new(&mut self.loaned, len)).map_err(RecvError::Decode);
         }
     }
 
     /// The next value (the newest with `latest`) in the reader's buffer or a slot this call pins.
     pub(crate) fn take_held(&mut self, latest: bool) -> Result<Held, RecvError> {
+        let ring = |record: Record<'_>| Ok(record.bytes().len());
+        Ok(
+            match self.take(latest, ring, |pool, loan, _| pool.pin(loan))? {
+                Took::Item(len) => Held::Ring { len },
+                Took::Loan(loan, at) => Held::Slot {
+                    slot: loan.slot,
+                    len: loan.len as usize,
+                    at,
+                },
+            },
+        )
+    }
+
+    /// The next record (the newest with `latest`): an item as `item` reads it, or a loan `take_in`
+    /// copied or pinned; a `latest` whose loan was taken back first looks again.
+    fn take<R>(
+        &mut self,
+        latest: bool,
+        item: impl Fn(Record<'_>) -> Result<R, RecvError>,
+        take_in: impl Fn(&PoolReader, Loan, &mut Vec<u8>) -> Result<(), Unpinned>,
+    ) -> Result<Took<R>, RecvError> {
         if self.corrupted {
             return Err(RecvError::Closed(Closed::Corrupted));
         }
@@ -323,28 +321,21 @@ impl<T: Payload, L: Loads> TypedReader<T, L> {
                 self.reader.try_recv()
             };
             let (loan, at) = match taken {
-                Ok(Taken::Item { record, .. }) => {
-                    let len = record.bytes().len();
-                    return Ok(Held::Ring { len });
-                }
+                Ok(Taken::Item { record, .. }) => return item(record).map(Took::Item),
                 Ok(Taken::Loan { loan, at, .. }) => (loan, at),
                 // The loan lost last was the newest: `lost_loan` decides what the caller gets.
                 Ok(Taken::Empty) if retries > 0 => return Err(self.lost_loan()),
                 other => return Err(not_a_value(other)),
             };
-            let pinned = match &self.pool {
-                Some(pool) => pool.pin(loan),
+            let taken_in = match &self.pool {
+                Some(pool) => take_in(pool, loan, &mut self.loaned),
                 None => Err(NO_POOL),
             };
-            if goes_on(latest, &pinned, &mut retries) {
+            if goes_on(latest, &taken_in, &mut retries) {
                 continue;
             }
-            self.loaned(pinned)?;
-            return Ok(Held::Slot {
-                slot: loan.slot,
-                len: loan.len as usize,
-                at,
-            });
+            self.loaned(taken_in)?;
+            return Ok(Took::Loan(loan, at));
         }
     }
 
@@ -448,6 +439,14 @@ pub(crate) enum Held {
     Ring { len: usize },
     /// A slot of the pool, pinned, named by the record that starts at `at`.
     Slot { slot: u32, len: usize, at: u64 },
+}
+
+/// What [`TypedReader::take`] found.
+enum Took<R> {
+    /// An item, as the caller read it.
+    Item(R),
+    /// A loan taken in, and where its record ends.
+    Loan(Loan, u64),
 }
 
 const NO_POOL: Unpinned = Unpinned::Corrupted("a loan from a publisher without a pool");

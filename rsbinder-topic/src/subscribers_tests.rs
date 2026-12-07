@@ -23,7 +23,7 @@ fn publisher() -> Publisher<Bytes> {
     Publisher::<Bytes>::events().build().unwrap()
 }
 
-fn subscribe(publisher: &Publisher<Bytes>) -> Subscriber<Bytes> {
+pub(crate) fn subscribe(publisher: &Publisher<Bytes>) -> Subscriber<Bytes> {
     Subscriber::<Bytes>::builder()
         .start_at(Start::Next)
         .subscribe(&publisher.as_binder())

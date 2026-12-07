@@ -630,26 +630,6 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         drop(state);
     }
 
-    /// The futex wakes this topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn wakes(&self) -> u64 {
-        self.lock().writer.wakes()
-    }
-
-    /// The wake bytes this topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn sends(&self) -> u64 {
-        self.lock().links.sends()
-    }
-
     /// Write `value` as one record.
     pub(crate) fn publish(&self, value: &T) -> Result<(), PublishError> {
         self.publish_all([value]).map(drop)
@@ -836,6 +816,24 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         state.announce();
         state.prune();
         Ok(records.len())
+    }
+}
+
+/// What the tests read.
+#[cfg(all(
+    test,
+    not(loom),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+impl<T: Payload, S: Stores> TypedWriter<T, S> {
+    /// The futex wakes this topic has sent.
+    pub(crate) fn wakes(&self) -> u64 {
+        self.lock().writer.wakes()
+    }
+
+    /// The wake bytes this topic has sent.
+    pub(crate) fn sends(&self) -> u64 {
+        self.lock().links.sends()
     }
 }
 

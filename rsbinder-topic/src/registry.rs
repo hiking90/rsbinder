@@ -211,17 +211,7 @@ impl Registry {
 
     /// What the registry holds and did.
     pub fn stats(&self) -> RegistryStats {
-        let counts = self.shared.lock().table.counts();
-        RegistryStats {
-            topics: counts.topics,
-            watched: counts.watched,
-            watchers: counts.watchers,
-            notices_sent: counts.sent,
-            notices_failed: counts.failed,
-            owed: counts.owed,
-            notices_retried: counts.retried,
-            owed_dropped: counts.dropped,
-        }
+        self.shared.lock().table.counts()
     }
 }
 

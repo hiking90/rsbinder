@@ -344,8 +344,6 @@ impl Stores for Stored {
 /// Topic memory as a reader reaches it: loads, and nothing that stores.
 pub(crate) struct Loaded {
     write: Word<RoWord64>,
-    magic: Word<RoWord32>,
-    version: Word<RoWord32>,
     seq: Word<RoWord32>,
     tail: Word<RoWord64>,
     last: Word<RoWord64>,
@@ -360,8 +358,6 @@ impl Loaded {
         assert!(capacity != 0 && capacity % 8 == 0, "a ring off the grid");
         Ok(Self {
             write: carve.word64(topic::WRITE)?,
-            magic: carve.word32(topic::MAGIC)?,
-            version: carve.word32(topic::VERSION)?,
             seq: carve.word32(topic::SEQ)?,
             tail: carve.word64(topic::TAIL)?,
             last: carve.word64(topic::LAST)?,
@@ -376,17 +372,6 @@ impl Loaded {
         Seq {
             word: self.seq.clone(),
         }
-    }
-
-    /// Whether the two words that say what this memory is hold what this crate writes there.
-    fn marked(&self) -> Result<()> {
-        if self.magic.load() != TOPIC_MAGIC {
-            return Err(Error::BadValue("received memfd is not topic memory"));
-        }
-        if self.version.load() != VERSION {
-            return Err(Error::BadValue("topic memory of another layout version"));
-        }
-        Ok(())
     }
 }
 
@@ -471,17 +456,19 @@ pub(crate) fn create_topic(ring_bytes: usize) -> Result<(OwnedFd, Stored)> {
 /// Map topic memory a publisher sent, read-only, once the fd, its size and its marks pass.
 pub(crate) fn map_topic(fd: BorrowedFd<'_>, max_ring: usize) -> Result<Loaded> {
     check_target()?;
-    let (capacity, carve) = received(fd, |size| {
+    let (capacity, mut carve) = received(fd, |size| {
         usize::try_from(size)
             .ok()
             .and_then(|size| size.checked_sub(topic::RING))
             .filter(|ring| ring % 8 == 0 && (MIN_RING..=MAX_RING.min(max_ring)).contains(ring))
             .ok_or(Error::BadValue("topic memory of a size outside the bounds"))
     })?;
+    let not_topic = "received memfd is not topic memory";
+    expect_word(&mut carve, topic::MAGIC, TOPIC_MAGIC, not_topic)?;
+    let other_version = "topic memory of another layout version";
+    expect_word(&mut carve, topic::VERSION, VERSION, other_version)?;
     // The pieces share the mapping, so a `Seq` taken from the view outlives a dropped reader.
-    let loaded = Loaded::carve(carve, capacity)?;
-    loaded.marked()?;
-    Ok(loaded)
+    Loaded::carve(carve, capacity)
 }
 
 /// Where the words between the counters and the ring start: magic, version, `seq` and the rest.
@@ -914,8 +901,6 @@ mod heap {
             let ro = |word: &Word<AtomicU64>| word.as_ro().expect("a target with `RoWord64`");
             Loaded {
                 write: ro(&s.write),
-                magic: s.magic.as_ro(),
-                version: s.version.as_ro(),
                 seq: s.seq.as_ro(),
                 tail: ro(&s.tail),
                 last: ro(&s.last),

@@ -13,14 +13,8 @@ use crate::aidl::ITopic::{ITopic, ERROR_CLOSED, TOPIC_EVENT};
 use crate::aidl::SubscriberStatus::SubscriberStatus;
 use crate::aidl::TopicStatus::TopicStatus;
 use crate::publish::{may_inspect, SHELL_UID};
-use crate::{Bytes, Publisher, Start, Subscriber};
-
-fn subscribe(publisher: &Publisher<Bytes>) -> Subscriber<Bytes> {
-    Subscriber::<Bytes>::builder()
-        .start_at(Start::Next)
-        .subscribe(&publisher.as_binder())
-        .unwrap()
-}
+use crate::subscribers_tests::subscribe;
+use crate::{Bytes, Publisher, Subscriber};
 
 #[test]
 fn the_status_is_what_the_publishers_stats_read_with_the_topics_shape() {
