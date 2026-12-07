@@ -571,7 +571,7 @@ impl ValueType {
                     let enum_name = crate::escape_rust_keyword(enum_name);
                     let member_name = crate::escape_rust_keyword(member_name);
                     // `enum_type` is the enum's resolved name: look it up as is, never re-bind it.
-                    match parser::lookup_decl_from_canonical(enum_type) {
+                    match parser::locate_canonical(enum_type) {
                         Some(lookup_decl) => {
                             if let Some(path) = parser::builtin_rust_path(&lookup_decl.ns) {
                                 return format!(

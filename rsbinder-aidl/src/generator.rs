@@ -887,6 +887,21 @@ fn template() -> &'static tera::Tera {
     })
 }
 
+fn render(name: &str, context: &tera::Context) -> Result<String, AidlError> {
+    template()
+        .render(name, context)
+        .map_err(|e| AidlError::Template {
+            message: format!("failed to render the {name} template"),
+            source: Box::new(e),
+        })
+}
+
+/// AOSP `kMaxUserSetMethodId` (`transaction_ids.h`): ids above it are the meta methods.
+const MAX_USER_SET_METHOD_ID: u32 = 16_777_114;
+
+/// Associated items `declare_binder_enum!` defines; a same-named constant in the impl is E0201.
+const BINDER_ENUM_ITEMS: &[&str] = &["get", "enum_values"];
+
 // Union has no render entry point — `decl_union` renders directly.
 
 /// One generated constant: `(identifier, type declaration, initializer,
@@ -1049,7 +1064,6 @@ pub struct InterfaceRender {
 /// which the runtime names without the table.
 pub fn function_names(fn_members: &[FnMembers]) -> Vec<String> {
     const MAX_SKIP: u32 = 10;
-    const MAX_USER_SET_METHOD_ID: u32 = 16_777_114;
 
     let mut next_implicit = 0;
     let ids: Vec<(u32, &str)> = fn_members
@@ -1237,12 +1251,7 @@ pub fn render_interface(r: &InterfaceRender) -> Result<String, AidlError> {
     context.insert("deprecated", &r.deprecated);
     context.insert("function_names", &r.function_names);
 
-    template()
-        .render("interface", &context)
-        .map_err(|e| AidlError::Template {
-            message: "failed to render the interface template".to_string(),
-            source: Box::new(e),
-        })
+    render("interface", &context)
 }
 
 /// Inputs for [`render_parcelable`].
@@ -1295,12 +1304,7 @@ pub fn render_parcelable(r: &ParcelableRender) -> Result<String, AidlError> {
     };
     context.insert("generics", &generics);
 
-    template()
-        .render("parcelable", &context)
-        .map_err(|e| AidlError::Template {
-            message: "failed to render the parcelable template".to_string(),
-            source: Box::new(e),
-        })
+    render("parcelable", &context)
 }
 
 /// Inputs for [`render_enum`].
@@ -1331,12 +1335,7 @@ pub fn render_enum(r: &EnumRender) -> Result<String, AidlError> {
     context.insert("members", &r.members);
     context.insert("deprecated", &r.deprecated);
 
-    template()
-        .render("enum", &context)
-        .map_err(|e| AidlError::Template {
-            message: "failed to render the enum template".to_string(),
-            source: Box::new(e),
-        })
+    render("enum", &context)
 }
 
 /// One out/inout arg written back to the reply in `on_transact`.
@@ -1547,11 +1546,7 @@ fn make_fn_member(
 
     let generator =
         if parser::has_annotation(&method.annotation_list, parser::AnnotationType::IsNullable) {
-            let nullable_span = method
-                .annotation_list
-                .iter()
-                .find(|a| a.annotation == "@nullable")
-                .and_then(|a| a.annotation_span);
+            let nullable_span = parser::nullable_span(&method.annotation_list);
             method.r#type.to_generator()?.nullable_at(nullable_span)?
         } else {
             method.r#type.to_generator()?
@@ -1657,19 +1652,13 @@ fn validate_transaction_codes(decl: &parser::InterfaceDecl) -> Result<(), AidlEr
         return Ok(());
     }
 
-    let source_name = parser::current_source_name();
-    let source_text = parser::current_source_text();
-    let span_of = |span: Option<(usize, usize)>| {
-        let (start, end) = span.unwrap_or((0, 0));
-        SourceSpan::new(start.into(), end - start)
-    };
-
     // AOSP rule: explicit transaction codes are all-or-nothing.
     if explicit_count < decl.method_list.len() {
+        let (src, span) = Generator::diagnostic_at(decl.name_span);
         return Err(SemanticError::MixedTransactionIds {
             interface: decl.name.clone(),
-            src: NamedSource::new(&source_name, source_text.clone()),
-            span: span_of(decl.name_span),
+            src,
+            span,
         }
         .into());
     }
@@ -1681,51 +1670,55 @@ fn validate_transaction_codes(decl: &parser::InterfaceDecl) -> Result<(), AidlEr
             continue;
         };
         if code < 0 {
+            let (src, span) = Generator::diagnostic_at(method.intvalue_span);
             return Err(SemanticError::NegativeTransactionCode {
                 interface: decl.name.clone(),
                 method: method.identifier.clone(),
                 code,
-                src: NamedSource::new(&source_name, source_text.clone()),
-                span: span_of(method.intvalue_span),
+                src,
+                span,
             }
             .into());
         }
         if code > u32::MAX as i64 {
+            let (src, span) = Generator::diagnostic_at(method.intvalue_span);
             return Err(SemanticError::TransactionCodeOverflow {
                 interface: decl.name.clone(),
                 method: method.identifier.clone(),
                 code,
-                src: NamedSource::new(&source_name, source_text.clone()),
-                span: span_of(method.intvalue_span),
+                src,
+                span,
             }
             .into());
         }
         // AOSP `transaction_ids.h`: the top 100 IDs are meta methods the dup check can't see.
-        const K_MAX_USER_SET_METHOD_ID: i64 = 16_777_114;
-        if code > K_MAX_USER_SET_METHOD_ID {
+        if code > i64::from(MAX_USER_SET_METHOD_ID) {
+            let (src, span) = Generator::diagnostic_at(method.intvalue_span);
             return Err(SemanticError::TransactionCodeReserved {
                 interface: decl.name.clone(),
                 method: method.identifier.clone(),
                 code,
-                src: NamedSource::new(&source_name, source_text.clone()),
-                span: span_of(method.intvalue_span),
+                src,
+                span,
             }
             .into());
         }
         if let Some((prev_name, prev_span)) =
             seen.insert(code, (method.identifier.as_str(), method.identifier_span))
         {
+            let (src, span) = Generator::diagnostic_at(prev_span);
+            let (related_src, related_span) = Generator::diagnostic_at(method.identifier_span);
             return Err(SemanticError::DuplicateTransactionCode {
                 interface: decl.name.clone(),
                 method1: prev_name.to_owned(),
                 method2: method.identifier.clone(),
                 code,
-                src: NamedSource::new(&source_name, source_text.clone()),
-                span: span_of(prev_span),
+                src,
+                span,
                 related: vec![DuplicateCodeRelated {
                     method: method.identifier.clone(),
-                    src: NamedSource::new(&source_name, source_text.clone()),
-                    span: span_of(method.identifier_span),
+                    src: related_src,
+                    span: related_span,
                 }],
             }
             .into());
@@ -1780,14 +1773,6 @@ impl Generator {
         }
     }
 
-    fn new_context(&self) -> tera::Context {
-        let mut context = tera::Context::new();
-
-        context.insert("crate", self.get_crate_name());
-
-        context
-    }
-
     /// Does nothing; kept for API compatibility.
     ///
     /// Constants and enum members are resolved on first use from the parsed
@@ -1810,6 +1795,18 @@ impl Generator {
     pub fn declarations(
         &self,
         decls: &Vec<parser::Declaration>,
+        indent: usize,
+    ) -> Result<String, AidlError> {
+        self.declarations_of(decls, indent)
+    }
+
+    fn nested_types(members: &[parser::Declaration]) -> impl Iterator<Item = &parser::Declaration> {
+        members.iter().filter(|m| m.is_variable().is_none())
+    }
+
+    fn declarations_of<'a>(
+        &self,
+        decls: impl IntoIterator<Item = &'a parser::Declaration>,
         indent: usize,
     ) -> Result<String, AidlError> {
         // Templates read `self.is_crate`, type paths a thread-local: set per call so both agree.
@@ -1878,13 +1875,68 @@ impl Generator {
 
     /// Diagnostic, with the current source context, for a declaration Rust cannot represent.
     fn decl_error(message: impl Into<String>, span: Option<(usize, usize)>) -> AidlError {
-        let (src, span) = Self::diagnostic_at(span);
-        SemanticError::InvalidOperation {
-            message: message.into(),
-            src,
-            span,
+        parser::invalid_operation(message, span, "")
+    }
+
+    /// Every kind but a parcelable naming a `rust_type` refuses `@JavaOnlyStableParcelable`.
+    fn ensure_not_java_only(
+        kind: &str,
+        name: &str,
+        annotation_list: &[parser::Annotation],
+        name_span: Option<(usize, usize)>,
+    ) -> Result<(), AidlError> {
+        if !parser::has_annotation(
+            annotation_list,
+            parser::AnnotationType::JavaOnlyStableParcelable,
+        ) {
+            return Ok(());
         }
-        .into()
+        Err(Self::decl_error(
+            format!(
+                "{kind} '{name}' is annotated @JavaOnlyStableParcelable: its definition lives \
+                 in Java, so no Rust type can be generated"
+            ),
+            name_span,
+        ))
+    }
+
+    /// AOSP `GetScopedAnnotation`: nested types inherit it; own annotation needs no decl map.
+    fn is_vintf(annotation_list: &[parser::Annotation], ns: &Namespace) -> bool {
+        parser::has_annotation(annotation_list, parser::AnnotationType::VintfStability)
+            || parser::is_vintf_scoped(ns)
+    }
+
+    /// The `@Descriptor` override, or the canonical name.
+    fn descriptor_of(
+        annotation_list: &[parser::Annotation],
+        ns: &Namespace,
+    ) -> Result<String, AidlError> {
+        Ok(
+            parser::get_descriptor_from_annotation_list(annotation_list)?
+                .unwrap_or_else(|| ns.to_string(Namespace::AIDL)),
+        )
+    }
+
+    fn const_member(
+        generator: &crate::type_generator::TypeGenerator,
+        var: &parser::VariableDecl,
+    ) -> Result<ConstMember, AidlError> {
+        Ok((
+            var.const_identifier(),
+            generator.const_type_decl()?,
+            generator.init_value(
+                var.const_expr.as_ref(),
+                InitParam::builder().with_const(true),
+            )?,
+            deprecated_attr(var.deprecated.as_ref()),
+        ))
+    }
+
+    fn field_init_param(&self, is_vintf: bool) -> InitParam {
+        InitParam::builder()
+            .with_const(false)
+            .with_vintf(is_vintf)
+            .with_crate_name(self.get_crate_name())
     }
 
     /// AOSP `AidlVariableDeclaration::CheckValid`: no `void` (array/nullable: new_with_type).
@@ -1907,18 +1959,7 @@ impl Generator {
 
     /// Builds a declaration diagnostic's `(NamedSource, SourceSpan)` from a current-source span.
     fn diagnostic_at(span: Option<(usize, usize)>) -> (NamedSource<String>, SourceSpan) {
-        let (start, end) = span.unwrap_or((0, 0));
-        let source = parser::current_source_text();
-        let (start, end) = if source.is_empty() {
-            (start, end)
-        } else {
-            let start = start.min(source.len());
-            (start, end.clamp(start, source.len()))
-        };
-        (
-            NamedSource::new(parser::current_source_name(), source),
-            SourceSpan::new(start.into(), end - start),
-        )
+        parser::diagnostic_at(span, "")
     }
 
     /// AOSP `AidlParcelable::CheckValid`: every `@FixedSize` field must itself be fixed size.
@@ -1967,16 +2008,17 @@ impl Generator {
         owner: &str,
     ) -> Result<(), AidlError> {
         for name in generator.referenced_user_types() {
-            let Some(lookup) = parser::lookup_decl_from_name(name, Namespace::AIDL) else {
+            let Some(lookup) = parser::locate_decl(name) else {
                 continue;
             };
             if parser::is_vintf_scoped(&lookup.ns) {
                 continue;
             }
             // AOSP `IsStableApiParcelable`: a `rust_type` parcelable has nothing to annotate.
-            if matches!(&lookup.decl, parser::Declaration::Parcelable(decl)
-                if !decl.rust_type.is_empty())
-            {
+            let has_rust_type = lookup.with(|decl| {
+                matches!(decl, parser::Declaration::Parcelable(decl) if !decl.rust_type.is_empty())
+            });
+            if has_rust_type == Some(true) {
                 continue;
             }
             let (src, span) = Self::diagnostic_at(generator.type_span());
@@ -1994,31 +2036,16 @@ impl Generator {
 
     fn decl_interface(
         &self,
-        arg_decl: &parser::InterfaceDecl,
+        decl: &parser::InterfaceDecl,
         indent: usize,
     ) -> Result<String, AidlError> {
-        let mut decl = arg_decl.clone();
-
-        if parser::has_annotation(
+        Self::ensure_not_java_only(
+            "interface",
+            &decl.name,
             &decl.annotation_list,
-            parser::AnnotationType::JavaOnlyStableParcelable,
-        ) {
-            return Err(Self::decl_error(
-                format!(
-                    "interface '{}' is annotated @JavaOnlyStableParcelable: its definition \
-                     lives in Java, so no Rust type can be generated",
-                    decl.name
-                ),
-                decl.name_span,
-            ));
-        }
-        // AOSP `GetScopedAnnotation`: nested types inherit it; own annotation needs no decl map.
-        let is_vintf = parser::has_annotation(
-            &decl.annotation_list,
-            parser::AnnotationType::VintfStability,
-        ) || parser::is_vintf_scoped(&decl.namespace);
-
-        decl.pre_process();
+            decl.name_span,
+        )?;
+        let is_vintf = Self::is_vintf(&decl.annotation_list, &decl.namespace);
 
         let mut const_members = Vec::new();
         let mut fn_members = Vec::new();
@@ -2039,18 +2066,10 @@ impl Generator {
             }
             Self::ensure_declarable(&generator, &decl.name, &constant.identifier)?;
             Self::ensure_constant_type(&generator, &decl.name, &constant.identifier)?;
-            const_members.push((
-                constant.const_identifier(),
-                generator.const_type_decl()?,
-                generator.init_value(
-                    constant.const_expr.as_ref(),
-                    InitParam::builder().with_const(true),
-                )?,
-                deprecated_attr(constant.deprecated.as_ref()),
-            ));
+            const_members.push(Self::const_member(&generator, constant)?);
         }
 
-        validate_transaction_codes(&decl)?;
+        validate_transaction_codes(decl)?;
 
         let vintf_owner = is_vintf.then_some(decl.name.as_str());
         // AOSP Java `GeneratePermissionMethod`: an interface-level expression guards every method.
@@ -2182,20 +2201,11 @@ impl Generator {
         }
         let nested = &self.declarations(&decl.members, indent + 1)?;
 
-        let namespace = parser::get_descriptor_from_annotation_list(&decl.annotation_list)?
-            .unwrap_or_else(|| decl.namespace.to_string(Namespace::AIDL));
-
-        // AIDL allows keyword names; `Bn`/`Bp`-prefixed names are never keywords.
-        let escaped_name = crate::escape_rust_keyword(&decl.name).into_owned();
+        let namespace = Self::descriptor_of(&decl.annotation_list, &decl.namespace)?;
 
         let function_names = self.trace.then(|| function_names(&fn_members));
         let rendered = render_interface(&InterfaceRender {
             crate_name: self.get_crate_name().to_string(),
-            module: escaped_name.clone(),
-            name: escaped_name,
-            namespace,
-            bn_name: format!("Bn{stem}"),
-            bp_name: format!("Bp{stem}"),
             const_members,
             fn_members,
             oneway: decl.oneway,
@@ -2207,6 +2217,7 @@ impl Generator {
             hash: self.hash.clone(),
             deprecated: deprecated_attr(decl.deprecated.as_ref()),
             function_names,
+            ..InterfaceRender::new(decl.name.as_str(), namespace)
         })?;
 
         Ok(add_indent(indent, rendered.trim()))
@@ -2214,16 +2225,10 @@ impl Generator {
 
     fn decl_parcelable(
         &self,
-        arg_decl: &parser::ParcelableDecl,
+        decl: &parser::ParcelableDecl,
         indent: usize,
     ) -> Result<String, AidlError> {
-        let mut decl = arg_decl.clone();
-
-        // AOSP `GetScopedAnnotation`: nested types inherit it; own annotation needs no decl map.
-        let is_vintf = parser::has_annotation(
-            &decl.annotation_list,
-            parser::AnnotationType::VintfStability,
-        ) || parser::is_vintf_scoped(&decl.namespace);
+        let is_vintf = Self::is_vintf(&decl.annotation_list, &decl.namespace);
 
         // A named `rust_type` is representable; Java/NDK/C++ markers describe other backends.
         if !decl.rust_type.is_empty() {
@@ -2289,11 +2294,8 @@ pub mod {mod} {{
             ));
         }
 
-        decl.pre_process();
-
         let mut constant_members = Vec::new();
         let mut members = Vec::new();
-        let mut declarations = Vec::new();
 
         let owner_name = decl.name.as_str();
         // Not scoped: a nested parcelable does not inherit `@FixedSize`.
@@ -2306,8 +2308,8 @@ pub mod {mod} {{
         // Parse struct variables only.
         let mut field_names = std::collections::HashSet::new();
         let mut constant_names = std::collections::HashSet::new();
-        for decl in &decl.members {
-            if let Some(var) = decl.is_variable() {
+        for member in &decl.members {
+            if let Some(var) = member.is_variable() {
                 let generator = var.r#type.to_generator()?;
                 // AOSP `AidlStructuredParcelable::CheckValid`: a duplicate is rustc E0124/E0428.
                 let names = if var.constant {
@@ -2367,15 +2369,7 @@ pub mod {mod} {{
                 }
 
                 if var.constant {
-                    constant_members.push((
-                        var.const_identifier(),
-                        generator.const_type_decl()?,
-                        generator.init_value(
-                            var.const_expr.as_ref(),
-                            InitParam::builder().with_const(true),
-                        )?,
-                        deprecated_attr(var.deprecated.as_ref()),
-                    ));
+                    constant_members.push(Self::const_member(&generator, var)?);
                 } else {
                     let holder;
                     let init_value = match generator.value_type {
@@ -2389,43 +2383,29 @@ pub mod {mod} {{
                     members.push(ParcelableMember {
                         identifier: var.identifier(),
                         type_decl: generator.type_declaration(true),
-                        init: generator.init_value(
-                            init_value,
-                            InitParam::builder()
-                                .with_const(false)
-                                .with_vintf(is_vintf)
-                                .with_crate_name(self.get_crate_name()),
-                        )?,
+                        init: generator.init_value(init_value, self.field_init_param(is_vintf))?,
                         is_holder: matches!(generator.value_type, ValueType::Holder),
                         needs_unexpected_null: generator.is_option_but_not_nullable(),
                         deprecated: deprecated_attr(var.deprecated.as_ref()),
                     })
                 }
-            } else {
-                declarations.push(decl.clone());
             }
         }
 
-        Self::ensure_nested_names(Some(owner_name), &declarations)?;
-        let nested = &self.declarations(&declarations, indent + 1)?;
-        let namespace = parser::get_descriptor_from_annotation_list(&decl.annotation_list)?
-            .unwrap_or_else(|| decl.namespace.to_string(Namespace::AIDL));
-
-        // A Rust-keyword parcelable name needs `r#` in `pub mod` / `pub struct`.
-        let escaped_name = crate::escape_rust_keyword(&decl.name).into_owned();
+        Self::ensure_nested_names(Some(owner_name), &decl.members)?;
+        let nested = &self.declarations_of(Self::nested_types(&decl.members), indent + 1)?;
+        let namespace = Self::descriptor_of(&decl.annotation_list, &decl.namespace)?;
 
         let rendered = render_parcelable(&ParcelableRender {
             crate_name: self.get_crate_name().to_string(),
-            module: escaped_name.clone(),
-            name: escaped_name,
             derive: parser::rust_derive_list(&decl.annotation_list),
-            namespace,
             members,
             const_members: constant_members,
             nested: nested.trim().to_string(),
             is_vintf,
             deprecated: deprecated_attr(decl.deprecated.as_ref()),
             type_params: decl_type_params,
+            ..ParcelableRender::new(decl.name.as_str(), namespace)
         })?;
 
         Ok(add_indent(indent, rendered.trim()))
@@ -2504,32 +2484,14 @@ pub mod {mod} {{
     }
 
     fn decl_enum(&self, decl: &parser::EnumDecl, indent: usize) -> Result<String, AidlError> {
-        if parser::has_annotation(
-            &decl.annotation_list,
-            parser::AnnotationType::JavaOnlyStableParcelable,
-        ) {
-            return Err(Self::decl_error(
-                format!(
-                    "enum '{}' is annotated @JavaOnlyStableParcelable: its definition lives \
-                     in Java, so no Rust type can be generated",
-                    decl.name
-                ),
-                decl.name_span,
-            ));
-        }
+        Self::ensure_not_java_only("enum", &decl.name, &decl.annotation_list, decl.name_span)?;
 
         let generator = parser::get_backing_type(&decl.annotation_list, decl.name_span)?;
 
         let mut members = Vec::new();
 
-        let lookup_decl = parser::LookupDecl {
-            decl: parser::Declaration::Enum(decl.clone()),
-            ns: decl.namespace.clone(),
-            name: Namespace::new(&decl.namespace.to_string(Namespace::AIDL), Namespace::AIDL),
-        };
-
         let mut enumerator_names = std::collections::HashSet::new();
-        for enumerator in &decl.enumerator_list {
+        for (index, enumerator) in decl.enumerator_list.iter().enumerate() {
             // Not an AOSP check: two same-named constants in `declare_binder_enum!` do not compile.
             if !enumerator_names.insert(enumerator.identifier.as_str()) {
                 return Err(Self::decl_error(
@@ -2541,7 +2503,7 @@ pub mod {mod} {{
                 ));
             }
             // `declare_binder_enum!` defines `fn get`/`fn enum_values` in the same impl: E0201.
-            if matches!(enumerator.identifier.as_str(), "get" | "enum_values") {
+            if BINDER_ENUM_ITEMS.contains(&enumerator.identifier.as_str()) {
                 return Err(Self::decl_error(
                     format!(
                         "enum '{}': enumerator '{}' collides with an associated item of the \
@@ -2560,8 +2522,7 @@ pub mod {mod} {{
                     decl.name_span,
                 )
             };
-            let calculated = parser::enum_member_value(&lookup_decl, &enumerator.identifier)
-                .map_err(|e| diag(e.message))?;
+            let calculated = parser::enum_member_value(decl, index).map_err(|e| diag(e.message))?;
             // Integral only (bool too, AOSP `AreCompatibleOperandTypes`); `to_i64` takes float.
             let value = match &calculated.value {
                 ValueType::Byte(_)
@@ -2596,41 +2557,23 @@ pub mod {mod} {{
             ));
         }
 
-        // The template `r#`-escapes the enum name but not the module name.
+        let backing_type = generator
+            .direction(&Direction::None)?
+            .type_declaration(true);
         let rendered = render_enum(&EnumRender {
             crate_name: self.get_crate_name().to_string(),
-            module: crate::escape_rust_keyword(&decl.name).into_owned(),
-            name: decl.name.clone(),
-            backing_type: generator
-                .direction(&Direction::None)?
-                .type_declaration(true),
             members,
             deprecated: deprecated_attr(decl.deprecated.as_ref()),
+            ..EnumRender::new(decl.name.as_str(), backing_type)
         })?;
 
         Ok(add_indent(indent, rendered.trim()))
     }
 
     fn decl_union(&self, decl: &parser::UnionDecl, indent: usize) -> Result<String, AidlError> {
-        if parser::has_annotation(
-            &decl.annotation_list,
-            parser::AnnotationType::JavaOnlyStableParcelable,
-        ) {
-            return Err(Self::decl_error(
-                format!(
-                    "union '{}' is annotated @JavaOnlyStableParcelable: its definition lives \
-                     in Java, so no Rust type can be generated",
-                    decl.name
-                ),
-                decl.name_span,
-            ));
-        }
+        Self::ensure_not_java_only("union", &decl.name, &decl.annotation_list, decl.name_span)?;
 
-        // AOSP `GetScopedAnnotation`: nested types inherit it; own annotation needs no decl map.
-        let is_vintf = parser::has_annotation(
-            &decl.annotation_list,
-            parser::AnnotationType::VintfStability,
-        ) || parser::is_vintf_scoped(&decl.namespace);
+        let is_vintf = Self::is_vintf(&decl.annotation_list, &decl.namespace);
 
         // Not scoped: a nested union does not inherit `@FixedSize`.
         let is_fixed_size =
@@ -2650,7 +2593,6 @@ pub mod {mod} {{
 
         let mut constant_members = Vec::new();
         let mut members = Vec::new();
-        let mut declarations = Vec::new();
         let mut constant_names = std::collections::HashSet::new();
 
         for member in &decl.members {
@@ -2707,27 +2649,14 @@ pub mod {mod} {{
                     }
                 }
                 if var.constant {
-                    constant_members.push((
-                        var.const_identifier(),
-                        generator.const_type_decl()?,
-                        generator.init_value(
-                            var.const_expr.as_ref(),
-                            InitParam::builder().with_const(true),
-                        )?,
-                        deprecated_attr(var.deprecated.as_ref()),
-                    ));
+                    constant_members.push(Self::const_member(&generator, var)?);
                 } else {
                     // `Default` uses members[0] (as AOSP), so only its default expr is emitted.
                     let default_expr = if !members.is_empty() {
                         String::new()
                     } else if var.const_expr.is_some() {
-                        generator.init_value(
-                            var.const_expr.as_ref(),
-                            InitParam::builder()
-                                .with_const(false)
-                                .with_vintf(is_vintf)
-                                .with_crate_name(self.get_crate_name()),
-                        )?
+                        generator
+                            .init_value(var.const_expr.as_ref(), self.field_init_param(is_vintf))?
                     } else {
                         generator.default_value()
                     };
@@ -2741,8 +2670,6 @@ pub mod {mod} {{
                         deprecated_attr(var.deprecated.as_ref()),
                     ));
                 }
-            } else {
-                declarations.push(member.clone());
             }
         }
 
@@ -2781,7 +2708,7 @@ pub mod {mod} {{
                 ));
             }
             // `declare_binder_enum!` puts `fn get`/`fn enum_values` in the `Tag` impl: E0201.
-            if matches!(field.as_str(), "get" | "enum_values") {
+            if BINDER_ENUM_ITEMS.contains(&field.as_str()) {
                 return Err(Self::decl_error(
                     format!(
                         "union '{}': field '{field}' collides with an associated item of the \
@@ -2801,7 +2728,7 @@ pub mod {mod} {{
                 decl.name_span,
             ));
         }
-        if let Some(clash) = declarations.iter().find(|d| d.name() == "Tag") {
+        if let Some(clash) = Self::nested_types(&decl.members).find(|d| d.name() == "Tag") {
             return Err(Self::decl_error(
                 format!(
                     "union '{}' has a duplicate nested type 'Tag' (the implicit union tag)",
@@ -2810,12 +2737,12 @@ pub mod {mod} {{
                 clash.name_span(),
             ));
         }
-        Self::ensure_nested_names(Some(&decl.name), &declarations)?;
-        let nested = &self.declarations(&declarations, indent + 1)?;
-        let namespace = parser::get_descriptor_from_annotation_list(&decl.annotation_list)?
-            .unwrap_or_else(|| decl.namespace.to_string(Namespace::AIDL));
+        Self::ensure_nested_names(Some(&decl.name), &decl.members)?;
+        let nested = &self.declarations_of(Self::nested_types(&decl.members), indent + 1)?;
+        let namespace = Self::descriptor_of(&decl.annotation_list, &decl.namespace)?;
 
-        let mut context = self.new_context();
+        let mut context = tera::Context::new();
+        context.insert("crate", self.get_crate_name());
 
         // The template `r#`-escapes the union name but not the module name.
         context.insert("mod", &crate::escape_rust_keyword(&decl.name));
@@ -2830,12 +2757,7 @@ pub mod {mod} {{
         context.insert("is_vintf", &is_vintf);
         context.insert("deprecated", &deprecated_attr(decl.deprecated.as_ref()));
 
-        let rendered = template()
-            .render("union", &context)
-            .map_err(|e| AidlError::Template {
-                message: "failed to render the union template".to_string(),
-                source: Box::new(e),
-            })?;
+        let rendered = render("union", &context)?;
 
         Ok(add_indent(indent, rendered.trim()))
     }

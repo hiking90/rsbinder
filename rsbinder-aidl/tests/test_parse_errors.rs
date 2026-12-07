@@ -3,17 +3,11 @@
 
 //! Syntax errors return `Err` with a usable span and message, never panic.
 
+mod common;
+
+use common::expect_parse_error;
 use miette::Diagnostic;
 use rsbinder_aidl::{parse_document, AidlError, SourceContext};
-
-/// Helper: parse AIDL input and expect a parse error
-fn expect_parse_error(input: &str, filename: &str) -> AidlError {
-    let ctx = SourceContext::new(filename, input);
-    match parse_document(&ctx) {
-        Err(e) => e,
-        Ok(_) => panic!("Expected parse error but parsing succeeded"),
-    }
-}
 
 // Missing semicolon
 #[test]

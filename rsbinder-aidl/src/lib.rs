@@ -270,13 +270,14 @@ fn ambiguous_builtin_copy(fqcn: &str, candidates: &[PathBuf]) -> AidlError {
     AidlError::Config {
         message: format!(
             "'{fqcn}' found under more than one include directory: {}",
-            candidates
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            display_paths(candidates)
         ),
     }
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    paths.join(", ")
 }
 
 fn import_candidates(includes: &[PathBuf], import: &str) -> Vec<PathBuf> {
@@ -335,11 +336,7 @@ fn ambiguous_import(path: &Path, import: &str, candidates: &[PathBuf]) -> AidlEr
     let (src, span) = import_span(path, import);
     AidlError::from(error::ResolutionError::AmbiguousImport {
         import: import.to_owned(),
-        candidates: candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
+        candidates: display_paths(candidates),
         src,
         span,
     })
@@ -1006,11 +1003,7 @@ impl Builder {
                          became visible; add Builder::include_dir() for that directory so \
                          the copy is compiled instead",
                         builtin.fqcn,
-                        candidates
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        display_paths(&candidates)
                     ),
                 });
             }

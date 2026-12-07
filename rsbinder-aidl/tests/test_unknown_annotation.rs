@@ -7,13 +7,10 @@
 //! entry and relayed by `Builder::generate()` as a `cargo:warning=...` line,
 //! so a typo like `@RustDrive` cannot compile clean with no diagnostic.
 
-use rsbinder_aidl::{parse_document, SourceContext};
+mod common;
 
-fn warnings_for(input: &str) -> Vec<String> {
-    let ctx = SourceContext::new("test.aidl", input);
-    let doc = parse_document(&ctx).expect("parse should succeed");
-    doc.warnings.iter().map(|w| w.message.clone()).collect()
-}
+use common::warnings_for;
+use rsbinder_aidl::{parse_document, SourceContext};
 
 #[test]
 fn typo_annotation_produces_warning() {

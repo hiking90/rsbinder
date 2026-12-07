@@ -3,27 +3,10 @@
 
 //! Diagnosable input returns `Err`, never panics; the generator has no `catch_unwind`.
 
-use rsbinder_aidl::{parse_document, AidlError, Generator, SourceContext};
-use std::path::PathBuf;
+mod common;
 
-/// Per-test dir under the target dir: tests cannot clobber each other or the system temp dir.
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Helper: expect a generation-phase error (parsing succeeds, generation fails)
-fn expect_generation_error(input: &str, filename: &str) -> AidlError {
-    let ctx = SourceContext::new(filename, input);
-    let doc = parse_document(&ctx).expect("parsing should succeed for this test");
-    let gen = Generator::new(false, false);
-    match gen.document(&doc) {
-        Err(e) => e,
-        Ok(_) => panic!("Expected generation error but generation succeeded"),
-    }
-}
+use common::{expect_generation_error, scratch_dir};
+use rsbinder_aidl::{parse_document, Generator, SourceContext};
 
 // ==================== parser.rs: no panic on bad input ====================
 

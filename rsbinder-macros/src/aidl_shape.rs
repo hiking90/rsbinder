@@ -135,18 +135,13 @@ fn vec_arg(ty: &syn::Type) -> Option<&syn::Type> {
 fn leaf_kind(leaf: &syn::Type, in_array: bool) -> Option<(Kind, String)> {
     // `Parcelable`: a field's `self::` is legal, so it must still reach the gate.
     let written = crate::type_str::as_written_in(leaf, crate::type_str::Ctx::Parcelable).ok()?;
-    let name = match crate::type_str::unwrap_group(leaf) {
-        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+    let last = match crate::type_str::unwrap_group(leaf) {
+        syn::Type::Path(p) => p.path.segments.last(),
         _ => None,
     };
-    let plain = matches!(
-        crate::type_str::unwrap_group(leaf),
-        syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| matches!(s.arguments, syn::PathArguments::None))
-    );
-    let angled = matches!(
-        crate::type_str::unwrap_group(leaf),
-        syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| matches!(s.arguments, syn::PathArguments::AngleBracketed(_)))
-    );
+    let name = last.map(|s| s.ident.to_string());
+    let plain = last.is_some_and(|s| matches!(s.arguments, syn::PathArguments::None));
+    let angled = last.is_some_and(|s| matches!(s.arguments, syn::PathArguments::AngleBracketed(_)));
     Some(match name.as_deref() {
         // `simplified` drops a `String` path, so a qualified spelling still compares equal.
         Some("str" | "String") => (Kind::Str, "String".to_string()),

@@ -13,12 +13,9 @@
 //! `value = kStringType`. rsbinder also honours it on parcelables and unions,
 //! an input AOSP's `aidl` rejects.
 
-fn generate(input: &str) -> String {
-    let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);
-    let document = rsbinder_aidl::parse_document(&ctx).expect("parse");
-    let gen = rsbinder_aidl::Generator::new(false, false);
-    gen.document(&document).expect("generate").1
-}
+mod common;
+
+use common::generate;
 
 /// AOSP grammar: `@Descriptor("X")` is `@Descriptor(value = "X")`.
 #[test]

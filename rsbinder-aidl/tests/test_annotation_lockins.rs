@@ -28,18 +28,9 @@
 //!     `generate_rust.cpp` silently ignore it. rsbinder matches the Rust
 //!     backend.
 
-fn generate(input: &str) -> String {
-    let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);
-    let document = rsbinder_aidl::parse_document(&ctx).expect("parse");
-    let gen = rsbinder_aidl::Generator::new(false, false);
-    gen.document(&document).expect("generate").1
-}
+mod common;
 
-fn warnings_for(input: &str) -> Vec<String> {
-    let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);
-    let doc = rsbinder_aidl::parse_document(&ctx).expect("parse");
-    doc.warnings.iter().map(|w| w.message.clone()).collect()
-}
+use common::{generate, warnings_for};
 
 // ---- @FixedSize (AOSP references: module doc) ----
 

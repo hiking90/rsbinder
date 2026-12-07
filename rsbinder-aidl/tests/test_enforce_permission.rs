@@ -23,12 +23,9 @@
 //! runtime check. rsbinder-aidl must recognize them (no `cargo:warning=`) and leave the generated
 //! arm byte-identical to the un-annotated version.
 
-fn generate(input: &str) -> String {
-    let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);
-    let document = rsbinder_aidl::parse_document(&ctx).expect("parse");
-    let gen = rsbinder_aidl::Generator::new(false, false);
-    gen.document(&document).expect("generate").1
-}
+mod common;
+
+use common::generate;
 
 fn generate_async(input: &str) -> String {
     let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);

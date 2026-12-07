@@ -33,7 +33,7 @@ pub enum Place {
 }
 
 impl Place {
-    /// The word the diagnostics use; also `check_array_elements`'s axis.
+    /// The word the diagnostics use.
     fn word(self) -> &'static str {
         match self {
             Place::In => "in",
@@ -287,9 +287,9 @@ pub fn check_type_at(ty: &Type, place: Place) -> syn::Result<()> {
     reject_parcelable_holder(ty, place)?;
     reject_nested_arrays(ty)?;
     if matches!(place, Place::Out | Place::Inout) {
-        check_out_capable(ty, place.word())?;
+        check_out_capable(ty, place)?;
     }
-    check_array_elements(ty, place.word())?;
+    check_array_elements(ty, place)?;
     reject_nested_option(ty)?;
     reject_generic_arg_shape(ty)?;
     // A signature's `self::`/`Self` is refused anyway, so the advice below must not name one.
@@ -423,31 +423,23 @@ pub fn check_supported(ty: &Type) -> syn::Result<()> {
             }
             reject_inner_references(&r.elem)
         }
-        Type::Path(p) => {
-            let last = p.path.segments.last();
-            if let Some(seg) = last {
-                if seg.ident == "Option" {
-                    if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                        if let Some(Type::Reference(inner)) = first_type_arg(args).map(unwrap_group)
-                        {
-                            if inner.lifetime.is_some() || inner.mutability.is_some() {
-                                return Err(syn::Error::new_spanned(
-                                    ty,
-                                    "a nullable argument borrows immutably and without a named \
-                                     lifetime — use `Option<&str>`, or `Option<&[T]>` for an \
-                                     array (whose non-primitive elements each carry an \
-                                     `Option` of their own: `Option<&[Option<String>]>`)",
-                                ));
-                            }
-                            reject_borrowed_container(&inner.elem, true)?;
-                            return reject_inner_references(&inner.elem);
-                        }
-                    }
-                }
+        other => {
+            let Some(Type::Reference(inner)) = generic_type_arg(other, "Option").map(unwrap_group)
+            else {
+                return reject_inner_references(other);
+            };
+            if inner.lifetime.is_some() || inner.mutability.is_some() {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "a nullable argument borrows immutably and without a named \
+                     lifetime — use `Option<&str>`, or `Option<&[T]>` for an \
+                     array (whose non-primitive elements each carry an \
+                     `Option` of their own: `Option<&[Option<String>]>`)",
+                ));
             }
-            reject_inner_references(ty)
+            reject_borrowed_container(&inner.elem, true)?;
+            reject_inner_references(&inner.elem)
         }
-        other => reject_inner_references(other),
     }
 }
 
@@ -750,13 +742,19 @@ pub fn out_pfd_null_guard(ty: &Type) -> Option<usize> {
     if let Some(elem) = vec_elem(ty) {
         return is_option_pfd(elem).then_some(0);
     }
+    let (dims, elem) = under_fixed_dims(ty);
+    (dims > 0 && is_option_pfd(elem)).then(|| dims - 1)
+}
+
+/// How many `[_; N]` layers `ty` opens with, and the element under them.
+fn under_fixed_dims(ty: &Type) -> (usize, &Type) {
     let mut dims = 0usize;
     let mut elem = ty;
     while let Type::Array(a) = unwrap_group(elem) {
         dims += 1;
         elem = &a.elem;
     }
-    (dims > 0 && is_option_pfd(elem)).then(|| dims - 1)
+    (dims, elem)
 }
 
 /// `ParcelableHolder` anywhere in `ty`, however wrapped.
@@ -818,19 +816,24 @@ fn lacks_default(ty: &Type) -> bool {
 
 /// The element an out array is sized or defaulted from, through every dimension.
 fn out_array_elem(ty: &Type) -> Option<&Type> {
-    let mut elem = option_vec_elem(ty).or_else(|| vec_elem(ty));
-    let mut t = elem.unwrap_or(ty);
-    while let Type::Array(a) = unwrap_group(t) {
-        t = &a.elem;
-        elem = Some(t);
+    let elem = option_vec_elem(ty).or_else(|| vec_elem(ty));
+    match under_fixed_dims(elem.unwrap_or(ty)) {
+        (0, _) => elem,
+        (_, leaf) => Some(leaf),
     }
-    elem
 }
 
-/// Reject an array nested in a way `TypeGenerator` refuses (`T[][]`, `T[N][]`, `T[][N]`).
-fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
+/// The type's own `Option` argument, if it has one, and the type an array would start at.
+fn array_start(ty: &Type) -> (Option<&Type>, &Type) {
     let outer = unwrap_group(peel(ty));
-    let mut elem = option_inner(outer).map_or(outer, |inner| unwrap_group(peel(inner)));
+    let nullable = option_inner(outer);
+    let start = nullable.map_or(outer, |inner| unwrap_group(peel(inner)));
+    (nullable, start)
+}
+
+/// Under every `Vec`, slice and array layer: the leaf, the layer count, whether one is variable.
+fn array_leaf(start: &Type) -> (&Type, usize, bool) {
+    let mut elem = unwrap_group(start);
     let mut dims = 0usize;
     let mut variable = false;
     loop {
@@ -849,6 +852,13 @@ fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
         }
         dims += 1;
     }
+    (elem, dims, variable)
+}
+
+/// Reject an array nested in a way `TypeGenerator` refuses (`T[][]`, `T[N][]`, `T[][N]`).
+fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
+    let (_, start) = array_start(ty);
+    let (elem, dims, variable) = array_leaf(start);
     if dims > 1 && variable {
         return Err(syn::Error::new_spanned(
             ty,
@@ -873,46 +883,25 @@ fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
 }
 
 /// Reject an array element spelling `.aidl` does not render for this direction.
-pub fn check_array_elements(ty: &Type, direction: &str) -> syn::Result<()> {
-    let outer = unwrap_group(peel(ty));
-    let nullable = option_inner(outer);
-    let start = nullable.map_or(outer, |inner| unwrap_group(peel(inner)));
+fn check_array_elements(ty: &Type, place: Place) -> syn::Result<()> {
+    let (nullable, start) = array_start(ty);
     let fixed = matches!(start, Type::Array(_));
 
-    let mut elem = start;
-    let mut is_array = false;
-    loop {
-        if let Some(inner) = vec_elem(elem) {
-            elem = unwrap_group(inner);
-            is_array = true;
-            continue;
-        }
-        match unwrap_group(elem) {
-            Type::Slice(s) => {
-                elem = unwrap_group(&s.elem);
-                is_array = true;
-            }
-            Type::Array(a) => {
-                elem = unwrap_group(&a.elem);
-                is_array = true;
-            }
-            _ => break,
-        }
-    }
-    if !is_array {
+    let (elem, dims, _) = array_leaf(start);
+    if dims == 0 {
         return Ok(());
     }
-    let field = direction == "field";
-    let (article, label) = match direction {
-        "return" => ("a", "returned".to_string()),
-        "field" => ("a", "parcelable field".to_string()),
-        d => ("an", format!("`{d}`")),
+    let field = matches!(place, Place::Field);
+    let (article, label) = match place {
+        Place::Return => ("a", "returned".to_string()),
+        Place::Field => ("a", "parcelable field".to_string()),
+        _ => ("an", format!("`{}`", place.word())),
     };
     // Whether `.aidl` wraps each element: `nullable_element`, or `make_fixed_array`'s slots.
     let wraps = if field {
         nullable.is_some() || (fixed && lacks_default(option_inner(elem).unwrap_or(elem)))
     } else {
-        nullable.is_some() || direction == "out"
+        nullable.is_some() || matches!(place, Place::Out)
     };
     let Some(under) = option_inner(elem) else {
         if wraps && (is_string(elem) || lacks_default(elem)) {
@@ -955,7 +944,8 @@ pub fn check_array_elements(ty: &Type, direction: &str) -> syn::Result<()> {
 }
 
 /// Reject an `out`/`inout` parameter whose type `.aidl` passes `in` only.
-pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
+fn check_out_capable(ty: &Type, place: Place) -> syn::Result<()> {
+    let direction = place.word();
     let inner = peel(ty);
     // An out parameter's own `Option` can hide a `String`.
     let named = option_inner(inner).unwrap_or(inner);
@@ -966,7 +956,7 @@ pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
     } else if lacks_default(named) {
         // AOSP `GetArgumentAspect`: `IBinder` and an interface `in` only, a fd `in` or `inout`.
         let is_pfd = plain_name(named).is_some_and(|n| n == "ParcelFileDescriptor");
-        if is_pfd && direction == "inout" {
+        if is_pfd && matches!(place, Place::Inout) {
             return Ok(());
         }
         let (what, allowed, instead) = if is_pfd {
@@ -991,7 +981,7 @@ pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
         ));
     } else {
         // Only `out` starts slots empty; `inout` reads them in, fixed-size or not.
-        if direction == "out" && out_array_elem(inner).is_some_and(lacks_default) {
+        if matches!(place, Place::Out) && out_array_elem(inner).is_some_and(lacks_default) {
             return Err(syn::Error::new_spanned(
                 ty,
                 format!(
