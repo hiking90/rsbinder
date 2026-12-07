@@ -308,29 +308,6 @@ impl Policy {
         self.check_parts(permission, name, subject.uid, &subject.gids)
     }
 
-    /// [`check`](Self::check) for a subject held as parts, so a borrowed group set needs no copy.
-    pub(crate) fn check_parts(
-        &self,
-        permission: Permission,
-        name: &str,
-        uid: u32,
-        gids: &BTreeSet<u32>,
-    ) -> bool {
-        self.governing(permission, name, uid)
-            .is_some_and(|subjects| subjects.allows_parts(uid, gids))
-    }
-
-    /// The set that decides for `uid`; `None` when no rule covers `name` or it is not `uid`'s.
-    fn governing(&self, permission: Permission, name: &str, uid: u32) -> Option<&Subjects> {
-        if permission == Permission::List {
-            return Some(&self.list);
-        }
-        let rule = self.rules.iter().find(|rule| rule.pattern.matches(name))?;
-        rule.pattern
-            .is_callers(name, uid)
-            .then(|| rule.subjects_for(permission))
-    }
-
     /// Could a larger group set change the answer to
     /// [`check(permission, name, _)`](Self::check) for a caller of `uid`?
     ///
@@ -341,6 +318,55 @@ impl Policy {
     /// name that is not `uid`'s ([`NamePattern::is_callers`]). `Enforcer` uses
     /// this to decide whether a deny is worth a fresh name-service read.
     pub fn group_could_grant(&self, permission: Permission, name: &str, uid: u32) -> bool {
+        Governed::group_could_grant(self, permission, name, uid)
+    }
+}
+
+impl Governed for Policy {
+    type Permission = Permission;
+
+    fn governing(&self, permission: Permission, name: &str, uid: u32) -> Option<&Subjects> {
+        if permission == Permission::List {
+            return Some(&self.list);
+        }
+        first_match(&self.rules, |rule| &rule.pattern, name, uid)
+            .map(|rule| rule.subjects_for(permission))
+    }
+}
+
+/// The first rule whose pattern covers `name`, when `name` is one it may grant to `uid`.
+fn first_match<'a, R>(
+    rules: &'a [R],
+    pattern: impl Fn(&R) -> &NamePattern,
+    name: &str,
+    uid: u32,
+) -> Option<&'a R> {
+    let rule = rules.iter().find(|rule| pattern(rule).matches(name))?;
+    pattern(rule).is_callers(name, uid).then_some(rule)
+}
+
+/// How a [`Policy`] and a [`TopicPolicy`] judge: each says only which set governs.
+pub(crate) trait Governed {
+    /// The permissions it governs.
+    type Permission: Copy;
+
+    /// The set that decides for `uid`; `None` when no rule covers `name` or it is not `uid`'s.
+    fn governing(&self, permission: Self::Permission, name: &str, uid: u32) -> Option<&Subjects>;
+
+    /// `check` for a subject held as parts, so a borrowed group set needs no copy.
+    fn check_parts(
+        &self,
+        permission: Self::Permission,
+        name: &str,
+        uid: u32,
+        gids: &BTreeSet<u32>,
+    ) -> bool {
+        self.governing(permission, name, uid)
+            .is_some_and(|subjects| subjects.allows_parts(uid, gids))
+    }
+
+    /// Whether the governing set grants to a group; see [`Policy::group_could_grant`].
+    fn group_could_grant(&self, permission: Self::Permission, name: &str, uid: u32) -> bool {
         matches!(
             self.governing(permission, name, uid),
             Some(Subjects::Set { gids, .. }) if !gids.is_empty()
@@ -415,33 +441,18 @@ impl TopicPolicy {
         self.check_parts(permission, name, subject.uid, &subject.gids)
     }
 
-    /// [`check`](Self::check) for a subject held as parts.
-    pub(crate) fn check_parts(
-        &self,
-        permission: TopicPermission,
-        name: &str,
-        uid: u32,
-        gids: &BTreeSet<u32>,
-    ) -> bool {
-        self.governing(permission, name, uid)
-            .is_some_and(|subjects| subjects.allows_parts(uid, gids))
-    }
-
     /// Could a larger group set change the answer for a caller of `uid`? See
     /// [`Policy::group_could_grant`].
     pub fn group_could_grant(&self, permission: TopicPermission, name: &str, uid: u32) -> bool {
-        matches!(
-            self.governing(permission, name, uid),
-            Some(Subjects::Set { gids, .. }) if !gids.is_empty()
-        )
+        Governed::group_could_grant(self, permission, name, uid)
     }
+}
 
-    /// The set that decides for `uid`; `None` when no rule covers `name` or it is not `uid`'s.
+impl Governed for TopicPolicy {
+    type Permission = TopicPermission;
+
     fn governing(&self, permission: TopicPermission, name: &str, uid: u32) -> Option<&Subjects> {
-        let rule = || {
-            let rule = self.rules.iter().find(|rule| rule.pattern.matches(name))?;
-            rule.pattern.is_callers(name, uid).then_some(rule)
-        };
+        let rule = || first_match(&self.rules, |rule| &rule.pattern, name, uid);
         match permission {
             TopicPermission::List => Some(&self.list),
             TopicPermission::Advertise => rule().map(|rule| &rule.advertise),

@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock};
 use rsbinder::Caller;
 
 use super::parse::Config;
-use super::policy::{Permission, Subject, TopicPermission};
+use super::policy::{Governed, Permission, Subject, TopicPermission};
 use crate::nss::{GroupCache, Origin, MAX_ID};
 
 /// Applies a [`Policy`](super::policy::Policy) to live callers.
@@ -151,13 +151,7 @@ impl Enforcer {
         uid: u32,
         origin: Origin,
     ) -> bool {
-        let policy = &config.policy;
-        self.judge(
-            uid,
-            origin,
-            |gids| policy.check_parts(permission, name, uid, gids),
-            || policy.group_could_grant(permission, name, uid),
-        )
+        self.judge(&config.policy, permission, name, uid, origin)
     }
 
     /// May `uid` exercise `permission` on the topic name `name`? Judged as
@@ -170,32 +164,28 @@ impl Enforcer {
     /// one of its calls, a list's gate and its per-name filter, can fall on
     /// both sides of a `SIGHUP`.
     pub fn check_topic_uid(&self, permission: TopicPermission, name: &str, uid: u32) -> bool {
-        let config = self.config();
-        let topics = &config.topics;
-        self.judge(
-            uid,
-            Origin::Caller,
-            |gids| topics.check_parts(permission, name, uid, gids),
-            || topics.group_could_grant(permission, name, uid),
-        )
+        self.judge(&self.config().topics, permission, name, uid, Origin::Caller)
     }
 
-    /// `allows` on the memoized groups, then on re-read ones if a group could lift the deny.
-    fn judge(
+    /// `rules` on the memoized groups, then on re-read ones if a group could lift the deny.
+    fn judge<G: Governed>(
         &self,
+        rules: &G,
+        permission: G::Permission,
+        name: &str,
         uid: u32,
         origin: Origin,
-        allows: impl Fn(&BTreeSet<u32>) -> bool,
-        group_could_grant: impl FnOnce() -> bool,
     ) -> bool {
         if self.allow_all {
             return true;
         }
         // Judged against the memoized set in place; `subject_for` would copy it.
+        let allows = |gids: &BTreeSet<u32>| rules.check_parts(permission, name, uid, gids);
         if allows(&self.groups.gids_of(uid, origin)) {
             return true;
         }
-        group_could_grant() && allows(&self.groups.revalidate_of(uid, origin))
+        rules.group_could_grant(permission, name, uid)
+            && allows(&self.groups.revalidate_of(uid, origin))
     }
 
     /// May `caller` exercise `permission` on `name`?

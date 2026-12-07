@@ -68,22 +68,24 @@ pub enum Watch {
     Record(PathBuf),
 }
 
+/// `rsb_hub`'s topic registry; `Err` with the exit code once the reason is printed.
+pub fn registry() -> Result<RegistryResolver, u8> {
+    RegistryResolver::find().map_err(|status| {
+        eprintln!(
+            "rsb: no topic registry: {status} (rsb_hub serves one with its `topic` \
+             feature, to callers its policy lets find it)"
+        );
+        ERR
+    })
+}
+
 /// The topic a name has, as its source answers; `Err` with the exit code once the reason is printed.
 fn find(name: &str, source: &Source) -> Result<SIBinder, u8> {
     let found = match source {
-        Source::Registry => {
-            let resolver = RegistryResolver::find().map_err(|status| {
-                eprintln!(
-                    "rsb: no topic registry: {status} (rsb_hub serves one with its \
-                     `topic` feature, to callers its policy lets find it)"
-                );
-                ERR
-            })?;
-            match resolver.lookup(name) {
-                Ok(found) => found,
-                Err(status) => return Err(failed("ITopicRegistry.lookup", &status)),
-            }
-        }
+        Source::Registry => match registry()?.lookup(name) {
+            Ok(found) => found,
+            Err(status) => return Err(failed("ITopicRegistry.lookup", &status)),
+        },
         Source::Service => hub::check_service(name),
     };
     found.ok_or_else(|| {

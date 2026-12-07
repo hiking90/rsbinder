@@ -6,8 +6,7 @@ use std::path::Path;
 
 use anstyle::*;
 use rsbinder::*;
-use rsbinder_tools::access::{chown_id, lookup_error, parse_mode};
-use rsbinder_tools::nss::{gid_for_group, uid_for_owner};
+use rsbinder_tools::access::{group_gid, owner_uid, parse_mode};
 
 /// Exact target match: a substring match on "binder" also hits `hwbinder` / `vndbinder` mounts.
 fn is_mounted(binderfs_path: &Path) -> std::io::Result<bool> {
@@ -157,26 +156,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         },
         None => DEFAULT_DEVICE_MODE,
     };
-    let owner = match app.get_one::<String>("owner") {
-        Some(spec) => match uid_for_owner(spec) {
-            Ok(uid) => match chown_id("uid", spec, uid) {
-                Ok(uid) => Some((spec.clone(), uid)),
-                Err(err) => fail(&err),
-            },
-            Err(err) => fail(&lookup_error(err, "user", "uid")),
-        },
-        None => None,
-    };
-    let gid = match app.get_one::<String>("group") {
-        Some(spec) => match gid_for_group(spec) {
-            Ok(gid) => match chown_id("gid", spec, gid) {
-                Ok(gid) => Some((spec.clone(), gid)),
-                Err(err) => fail(&err),
-            },
-            Err(err) => fail(&lookup_error(err, "group", "gid")),
-        },
-        None => None,
-    };
+    let owner = app.get_one::<String>("owner").map(|spec| {
+        (
+            spec.clone(),
+            owner_uid(spec).unwrap_or_else(|err| fail(&err)),
+        )
+    });
+    let gid = app.get_one::<String>("group").map(|spec| {
+        (
+            spec.clone(),
+            group_gid(spec).unwrap_or_else(|err| fail(&err)),
+        )
+    });
 
     let device_name = app
         .get_one::<String>("device_name")
@@ -379,7 +370,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsbinder_tools::nss::{NssError, MAX_ID};
+    use rsbinder_tools::access::{chown_id, lookup_error};
+    use rsbinder_tools::nss::{gid_for_group, uid_for_owner, NssError, MAX_ID};
 
     /// `"binder"` substring matches `hwbinder` / `vndbinder` mounts — must reject.
     #[test]

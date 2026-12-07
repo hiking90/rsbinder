@@ -117,6 +117,36 @@ fn link_failed(handle: u32, status: StatusCode, message: &str) -> Status {
     Status::from((ExceptionCode::IllegalState, message))
 }
 
+/// A refusal with the words its log line has.
+fn refuse(code: ExceptionCode, msg: String) -> Status {
+    log::warn!("{msg}");
+    (code, msg.as_str()).into()
+}
+
+/// Whether `callback` is under `name` in `map` already; `Err` when a cap leaves it no room.
+fn admit<I: rsbinder::FromIBinder + ?Sized>(
+    map: &BTreeMap<String, Vec<rsbinder::Strong<I>>>,
+    name: &str,
+    callback: &SIBinder,
+    method: &str,
+) -> rsbinder::BinderResult<bool> {
+    if let Some(existing) = map.get(name) {
+        if existing.iter().any(|c| c.as_binder() == *callback) {
+            return Ok(true);
+        }
+        if existing.len() >= MAX_CALLBACKS_PER_NAME {
+            let msg =
+                format!("{method}: too many callbacks for {name} (max {MAX_CALLBACKS_PER_NAME})");
+            return Err(refuse(ExceptionCode::IllegalState, msg));
+        }
+    }
+    if distinct_name_cap_exceeded(map, name) {
+        let msg = format!("{method}: name registry full (max {MAX_DISTINCT_NAMES})");
+        return Err(refuse(ExceptionCode::IllegalState, msg));
+    }
+    Ok(false)
+}
+
 /// Weak so it cannot outlive its registry entries; it is also what an obituary matches on.
 struct DeathLink {
     weak: rsbinder::WIBinder,
@@ -224,21 +254,19 @@ impl Inner {
         self.death_links.remove(&handle);
     }
 
-    /// Collects `onClients` into `pending`; the caller fires them after dropping the guard (R1).
+    /// Collects `onClients` into `pending`, fired after the guard drops (R1); the state it leaves.
     fn send_client_callback_notification(
         &mut self,
         service_name: &str,
         has_clients: bool,
         context: &str,
         pending: &mut Vec<PendingCallback>,
-    ) {
-        let service = if let Some(service) = self.name_to_service.get_mut(service_name) {
-            service
-        } else {
+    ) -> Option<bool> {
+        let Some(service) = self.name_to_service.get_mut(service_name) else {
             log::warn!(
                 "send_client_callback_notification could not find service {service_name} when {context}"
             );
-            return;
+            return None;
         };
 
         if service.has_clients == has_clients {
@@ -246,7 +274,7 @@ impl Inner {
             log::error!(
                 "send_client_callback_notification called with the same state {has_clients} when {context} — ignored"
             );
-            return;
+            return Some(has_clients);
         }
 
         log::info!(
@@ -257,13 +285,12 @@ impl Inner {
             context
         );
 
-        let binder = service.binder.clone();
         match self.name_to_client_callbacks.get(service_name) {
             Some(callbacks) => {
                 for callback in callbacks {
                     pending.push(PendingCallback::Clients {
                         callback: callback.clone(),
-                        binder: binder.clone(),
+                        binder: service.binder.clone(),
                         has_clients,
                     });
                 }
@@ -273,8 +300,18 @@ impl Inner {
             }
         }
 
-        if let Some(service) = self.name_to_service.get_mut(service_name) {
-            service.has_clients = has_clients;
+        service.has_clients = has_clients;
+        Some(has_clients)
+    }
+
+    /// AOSP's guarantee around `handleServiceClientCallback`, which clears it: set on both sides.
+    fn guarantee_client(&mut self, name: &str, pending: &mut Vec<PendingCallback>) {
+        if let Some(service) = self.name_to_service.get_mut(name) {
+            service.guarantee_client = true;
+        }
+        self.handle_service_client_callback(Self::KNOWN_CLIENTS_ON_DEMAND, name, false, pending);
+        if let Some(service) = self.name_to_service.get_mut(name) {
+            service.guarantee_client = true;
         }
     }
 
@@ -333,27 +370,17 @@ impl Inner {
         }
 
         if has_kernel_reported_clients && !has_clients {
-            self.send_client_callback_notification(
-                service_name,
-                true,
-                "we now have a record of a client",
-                pending,
-            );
-            if let Some(service) = self.name_to_service.get(service_name) {
-                has_clients = service.has_clients;
-            }
+            let context = "we now have a record of a client";
+            has_clients = self
+                .send_client_callback_notification(service_name, true, context, pending)
+                .unwrap_or(has_clients);
         }
 
         if is_called_on_interval && !has_kernel_reported_clients && has_clients {
-            self.send_client_callback_notification(
-                service_name,
-                false,
-                "we now have no record of a client",
-                pending,
-            );
-            if let Some(service) = self.name_to_service.get(service_name) {
-                has_clients = service.has_clients;
-            }
+            let context = "we now have no record of a client";
+            has_clients = self
+                .send_client_callback_notification(service_name, false, context, pending)
+                .unwrap_or(has_clients);
         }
 
         has_clients
@@ -361,16 +388,11 @@ impl Inner {
 
     /// No `start_if_not_found` as in AOSP: this runs under the lock; callers start after it.
     fn try_get_binder(&mut self, name: &str, pending: &mut Vec<PendingCallback>) -> Option<Lookup> {
-        let service = self.name_to_service.get_mut(name)?;
+        let service = self.name_to_service.get(name)?;
 
         let out = service.binder.clone();
         let is_lazy = service.dump_priority & FLAG_IS_LAZY_SERVICE != 0;
-        service.guarantee_client = true;
-        self.handle_service_client_callback(Self::KNOWN_CLIENTS_ON_DEMAND, name, false, pending);
-
-        if let Some(service) = self.name_to_service.get_mut(name) {
-            service.guarantee_client = true;
-        }
+        self.guarantee_client(name, pending);
 
         Some(Lookup {
             binder: out,
@@ -525,8 +547,8 @@ impl ServiceManager {
                 let order = lock_recover(&fire_order);
                 let mut inner = lock_recover(&inner_arc);
 
-                // Snapshot: the loop body mutates `name_to_service`.
-                let names: Vec<String> = inner.name_to_service.keys().cloned().collect();
+                // Snapshot: the loop body mutates `inner`. A name with no callback has nothing to do.
+                let names: Vec<String> = inner.name_to_client_callbacks.keys().cloned().collect();
                 let mut pending = Vec::new();
                 for name in &names {
                     inner.handle_service_client_callback(
@@ -653,22 +675,17 @@ impl ServiceManager {
 
     /// A lookup the policy refused and the caller sees as a miss: counted, logged once a minute.
     fn note_refused_lookup(&self, name: &str) {
-        let ctx = rsbinder::CallingContext::current();
-        let due =
-            lock_recover(&self.refused_lookups).note(ctx.uid, name, std::time::Instant::now());
+        let uid = rsbinder::CallingContext::current().uid;
+        let due = lock_recover(&self.refused_lookups).note(uid, name, std::time::Instant::now());
         let Some(unlogged) = due else { return };
-        let unmapped = unmapped_caller(rsbinder::calling_caller().as_ref());
-        let why = refused_by(unmapped);
+        let (_, why, who) = denial(rsbinder::calling_caller().as_ref());
         let more = if unlogged > 0 {
             format!("; {unlogged} more of these since the last such line")
         } else {
             String::new()
         };
         let shown = name_or_placeholder(name);
-        log::warn!(
-            "{why} find on {shown:?} for {}, answered as not registered{more}",
-            denied_to(&ctx, unmapped)
-        );
+        log::warn!("{why} find on {shown:?} for {who}, answered as not registered{more}");
     }
 
     /// Tells the activator a start registered: `name` is an instance or an instance's accessor.
@@ -781,14 +798,12 @@ impl ServiceManager {
         let Some(target) = self.refused_in(config, caller.as_ref(), permission, name) else {
             return Ok(());
         };
-        let ctx = rsbinder::CallingContext::current();
-        let unmapped = unmapped_caller(caller.as_ref());
+        let (_, why, who) = denial(caller.as_ref());
         let why = if permission == Permission::Add && is_reserved(target) {
             "rsb_hub reserves the name and refused"
         } else {
-            refused_by(unmapped)
+            why
         };
-        let who = denied_to(&ctx, unmapped);
         // The caller learns no accessor name, as AOSP's "SELinux denied for the accessor".
         let of = if target == name {
             format!("{name:?}")
@@ -1175,13 +1190,10 @@ impl ServiceManager {
 impl Interface for ServiceManager {
     /// Gated by `list`, each name by `find` too, else it would bypass the per-name policy.
     fn dump_fd(&self, fd: std::os::fd::OwnedFd, args: &[String]) -> rsbinder::Result<()> {
-        let ctx = rsbinder::CallingContext::current();
         let config = self.enforcer.config();
         let caller = rsbinder::calling_caller();
         if !self.allows_in(&config, caller.as_ref(), Permission::List, "") {
-            let unmapped = unmapped_caller(caller.as_ref());
-            let who = denied_to(&ctx, unmapped);
-            let why = refused_by(unmapped);
+            let (unmapped, why, who) = denial(caller.as_ref());
             log::warn!("{why} dump (list) for {who}");
             // Also to the fd: its only channel, else a denial looks like an empty registry.
             let text = if unmapped {
@@ -1451,26 +1463,10 @@ impl IServiceManager for ServiceManager {
             }
 
             if inner.name_to_registration_callbacks.contains_key(name) {
-                if let Some(service) = inner.name_to_service.get_mut(name) {
-                    service.guarantee_client = true;
-                }
+                inner.guarantee_client(name, &mut client_pending);
 
-                inner.handle_service_client_callback(
-                    Inner::KNOWN_CLIENTS_ON_DEMAND,
-                    name,
-                    false,
-                    &mut client_pending,
-                );
-
-                if let Some(service) = inner.name_to_service.get_mut(name) {
-                    service.guarantee_client = true;
-                }
-
-                let callbacks = inner
-                    .name_to_registration_callbacks
-                    .get(name)
-                    .expect("name_to_registration_callbacks must have key");
-                for callback in callbacks {
+                let callbacks = inner.name_to_registration_callbacks.get(name);
+                for callback in callbacks.into_iter().flatten() {
                     reg_pending.push(PendingCallback::Registration {
                         callback: callback.clone(),
                         name: name.to_owned(),
@@ -1540,30 +1536,14 @@ impl IServiceManager for ServiceManager {
             let mut inner = lock_recover(&self.inner);
 
             // Before the death link, so a rejected call leaks nothing.
-            if let Some(existing) = inner.name_to_registration_callbacks.get(name) {
-                let cb_binder = arg_callback.as_binder();
-                if existing.iter().any(|c| c.as_binder() == cb_binder) {
-                    return Ok(());
-                }
-                if existing.len() >= MAX_CALLBACKS_PER_NAME {
-                    let msg = format!(
-                        "registerForNotifications: too many callbacks for {name} (max {MAX_CALLBACKS_PER_NAME})"
-                    );
-                    log::warn!("{}", msg);
-                    return Err((ExceptionCode::IllegalState, msg.as_str()).into());
-                }
-            }
-
-            if distinct_name_cap_exceeded(&inner.name_to_registration_callbacks, name) {
-                let msg = format!(
-                    "registerForNotifications: name registry full (max {MAX_DISTINCT_NAMES})"
-                );
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+            let cb_binder = arg_callback.as_binder();
+            let callbacks = &inner.name_to_registration_callbacks;
+            if admit(callbacks, name, &cb_binder, "registerForNotifications")? {
+                return Ok(());
             }
 
             // One reference per (name, callback) entry.
-            inner.retain_death_link(&arg_callback.as_binder(), CALLBACK_LINK_FAILED)?;
+            inner.retain_death_link(&cb_binder, CALLBACK_LINK_FAILED)?;
 
             inner
                 .name_to_registration_callbacks
@@ -1632,15 +1612,9 @@ impl IServiceManager for ServiceManager {
             .collect();
         // AOSP `ServiceManager.cpp:748`: all filtered out is a denial, not "none declared".
         if allowed.is_empty() && declared != 0 {
-            let ctx = rsbinder::CallingContext::current();
-            let unmapped = unmapped_caller(caller.as_ref());
-            let why = refused_by(unmapped);
-            let msg = format!(
-                "{why} find on every instance of {arg_iface:?} for {}",
-                denied_to(&ctx, unmapped)
-            );
-            log::warn!("{msg}");
-            return Err((ExceptionCode::Security, msg.as_str()).into());
+            let (_, why, who) = denial(caller.as_ref());
+            let msg = format!("{why} find on every instance of {arg_iface:?} for {who}");
+            return Err(refuse(ExceptionCode::Security, msg));
         }
         Ok(allowed)
     }
@@ -1683,12 +1657,9 @@ impl IServiceManager for ServiceManager {
         let result: rsbinder::BinderResult<()> = (|| {
             let mut inner = lock_recover(&self.inner);
 
-            let service = if let Some(service) = inner.name_to_service.get(name) {
-                service
-            } else {
+            let Some(service) = inner.name_to_service.get(name) else {
                 let msg = format!("registerClientCallback could not find service {name}");
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::IllegalArgument, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::IllegalArgument, msg));
             };
 
             // AOSP `ServiceManager.cpp:911`: EX_UNSUPPORTED_OPERATION, visible on the wire.
@@ -1697,44 +1668,26 @@ impl IServiceManager for ServiceManager {
                     "{:?} Only a server can register for client callbacks (for {})",
                     service.context, name
                 );
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::UnsupportedOperation, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::UnsupportedOperation, msg));
             }
 
             if service.binder != *arg_service {
                 let msg = format!("registerClientCallback called with wrong service {name}");
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::IllegalArgument, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::IllegalArgument, msg));
             }
 
             let service_binder = service.binder.clone();
             let service_has_clients = service.has_clients;
 
             // Before the death link, so a rejected call leaks nothing.
-            if let Some(existing) = inner.name_to_client_callbacks.get(name) {
-                let cb_binder = arg_callback.as_binder();
-                if existing.iter().any(|c| c.as_binder() == cb_binder) {
-                    return Ok(());
-                }
-                if existing.len() >= MAX_CALLBACKS_PER_NAME {
-                    let msg = format!(
-                        "registerClientCallback: too many callbacks for {name} (max {MAX_CALLBACKS_PER_NAME})"
-                    );
-                    log::warn!("{}", msg);
-                    return Err((ExceptionCode::IllegalState, msg.as_str()).into());
-                }
-            }
-
-            if distinct_name_cap_exceeded(&inner.name_to_client_callbacks, name) {
-                let msg = format!(
-                    "registerClientCallback: name registry full (max {MAX_DISTINCT_NAMES})"
-                );
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+            let cb_binder = arg_callback.as_binder();
+            let callbacks = &inner.name_to_client_callbacks;
+            if admit(callbacks, name, &cb_binder, "registerClientCallback")? {
+                return Ok(());
             }
 
             // Released only on death: kept across `tryUnregisterService`, as in AOSP.
-            inner.retain_death_link(&arg_callback.as_binder(), LINK_FAILED)?;
+            inner.retain_death_link(&cb_binder, LINK_FAILED)?;
 
             if service_has_clients {
                 pending.push(PendingCallback::Clients {
@@ -1778,15 +1731,12 @@ impl IServiceManager for ServiceManager {
         let mut pending = Vec::new();
         let result: rsbinder::BinderResult<()> = (|| {
             let mut inner = lock_recover(&self.inner);
-            let service = if let Some(service) = inner.name_to_service.get(name) {
-                service
-            } else {
+            let Some(service) = inner.name_to_service.get(name) else {
                 let msg = format!(
                     "{context:?} Tried to unregister {name}, but that service wasn't registered to begin with."
                 );
-                log::warn!("{}", msg);
                 // AOSP `ServiceManager.cpp:1084`: EX_ILLEGAL_STATE.
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::IllegalState, msg));
             };
 
             // AOSP `ServiceManager.cpp:1090`: EX_UNSUPPORTED_OPERATION.
@@ -1795,23 +1745,20 @@ impl IServiceManager for ServiceManager {
                     "{:?} Only a server can unregister itself (for {})",
                     service.context, name
                 );
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::UnsupportedOperation, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::UnsupportedOperation, msg));
             }
 
             if service.binder != *arg_service {
                 let msg = format!("{context:?} Tried to unregister {name}, but a different service is registered under this name.");
-                log::warn!("{}", msg);
                 // AOSP `ServiceManager.cpp:1098`: EX_ILLEGAL_STATE.
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::IllegalState, msg));
             }
 
             if service.guarantee_client {
                 let msg = format!(
                     "{context:?} Tried to unregister {name}, but there is about to be a client."
                 );
-                log::warn!("{}", msg);
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+                return Err(refuse(ExceptionCode::IllegalState, msg));
             }
 
             let has_clients = inner.handle_service_client_callback(
@@ -1822,11 +1769,11 @@ impl IServiceManager for ServiceManager {
             );
             if has_clients {
                 let msg = format!("{context:?} Tried to unregister {name}, but there are clients.");
-                log::warn!("{}", msg);
+                let refusal = refuse(ExceptionCode::IllegalState, msg);
                 if let Some(service) = inner.name_to_service.get_mut(name) {
                     service.guarantee_client = true;
                 }
-                return Err((ExceptionCode::IllegalState, msg.as_str()).into());
+                return Err(refusal);
             }
 
             // The only log telling an honoured unregister from a death cleanup (AOSP :1128).
@@ -1992,6 +1939,13 @@ fn denied_to(ctx: &rsbinder::CallingContext, unmapped: bool) -> String {
         ""
     };
     format!("uid={} (pid={}){reason}", ctx.uid, ctx.pid)
+}
+
+/// For a denial message: whether the caller is `unmapped`, who refused, and who was denied.
+fn denial(caller: Option<&rsbinder::Caller>) -> (bool, &'static str, String) {
+    let unmapped = unmapped_caller(caller);
+    let ctx = rsbinder::CallingContext::current();
+    (unmapped, refused_by(unmapped), denied_to(&ctx, unmapped))
 }
 
 /// A `RUST_LOG` that filters out the hub's own `level` sends the message to stderr unprefixed.
@@ -2268,8 +2222,7 @@ fn socket_args(command: clap::Command) -> clap::Command {
 fn requested_socket(
     matches: &clap::ArgMatches,
 ) -> Option<(PathBuf, rsbinder_tools::broker::Access)> {
-    use rsbinder_tools::access::{chown_id, lookup_error, parse_mode};
-    use rsbinder_tools::nss::{gid_for_group, uid_for_owner};
+    use rsbinder_tools::access::{group_gid, owner_uid, parse_mode};
 
     let path = PathBuf::from(matches.get_one::<String>("socket")?);
     let stop = |err: String| -> ! { fail(format_args!("rsb_hub: {err}")) };
@@ -2278,12 +2231,10 @@ fn requested_socket(
         access.mode = parse_mode(spec).unwrap_or_else(|e| stop(e));
     }
     if let Some(spec) = matches.get_one::<String>("socket-owner") {
-        let uid = uid_for_owner(spec).unwrap_or_else(|e| stop(lookup_error(e, "user", "uid")));
-        access.uid = Some(chown_id("uid", spec, uid).unwrap_or_else(|e| stop(e)));
+        access.uid = Some(owner_uid(spec).unwrap_or_else(|e| stop(e)));
     }
     if let Some(spec) = matches.get_one::<String>("socket-group") {
-        let gid = gid_for_group(spec).unwrap_or_else(|e| stop(lookup_error(e, "group", "gid")));
-        access.gid = Some(chown_id("gid", spec, gid).unwrap_or_else(|e| stop(e)));
+        access.gid = Some(group_gid(spec).unwrap_or_else(|e| stop(e)));
     }
     Some((path, access))
 }
