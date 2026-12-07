@@ -145,19 +145,13 @@ impl Remotable for BnPing {
 }
 
 fn ping_via(root: &SIBinder, msg: &str) -> Result<String> {
-    let rp = (**root)
-        .as_any()
-        .downcast_ref::<rsbinder::rpc::RpcProxy>()
-        .expect("RpcProxy");
+    let rp = common::rpc_of(root);
     let mut d = rp.prepare_request(DESC)?;
     d.write(&msg)?;
     let mut r = rp
         .submit_transact(TX_PING, &d, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = r.read()?;
-    if !st.is_ok() {
-        return Err(StatusCode::from(st));
-    }
+    common::read_status(&mut r)?;
     r.read::<String>()
 }
 
@@ -797,13 +791,6 @@ fn setup_unix_server_tls_e2e() {
         "UDS+TLS server still exposes its fs path"
     );
     let bg = server.run_background().expect("run_background");
-    // Wait for the socket file to appear (bounded).
-    for _ in 0..400 {
-        if path.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
     assert!(path.exists(), "UDS server socket must appear");
 
     // Client: TLS over a hand-opened UDS via the socket-kind-orthogonal `connect_stream`.
@@ -851,21 +838,13 @@ impl Remotable for Holder {
 }
 
 fn hold_via(holder: &SIBinder, cb: &SIBinder) -> Result<()> {
-    let rp = (**holder)
-        .as_any()
-        .downcast_ref::<rsbinder::rpc::RpcProxy>()
-        .expect("RpcProxy");
+    let rp = common::rpc_of(holder);
     let mut d = rp.prepare_request(HOLDER_DESC)?;
     d.write(cb)?;
     let mut r = rp
         .submit_transact(TX_HOLD, &d, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = r.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
+    common::read_status(&mut r)
 }
 
 /// Counts its calls, so a oneway one can be seen landing.
@@ -892,10 +871,7 @@ fn call_back_from_outside(held: &Mutex<Option<SIBinder>>) -> (Result<String>, Re
     thread::spawn(move || {
         let twoway = ping_via(&cb, "outside");
         let oneway = (|| {
-            let rp = (*cb)
-                .as_any()
-                .downcast_ref::<rsbinder::rpc::RpcProxy>()
-                .expect("RpcProxy");
+            let rp = common::rpc_of(&cb);
             let mut d = rp.prepare_request(DESC)?;
             d.write(&"oneway")?;
             rp.submit_transact(TX_PING, &d, rsbinder::FLAG_ONEWAY)
@@ -907,15 +883,8 @@ fn call_back_from_outside(held: &Mutex<Option<SIBinder>>) -> (Result<String>, Re
     .expect("caller thread")
 }
 
-fn poll_until(mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    f()
+fn poll_until(f: impl FnMut() -> bool) -> bool {
+    common::poll_until(Duration::from_secs(5), f)
 }
 
 /// Off-thread under a deadline: an incoming thread `close_session` fails to wake would hang.
@@ -1553,15 +1522,8 @@ mod refusals {
         .build()
     }
 
-    fn eventually(mut f: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until {
-            if f() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        false
+    fn eventually(f: impl FnMut() -> bool) -> bool {
+        common::poll_until(Duration::from_secs(10), f)
     }
 
     /// `build` stops on an untrusted certificate: no retry can make the issuer known.

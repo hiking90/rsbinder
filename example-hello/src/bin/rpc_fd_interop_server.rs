@@ -38,6 +38,7 @@
 //! `RpcServer::live_session_node_count` so the launcher can compare the
 //! server's live nodes before and after it drops its proxies.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rsbinder::rpc::RpcServer;
@@ -197,20 +198,17 @@ impl Remotable for Interop {
 
 /// A read/write temp file, immediately unlinked (the open fd keeps it alive).
 fn unlinked_tempfile() -> std::io::Result<std::fs::File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut p = std::env::temp_dir();
     p.push(format!(
         "rsfd_givefd_{}_{}.tmp",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let f = std::fs::OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .read(true)
         .write(true)
-        .truncate(true)
         .open(&p)?;
     let _ = std::fs::remove_file(&p);
     Ok(f)

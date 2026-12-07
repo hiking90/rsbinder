@@ -16,14 +16,15 @@
 
 #![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
-use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rsbinder::reconnect::Reconnecting;
 use rsbinder::*;
-use tests::harness::spawn_reconnect_service;
+use tests::harness::{
+    reconnect_service_bin, registrations_supported, spawn_reconnect_service, KillOnDrop,
+};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -34,33 +35,10 @@ fn service_name(tag: &str) -> String {
     format!("rsb.test.reconnect.{tag}.{}", std::process::id())
 }
 
-/// Android 10's C service manager takes no registrations; a test that watches through one skips.
-fn registrations_supported() -> bool {
-    let supported = rsbinder::sdk_at_least(30);
-    if !supported {
-        println!("skipped: Android 10's service manager has no registerForNotifications");
-    }
-    supported
-}
-
-/// The service binary; `RSB_RECONNECT_SERVICE` overrides the build path (on a device).
-fn service_bin() -> std::ffi::OsString {
-    std::env::var_os("RSB_RECONNECT_SERVICE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_reconnect_service").into())
-}
-
-/// `reconnect_service NAME TAG`, returned once it printed `ready` (registered).
-struct Service(Child);
-impl Service {
-    fn start(name: &str, tag: &str) -> Self {
-        Service(spawn_reconnect_service(service_bin(), &[name, tag]))
-    }
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// `reconnect_service NAME TAG`, returned once it printed `ready` (registered); killed on drop.
+fn start_service(name: &str, tag: &str) -> KillOnDrop {
+    let bin = reconnect_service_bin(env!("CARGO_BIN_EXE_reconnect_service"));
+    spawn_reconnect_service(bin, &[name, tag])
 }
 
 fn eventually(f: impl FnMut() -> bool) -> bool {
@@ -76,7 +54,7 @@ fn kernel(name: &str) -> Uri {
 #[ignore = "needs /dev/binderfs/binder and a running rsb_hub"]
 fn a_restarted_service_is_reconnected_without_a_call() {
     let name = service_name("restart");
-    let svc = Service::start(&name, "a");
+    let svc = start_service(&name, "a");
     let connects = Arc::new(AtomicU32::new(0));
     let counted = connects.clone();
     let h = Reconnecting::<dyn IRpcSmoke>::builder(kernel(&name))
@@ -90,7 +68,7 @@ fn a_restarted_service_is_reconnected_without_a_call() {
     assert_eq!(h.with(|p| p.r#echo("x")).unwrap(), "a:x");
 
     drop(svc);
-    let _svc = Service::start(&name, "b");
+    let _svc = start_service(&name, "b");
     assert!(
         eventually(|| h.generation() == 2),
         "reconnected without a call"
@@ -108,7 +86,7 @@ fn a_helper_built_before_its_service_connects_on_registration() {
         .build()
         .expect("an unregistered name is not a build error");
     assert_eq!(h.generation(), 0);
-    let _svc = Service::start(&name, "a");
+    let _svc = start_service(&name, "a");
     let p = h
         .wait_connected(Some(Duration::from_secs(10)))
         .expect("connected");

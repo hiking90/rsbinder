@@ -148,13 +148,6 @@ impl Remotable for Mute {
     }
 }
 
-fn serve(name: &str, binder: SIBinder) -> Result<()> {
-    let _server = rsbinder::serve(Uri::kernel())?.add(name, binder)?.spawn()?;
-    println!("SERVING {name}");
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
-}
-
 /// The caller's side, for a service that is not rsbinder's: `RESULT <code>` on stderr.
 fn call(name: &str, args: &[String]) -> Result<()> {
     use rsbinder::shell::{FileOpener, Stdio};
@@ -190,7 +183,7 @@ fn main() {
         "serve-mute" => Interface::as_binder(&Binder::new(Mute)),
         _ => usage(),
     };
-    if let Err(e) = serve(&args[2], binder) {
+    if let Err(e) = tests::harness::serve_kernel(&args[2], binder) {
         eprintln!("shell_probe: {e:?}");
         std::process::exit(1);
     }

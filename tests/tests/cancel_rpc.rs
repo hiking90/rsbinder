@@ -19,11 +19,10 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::thread;
 
 use rsbinder::cancel::CancellationSignal;
 use rsbinder::rpc::transport::{MemTransport, UnixTransport};
-use rsbinder::rpc::{AddressSpace, RpcSession, RpcTransport};
+use rsbinder::rpc::RpcTransport;
 use rsbinder::{FromIBinder, Interface, SIBinder};
 
 include!(concat!(env!("OUT_DIR"), "/cancel_demo.rs"));
@@ -62,17 +61,8 @@ impl ICancelDemo for DemoSvc {
 }
 
 fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
-    let server = RpcSession::new(server_t, AddressSpace::Acceptor).expect("RpcSession::new");
-    server
-        .set_root(BnCancelDemo::new_binder(DemoSvc::default()).as_binder())
-        .expect("set_root");
-    let server_for_thread = server.clone();
-    let handle = thread::spawn(move || {
-        let _ = server_for_thread.serve_blocking();
-    });
-
-    {
-        let client = RpcSession::new(client_t, AddressSpace::Initiator).expect("RpcSession::new");
+    let root = BnCancelDemo::new_binder(DemoSvc::default()).as_binder();
+    tests::harness::with_served_pair(root, server_t, client_t, |client| {
         let demo = <dyn ICancelDemo as FromIBinder>::try_from(client.get_root().expect("get_root"))
             .expect("cast the root to ICancelDemo");
 
@@ -108,9 +98,7 @@ fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
         // the transport is still a live binder.
         rsbinder::cancel::cancel_remote(&transport).expect("second cancel_remote");
         assert!(demo.r#wasCanceled("job-a").expect("wasCanceled"));
-    }
-
-    handle.join().expect("server thread");
+    });
 }
 
 #[test]

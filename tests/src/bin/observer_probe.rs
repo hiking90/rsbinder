@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use rsbinder::observe::{set_observer, TransactionObserver, TxnContext};
 use rsbinder::*;
-use tests::harness::observer_line;
+use tests::harness::{observer_line, serve_kernel};
 
 include!(concat!(env!("OUT_DIR"), "/trace_demo.rs"));
 
@@ -99,13 +99,7 @@ fn serve(name: &str) -> Result<()> {
         lines: lines.clone(),
     })));
     let svc = BnTraceDemo::new_binder(Svc { lines });
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, svc.as_binder())?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    serve_kernel(name, svc.as_binder())
 }
 
 fn check(name: &str) -> Result<bool> {

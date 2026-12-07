@@ -225,10 +225,7 @@ fn rpc_echo(root: &SIBinder, s: &str) -> Result<String> {
     let mut reply = rp
         .submit_transact(TX_ECHO, &data, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = reply.read()?;
-    if !st.is_ok() {
-        return Err(StatusCode::from(st));
-    }
+    common::read_status(&mut reply)?;
     reply.read::<String>()
 }
 

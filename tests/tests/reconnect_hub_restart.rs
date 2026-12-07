@@ -17,26 +17,18 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rsbinder::reconnect::Reconnecting;
 use rsbinder::*;
-use tests::harness::spawn_reconnect_service;
+use tests::harness::{spawn_reconnect_service, KillOnDrop};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
 use rpcsmoke::IRpcSmoke::IRpcSmoke;
 
-struct Killed(Child);
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn hub() -> Killed {
+fn hub() -> KillOnDrop {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let bin = std::env::var_os("RSB_HUB_BIN")
         .map(PathBuf::from)
@@ -48,7 +40,7 @@ fn hub() -> Killed {
         .stderr(Stdio::null())
         .spawn()
         .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
-    let hub = Killed(child);
+    let hub = KillOnDrop(child);
     // Up once it answers a lookup as the context manager.
     assert!(
         eventually(|| hub::default()
@@ -59,11 +51,8 @@ fn hub() -> Killed {
     hub
 }
 
-fn service(name: &str, tag: &str) -> Killed {
-    Killed(spawn_reconnect_service(
-        env!("CARGO_BIN_EXE_reconnect_service"),
-        &[name, tag],
-    ))
+fn service(name: &str, tag: &str) -> KillOnDrop {
+    spawn_reconnect_service(env!("CARGO_BIN_EXE_reconnect_service"), &[name, tag])
 }
 
 fn eventually(f: impl FnMut() -> bool) -> bool {

@@ -38,22 +38,7 @@ include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
 use rpcsmoke::IRpcSmoke::{BnRpcSmoke, IRpcSmoke};
 
-/// The child blocks in the kernel thread pool forever; reap it however
-/// the test ends, including on a panic.
-struct KillOnDrop(std::process::Child);
-impl KillOnDrop {
-    /// `Some(status)` once the child has exited — it should not, until we
-    /// kill it, so a status here means it failed to come up.
-    fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        self.0.try_wait().expect("try_wait")
-    }
-}
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use tests::harness::{KillOnDrop, SockPath};
 
 struct KernelSvc {
     pings: std::sync::atomic::AtomicU32,
@@ -103,10 +88,8 @@ fn rpc_client_reaches_a_kernel_service_through_a_gateway() {
     }
 
     let name = format!("rsbinder.test.gw.{}", std::process::id());
-    let mut sock = std::env::temp_dir();
-    sock.push(format!("rsb_gw_kernel.{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&sock);
-    let uri = rsbinder::Endpoint::unix(&sock);
+    let sock = SockPath::new("rsb_gw_kernel");
+    let uri = sock.endpoint();
 
     let exe = std::env::current_exe().expect("current_exe");
     let child = std::process::Command::new(exe)
@@ -119,6 +102,7 @@ fn rpc_client_reaches_a_kernel_service_through_a_gateway() {
         .env("RSB_GW_KERNEL_SERVICE", &name)
         .spawn()
         .expect("spawn kernel service child");
+    // The child blocks in the kernel thread pool forever: reaped however the test ends.
     let mut kill = KillOnDrop(child);
 
     // B — the gateway: a kernel proxy of C, re-published on a socket.
@@ -132,7 +116,8 @@ fn rpc_client_reaches_a_kernel_service_through_a_gateway() {
         if let Some(s) = client.try_get::<dyn IRpcSmoke>(&name).expect("try_get") {
             break s;
         }
-        if let Some(st) = kill.exited() {
+        // It should not exit until killed: a status here means it failed to come up.
+        if let Some(st) = kill.0.try_wait().expect("try_wait") {
             panic!("kernel service child exited before registering {name}: {st}");
         }
         assert!(
@@ -187,6 +172,4 @@ fn rpc_client_reaches_a_kernel_service_through_a_gateway() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-
-    let _ = std::fs::remove_file(&sock);
 }

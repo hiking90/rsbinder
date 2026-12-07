@@ -21,6 +21,7 @@ use rsbinder::cancel::{BnCancellationSignal, ICancellationSignal};
 use rsbinder::rpc::{FileDescriptorTransportMode, RpcClientConfig, RpcServer, RpcSession};
 use rsbinder::shell::{FileOpener, ShellCommand, Stdio};
 use rsbinder::{BinderResult, Interface, Result, SIBinder, StatusCode};
+use tests::harness::SockPath;
 
 /// `cat` copies stdin to stdout; `save PATH` writes stdin to a file the caller opens.
 struct Shell;
@@ -54,21 +55,14 @@ struct Fixture {
     _server: Box<dyn std::any::Any>,
     _client: RpcSession,
     root: SIBinder,
-    path: std::path::PathBuf,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _sock: SockPath,
 }
 
 fn fixture(tag: &str, fds: bool, incoming: u32) -> Fixture {
-    let mut path = std::env::temp_dir();
-    path.push(format!("rsb_shell_{tag}_{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock = SockPath::new(&format!("rsb_shell_{tag}"));
+    let path = sock.path();
 
-    let server = RpcServer::setup_unix_server(&path).expect("bind");
+    let server = RpcServer::setup_unix_server(path).expect("bind");
     server.set_android13plus(2);
     if fds {
         server.set_supported_fd_modes(&[FileDescriptorTransportMode::Unix]);
@@ -78,7 +72,7 @@ fn fixture(tag: &str, fds: bool, incoming: u32) -> Fixture {
         .expect("set_root");
     let server = server.run_background().expect("run_background");
 
-    let mut config = RpcClientConfig::unix(&path, 2).incoming_connections(incoming);
+    let mut config = RpcClientConfig::unix(path, 2).incoming_connections(incoming);
     if fds {
         config = config.fd_mode(FileDescriptorTransportMode::Unix);
     }
@@ -88,7 +82,7 @@ fn fixture(tag: &str, fds: bool, incoming: u32) -> Fixture {
         _server: Box::new(server),
         _client: client,
         root,
-        path,
+        _sock: sock,
     }
 }
 

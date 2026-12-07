@@ -96,14 +96,7 @@ impl Remotable for Probe {
 }
 
 fn serve(name: &str) -> Result<()> {
-    let probe = Binder::new(Probe);
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&probe))?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    tests::harness::serve_kernel(name, Interface::as_binder(&Binder::new(Probe)))
 }
 
 /// `Ok(false)` = the peer answered with something other than a

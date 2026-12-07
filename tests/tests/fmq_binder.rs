@@ -17,27 +17,21 @@
 #![cfg(any(target_os = "linux", target_os = "freebsd"))]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tests::fmq_peer::{self, DEFAULT_CAPACITY, DEFAULT_COUNT};
+use tests::harness::KillOnDrop;
 
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn spawn_server(name: &str) -> Server {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fmq_probe"))
-        .args(["serve", name])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn fmq_probe");
-    let stdout = child.stdout.take().unwrap();
+fn spawn_server(name: &str) -> KillOnDrop {
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_fmq_probe"))
+            .args(["serve", name])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn fmq_probe"),
+    );
+    let stdout = child.0.stdout.take().unwrap();
     // Read on a thread: `lines.next()` has no deadline of its own.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -54,7 +48,7 @@ fn spawn_server(name: &str) -> Server {
             other => panic!("fmq_probe did not serve: {other:?}"),
         }
     }
-    Server(child)
+    child
 }
 
 #[test]

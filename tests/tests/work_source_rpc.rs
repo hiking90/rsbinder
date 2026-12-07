@@ -15,10 +15,8 @@
 
 #![cfg(feature = "rpc")]
 
-use std::thread;
-
 use rsbinder::rpc::transport::{MemTransport, UnixTransport};
-use rsbinder::rpc::{AddressSpace, RpcSession, RpcTransport};
+use rsbinder::rpc::RpcTransport;
 use rsbinder::*;
 
 const DESCRIPTOR: &str = "rsbinder.test.worksource.IRpcProbe";
@@ -75,17 +73,8 @@ fn call(remote: &dyn RemoteProxy, code: TransactionCode) -> (i32, bool) {
 }
 
 fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
-    let server = RpcSession::new(server_t, AddressSpace::Acceptor).expect("RpcSession::new");
-    server
-        .set_root(Interface::as_binder(&Binder::new(Probe)))
-        .expect("set_root");
-    let server_for_thread = server.clone();
-    let handle = thread::spawn(move || {
-        let _ = server_for_thread.serve_blocking();
-    });
-
-    {
-        let client = RpcSession::new(client_t, AddressSpace::Initiator).expect("RpcSession::new");
+    let probe = Interface::as_binder(&Binder::new(Probe));
+    tests::harness::with_served_pair(probe, server_t, client_t, |client| {
         let root = client.get_root().expect("get_root");
         let remote = root.as_remote().expect("an RPC root is a proxy");
 
@@ -109,9 +98,7 @@ fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
             (UNSET, false),
             "the previous handler's work source leaked into the next call on the same thread"
         );
-    }
-
-    handle.join().expect("server thread");
+    });
 }
 
 #[test]

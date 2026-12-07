@@ -39,19 +39,17 @@ impl Remotable for NoSuchMethod {
 
 #[test]
 fn a_service_manager_without_the_method_answers_unknown_transaction() {
-    let mut path = std::env::temp_dir();
-    path.push(format!("rsb_access_{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock = tests::harness::SockPath::new("rsb_access");
+    let path = sock.path();
 
-    let server = RpcServer::setup_unix_server(&path).expect("bind");
+    let server = RpcServer::setup_unix_server(path).expect("bind");
     server.set_android13plus(2);
     server
         .set_root(Interface::as_binder(&Binder::new(NoSuchMethod)))
         .expect("set_root");
     let _server = server.run_background().expect("run_background");
-    let client =
-        RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 2))
-            .expect("connect");
+    let client = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(path, 2))
+        .expect("connect");
     let root = client.get_root().expect("get_root");
 
     let proxy = hub::android_16::BpServiceManager::from_binder(root).expect("a remote binder");
@@ -76,5 +74,4 @@ fn a_service_manager_without_the_method_answers_unknown_transaction() {
         );
         assert_eq!(status.exception_code(), ExceptionCode::TransactionFailed);
     }
-    let _ = std::fs::remove_file(&path);
 }

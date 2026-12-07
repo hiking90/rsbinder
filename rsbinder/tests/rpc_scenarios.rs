@@ -213,10 +213,6 @@ impl Remotable for BnNestingCallback {
     }
 }
 
-fn rpc_of(b: &SIBinder) -> &RpcProxy {
-    (**b).as_any().downcast_ref::<RpcProxy>().expect("RpcProxy")
-}
-
 /// `TX_CB_ECHO` on a (proxied) callback.
 fn cb_echo(cb: &SIBinder, s: &str) -> Result<String> {
     let rp = rpc_of(cb);
@@ -315,18 +311,11 @@ impl ScenarioProxy {
     }
 }
 
-fn read_status(reply: &mut Parcel) -> Result<()> {
-    let st: Status = reply.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
-}
-
 // ---- harness --------------------------------------------------------
 
 mod common;
+
+use common::{read_status, rpc_of};
 
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
     common::sock_path(&format!("rsb_rpc_scn_{tag}"))
@@ -454,10 +443,7 @@ fn same_binder_returned_twice_is_equal() {
     );
 
     // A server-returned binder is callable in the normal client→server direction.
-    let rp = (*first)
-        .as_any()
-        .downcast_ref::<RpcProxy>()
-        .expect("server binder is an RpcProxy on the client");
+    let rp = rpc_of(&first);
     let mut d = rp.prepare_request(CB_DESC).expect("build");
     d.write(&"x").expect("write");
     let mut r = rp
@@ -481,12 +467,9 @@ fn oneway_call_does_not_wait_for_handler() {
         "oneway call blocked on the handler ({elapsed:?})"
     );
     // The handler did start (entry observed) — sanity that it really ran.
-    for _ in 0..400 {
-        if b.delay_entered.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    common::poll_until(Duration::from_secs(2), || {
+        b.delay_entered.load(Ordering::SeqCst)
+    });
     assert!(
         b.delay_entered.load(Ordering::SeqCst),
         "oneway handler never entered"

@@ -44,8 +44,11 @@ use rsbinder::{
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
 
+mod common;
 #[cfg(feature = "rpc-tls")]
 mod tls_fixtures;
+
+use common::{read_status, rpc_of};
 
 // ---- interface definitions (hand-written minimal fixture) -----------
 
@@ -209,22 +212,6 @@ impl Remotable for BnChild {
 }
 
 // ---- hand-written client proxies (drive RpcProxy directly) ----------
-
-fn rpc_of(b: &SIBinder) -> &RpcProxy {
-    (**b)
-        .as_any()
-        .downcast_ref::<RpcProxy>()
-        .expect("client binder must be an RpcProxy")
-}
-
-fn read_status(reply: &mut Parcel) -> Result<()> {
-    let st: Status = reply.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
-}
 
 struct SmokeProxy(SIBinder);
 impl SmokeProxy {
@@ -434,14 +421,8 @@ fn binder_read_after_session_close_is_dead_object() {
 }
 
 /// Up to two seconds for `f`; the last evaluation is the verdict.
-fn poll_until(mut f: impl FnMut() -> bool) -> bool {
-    for _ in 0..400 {
-        if f() {
-            return true;
-        }
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    f()
+fn poll_until(f: impl FnMut() -> bool) -> bool {
+    common::poll_until(std::time::Duration::from_secs(2), f)
 }
 
 /// A served `mem` pair: the server (with its serve thread) and a client session holding the root.

@@ -375,15 +375,6 @@ fn ok_str(reply: &mut Parcel, r: Result<String>) -> Result<()> {
     }
 }
 
-fn read_status(reply: &mut Parcel) -> Result<()> {
-    let st: Status = reply.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
-}
-
 struct BnEcho2(Box<dyn IEcho2 + Send + Sync>);
 impl Remotable for BnEcho2 {
     fn descriptor() -> &'static str {
@@ -445,10 +436,7 @@ fn make_service_with_hold(counter: Arc<AtomicI64>, held: Arc<Mutex<Option<SIBind
 struct EchoProxy(SIBinder);
 impl EchoProxy {
     fn rp(&self) -> &RpcProxy {
-        (*self.0)
-            .as_any()
-            .downcast_ref::<RpcProxy>()
-            .expect("RpcProxy")
+        rpc_of(&self.0)
     }
     fn echo(&self, s: &str) -> Result<String> {
         let mut d = self.rp().prepare_request(DESC)?;
@@ -507,6 +495,8 @@ impl EchoProxy {
 
 mod common;
 
+use common::{read_status, rpc_of};
+
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
     common::sock_path(&format!("rsb_rpc_{tag}"))
 }
@@ -558,15 +548,8 @@ fn wait_for_sock(path: &std::path::Path) {
     panic!("server socket {path:?} never appeared");
 }
 
-/// Poll `f` for ~2 s (400 × 5 ms), plus one last check after the final sleep.
-fn poll_until(mut f: impl FnMut() -> bool) -> bool {
-    for _ in 0..400 {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    f()
+fn poll_until(f: impl FnMut() -> bool) -> bool {
+    common::poll_until(Duration::from_secs(2), f)
 }
 
 // Kills and reaps a server child on any exit, including a panic: its `server.run()` never returns.
@@ -591,6 +574,12 @@ impl ServeCleanup {
             bg: Some(bg),
             path: Some(path),
         }
+    }
+
+    /// Starts the accept loop of a server `setup_unix_server` bound at `path`.
+    fn start(server: &Arc<RpcServer>, path: &std::path::Path) -> Self {
+        let bg = server.run_background().expect("run_background");
+        Self::new(Arc::clone(server), bg, path.to_path_buf())
     }
 }
 impl Drop for ServeCleanup {
@@ -752,9 +741,7 @@ fn concurrent_calls_single_shared_session() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // 8 threads share one root proxy, as with a generated `Bp*` stub; calls serialize.
     let client = RpcSession::setup_unix_client(&path).expect("connect");
@@ -805,9 +792,7 @@ fn concurrent_clients_isolated_sessions() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // 8 threads, one session each: every thread must see only its own echoes.
     let mut handles = Vec::new();
@@ -839,9 +824,7 @@ fn max_connections_admission_bound() {
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
     server.set_max_connections(2);
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // Two served, then held, sessions keep both workers blocked in recv.
     let c1 = RpcSession::setup_unix_client(&path).expect("connect c1");
@@ -900,9 +883,7 @@ fn silent_r34_peer_released_by_handshake_deadline() {
     server
         .set_handshake_timeout(Some(Duration::from_millis(300)))
         .expect("handshake timeout");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // An r34 connect writes only its id preamble: c1 is a silent peer holding the only slot.
     let c1 = RpcSession::setup_unix_client(&path).expect("connect c1 (silent)");
@@ -934,9 +915,7 @@ fn oneway_fifo_and_nonblocking() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     let root = EchoProxy(client.get_root().expect("get_root"));
@@ -950,15 +929,12 @@ fn oneway_fifo_and_nonblocking() {
     let oneway_elapsed = t0.elapsed();
 
     // Polled, so this checks eventual delivery of every oneway call, not their order.
-    let mut last = root.count().unwrap();
-    for _ in 0..200 {
-        if last == n {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-        last = root.count().unwrap();
-    }
-    assert_eq!(last, n, "all oneway calls eventually delivered");
+    common::poll_until(Duration::from_secs(1), || root.count().unwrap() == n);
+    assert_eq!(
+        root.count().unwrap(),
+        n,
+        "all oneway calls eventually delivered"
+    );
     assert!(
         oneway_elapsed < Duration::from_secs(5),
         "oneway sends should not block per-call (took {oneway_elapsed:?})"
@@ -975,9 +951,7 @@ fn nested_callback_no_deadlock() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     let root = EchoProxy(client.get_root().expect("get_root"));
@@ -1003,9 +977,7 @@ fn client_timeout_on_hung_server() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     client
@@ -1039,9 +1011,7 @@ fn a_session_with_one_busy_connection_is_not_idle() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).outgoing_connections(2),
@@ -1074,9 +1044,7 @@ fn a_dispatch_longer_than_the_idle_period_is_not_idle() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).outgoing_connections(2),
@@ -1124,9 +1092,7 @@ fn a_handler_waiting_on_its_own_callback_is_not_idle() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).outgoing_connections(2),
@@ -1155,9 +1121,7 @@ fn a_reply_timeout_on_one_connection_ends_the_fan_out_session() {
             Arc::clone(&slow_entered),
         ))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1)
@@ -1230,9 +1194,7 @@ fn android13plus_profile_e2e() {
         server
             .set_root(make_service(counter.clone()))
             .expect("set_root");
-        let bg = server.run_background().expect("run_background");
-        let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-        wait_for_sock(&path);
+        let _cu = ServeCleanup::start(&server, &path);
 
         // Negotiates min(cmax, smax); AOSP framing has no u32 length prefix.
         let client =
@@ -1264,15 +1226,12 @@ fn android13plus_profile_e2e() {
         for _ in 0..n {
             root.bump().expect("oneway bump");
         }
-        let mut last = root.count().unwrap();
-        for _ in 0..200 {
-            if last == n {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            last = root.count().unwrap();
-        }
-        assert_eq!(last, n, "oneway calls all delivered over android-13+ wire");
+        common::poll_until(Duration::from_secs(1), || root.count().unwrap() == n);
+        assert_eq!(
+            root.count().unwrap(),
+            n,
+            "oneway calls all delivered over android-13+ wire"
+        );
 
         // Nested callback: the client's recv loop dispatches the inbound TRANSACT inline.
         let cb = make_service(Arc::new(AtomicI64::new(0)));
@@ -1432,15 +1391,12 @@ fn tls_android13plus_nested_callback_e2e() {
         for _ in 0..n {
             root.bump().expect("oneway bump over TLS");
         }
-        let mut last = root.count().unwrap();
-        for _ in 0..200 {
-            if last == n {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            last = root.count().unwrap();
-        }
-        assert_eq!(last, n, "oneway calls all delivered over TLS+android-13+");
+        common::poll_until(Duration::from_secs(1), || root.count().unwrap() == n);
+        assert_eq!(
+            root.count().unwrap(),
+            n,
+            "oneway calls all delivered over TLS+android-13+"
+        );
 
         // A nested server→client callback over one TLS connection needs a full-duplex transport.
         let cb = make_service(Arc::new(AtomicI64::new(0)));
@@ -1463,9 +1419,7 @@ fn r34_profile_reports_no_wire_version() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_unix_client(&path).expect("connect");
     assert_eq!(
@@ -1492,9 +1446,7 @@ fn multi_connection_shared_session() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // --- client #1: empty id ⇒ new session (default, byte-identical); its sockets kept.
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -1572,9 +1524,7 @@ fn ac_12_f8_attach_unifies_to_single_inner() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // Founding connection (#1): empty id ⇒ new session, one slot.
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -1627,9 +1577,7 @@ fn ac_12_4_set_max_threads_caps_incoming_slots() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // Founding (#1) + attached (#2): both under the cap.
     let c1 = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
@@ -1690,9 +1638,7 @@ fn fan_out_creates_n_outgoing_slots_when_local_max_outgoing_is_n() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).outgoing_connections(3),
@@ -1763,9 +1709,7 @@ fn local_max_outgoing_one_skips_fan_out_byte_identical_to_founding_only() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path, 1).outgoing_connections(1),
@@ -1801,9 +1745,7 @@ fn local_max_outgoing_one_skips_fan_out_byte_identical_to_founding_only() {
     server2
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg2 = server2.run_background().expect("run_background");
-    let _cu2 = ServeCleanup::new(Arc::clone(&server2), bg2, path2.clone());
-    wait_for_sock(&path2);
+    let _cu2 = ServeCleanup::start(&server2, &path2);
     let client_zero = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path2, 1).outgoing_connections(0),
     )
@@ -1826,9 +1768,7 @@ fn attach_with_a_bogus_session_id_is_refused_at_attach_time() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = Arc::new(
         RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
@@ -1905,9 +1845,7 @@ fn an_attach_with_another_sessions_id_is_refused_before_connecting() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c1 = RpcSession::setup_unix_client_android13plus(&path, 1).expect("connect #1");
     let sid1 = c1.get_session_id().expect("get_session_id #1");
@@ -1946,9 +1884,7 @@ fn attach_past_the_server_slot_cap_is_refused_at_attach_time() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client =
         RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
@@ -1988,9 +1924,7 @@ fn attach_max_version_below_the_session_version_is_bad_type() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let client = RpcSession::setup_unix_client_android13plus(&path, 2).expect("connect");
     assert_eq!(client.wire_protocol_version(), Some(2));
@@ -2021,9 +1955,7 @@ fn r34_server_reports_an_android13plus_client_as_a_dead_peer() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     for v in [0u32, 1, 2] {
         match RpcSession::setup_unix_client_android13plus(&path, v) {
@@ -2059,9 +1991,7 @@ fn r34_server_answers_an_aosp12_shaped_client() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let mut s = std::os::unix::net::UnixStream::connect(&path).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5)))
@@ -2093,9 +2023,7 @@ fn r34_server_refuses_a_length_prefixed_client() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let before = server.rejected_unknown_id_count();
     let mut s = std::os::unix::net::UnixStream::connect(&path).expect("connect");
@@ -2110,10 +2038,9 @@ fn r34_server_refuses_a_length_prefixed_client() {
         Ok(_) => assert!(rest.is_empty(), "no reply, the connection is closed"),
         Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server.rejected_unknown_id_count() == before && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    common::poll_until(Duration::from_secs(5), || {
+        server.rejected_unknown_id_count() != before
+    });
     assert_eq!(server.rejected_unknown_id_count(), before + 1);
 }
 
@@ -2251,9 +2178,7 @@ fn r34_server(
         .set_max_threads(max_threads)
         .expect("set_max_threads");
     server.set_root(make_service(counter)).expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let cu = ServeCleanup::start(&server, &path);
     (server, cu, path)
 }
 
@@ -2263,10 +2188,7 @@ fn r34_server_joins_an_aosp12_clients_connections() {
     let (server, _cu, path) = r34_server("aosp12join", 3, Arc::new(AtomicI64::new(0)));
     let (mut conns, root, id) = aosp12_session(&path);
     assert_eq!(conns.len(), 3);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server.attached_count() < 2 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    common::poll_until(Duration::from_secs(5), || server.attached_count() >= 2);
     assert_eq!(server.attached_count(), 2);
     for (i, conn) in conns.iter_mut().enumerate() {
         let (status, data) = conn.call(&root, TX_ECHO, &echo2_request(&string16(&format!("c{i}"))));
@@ -2334,9 +2256,7 @@ fn r34_joined_connection_outlives_the_handshake_deadline() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let (mut conns, root, _) = aosp12_session(&path);
     std::thread::sleep(Duration::from_millis(600));
@@ -2357,10 +2277,9 @@ fn r34_oneways_across_joined_connections_all_run() {
         conns[1].send(&root, TX_BUMP, FLAG_ONEWAY, first, &echo2_request(&[]));
         conns[0].send(&root, TX_BUMP, FLAG_ONEWAY, second, &echo2_request(&[]));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while counter.load(Ordering::SeqCst) < 20 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    common::poll_until(Duration::from_secs(5), || {
+        counter.load(Ordering::SeqCst) >= 20
+    });
     assert_eq!(
         counter.load(Ordering::SeqCst),
         20,
@@ -2496,8 +2415,7 @@ fn android13plus_attach_from_another_uid_is_refused() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path);
+    let _cu = ServeCleanup::start(&server, &path);
     for (second_uid, admitted) in [(1001, false), (1000, true)] {
         let rejected = server.rejected_unknown_id_count();
         let uids = Arc::new(Mutex::new(vec![second_uid, 1000]));
@@ -2544,8 +2462,7 @@ fn r34_join_on_a_tls_server_is_refused() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path);
+    let _cu = ServeCleanup::start(&server, &path);
     // `serve_connection` skips the handshake, so only the server's TLS setting differs.
     let cert = PeerIdentity::Certificate(CertId::new("<mtls-client>", [1; 32]));
     assert_r34_joins(&server, cert.clone(), &[(cert, false)]);
@@ -2595,9 +2512,7 @@ fn a_new_session_setup_refuses_a_session_id() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let founding =
         RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
@@ -2641,9 +2556,7 @@ fn shutdown_gate_e2e_rejects_attach_during_handshake_stall() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // Kept to function end: once `c1` drops the attach hits the unknown-id arm, not shutdown.
     let c1 = RpcSession::setup_unix_client_android13plus(&path, 1).expect("a13+ founding connect");
@@ -2714,9 +2627,7 @@ fn excess_receipt_no_leak_single_client() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_unix_client_android13plus(&path, 1).expect("connect");
     // The 2nd receipt is an excess: the client owes one `flushExcessBinderRefs` DEC now.
@@ -2757,9 +2668,7 @@ fn pool_distributes_concurrent_calls_across_outgoing_slots() {
     server
         .set_root(make_service_with_slow_overlap(Arc::clone(&overlap)))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
         .expect("connect");
@@ -2810,9 +2719,7 @@ fn pool_exhausted_third_caller_waits_for_a_free_slot() {
     server
         .set_root(make_service_with_slow_overlap(Arc::clone(&overlap)))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
         .expect("connect");
@@ -2865,9 +2772,7 @@ fn pool_exhausted_wait_with_unrepresentable_deadline_waits_for_the_slot() {
             Arc::clone(&slow_entered),
         ))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     // One `Outgoing` slot: while the parker drives it, the next caller reaches the (4) wait.
     let c = RpcSession::setup_unix_client_android13plus(&path, 1).expect("connect");
@@ -2909,9 +2814,7 @@ fn pool_nested_callback_pins_to_forced_slot_single_thread() {
             Arc::clone(&slow_entered),
         ))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
         .expect("connect");
@@ -2960,9 +2863,7 @@ fn ac_12_2_extended_cross_slot_nested_callback_multi_thread() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
         .expect("connect");
@@ -3000,9 +2901,7 @@ fn pool_oneway_fifo_under_concurrent_twoway_multi_outgoing() {
     server
         .set_root(make_service(counter.clone()))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let _cu = ServeCleanup::start(&server, &path);
 
     let c = RpcSession::setup_client_android13plus_with_config(RpcClientConfig::unix(&path, 1))
         .expect("connect");
@@ -3363,9 +3262,7 @@ fn authorizer_gate_rejects_before_any_rpc_byte() {
             .set_root(make_service(Arc::new(AtomicI64::new(0))))
             .expect("set_root");
         server.set_authorizer(|_peer| false);
-        let bg = server.run_background().expect("run_background");
-        let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-        wait_for_sock(&path);
+        let _cu = ServeCleanup::start(&server, &path);
         let client = RpcSession::setup_unix_client(&path).expect("connect");
         client
             .set_reply_timeout(Some(Duration::from_secs(3)))
@@ -3385,9 +3282,7 @@ fn authorizer_gate_rejects_before_any_rpc_byte() {
             .set_root(make_service(Arc::new(AtomicI64::new(0))))
             .expect("set_root");
         server.set_authorizer(|peer| matches!(peer, PeerIdentity::Local { .. }));
-        let bg = server.run_background().expect("run_background");
-        let _cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-        wait_for_sock(&path);
+        let _cu = ServeCleanup::start(&server, &path);
         let client = RpcSession::setup_unix_client(&path).expect("connect");
         let root = EchoProxy(client.get_root().expect("get_root (authorized)"));
         assert_eq!(root.echo("authorized").unwrap(), "authorized");
@@ -3460,9 +3355,7 @@ fn boot_held_cfg(tag: &str, cfg: HeldCfg) -> HeldSetup {
     server.set_idle_timeout(cfg.idle).expect("set_idle_timeout");
     let root_local = make_service_with_hold(Arc::new(AtomicI64::new(0)), Arc::clone(&held));
     server.set_root(root_local.clone()).expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let cu = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
-    wait_for_sock(&path);
+    let cu = ServeCleanup::start(&server, &path);
     let client = if cfg.a13 {
         RpcSession::setup_client_android13plus_with_config(
             RpcClientConfig::unix(&path, 2)
@@ -3514,9 +3407,6 @@ impl HeldSetup {
         self.server_cb.clone().expect("server callback proxy")
     }
 }
-fn rpc_of(b: &SIBinder) -> &RpcProxy {
-    (**b).as_any().downcast_ref::<RpcProxy>().expect("RpcProxy")
-}
 /// `TX_SLOW` on a proxy.
 fn drive_slow(cb: &SIBinder, ms: i32) -> Result<()> {
     let rp = rpc_of(cb);
@@ -3540,10 +3430,7 @@ fn drive_roundtrip(cb: &SIBinder, target: &SIBinder) -> Result<String> {
 }
 /// Drive `cb` (a proxy) with `TX_ECHO` (twoway) or `TX_BUMP` (oneway).
 fn drive(cb: &SIBinder, oneway: bool) -> Result<()> {
-    let rp = (**cb)
-        .as_any()
-        .downcast_ref::<RpcProxy>()
-        .expect("RpcProxy");
+    let rp = rpc_of(cb);
     let mut d = rp.prepare_request(DESC)?;
     if oneway {
         rp.submit_transact(TX_BUMP, &d, rsbinder::FLAG_ONEWAY)
@@ -3679,9 +3566,7 @@ fn handshake_timeout_bounds_a_silent_peer() {
     server
         .set_root(make_service(Arc::new(AtomicI64::new(0))))
         .expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let _cu = ServeCleanup::new(Arc::clone(&server), bg, path2.clone());
-    wait_for_sock(&path2);
+    let _cu = ServeCleanup::start(&server, &path2);
     let client = RpcSession::setup_client_android13plus_with_config(
         RpcClientConfig::unix(&path2, 2).timeout(Duration::from_millis(300)),
     )
@@ -4555,10 +4440,7 @@ fn terminate_from_a_handler_does_not_join_itself() {
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let caller = std::thread::spawn(move || {
-        let rp = (*root)
-            .as_any()
-            .downcast_ref::<RpcProxy>()
-            .expect("RpcProxy");
+        let rp = rpc_of(&root);
         let d = rp.prepare_request(STOP_DESC).expect("request");
         // Errors (the transport is down before the reply); what matters is that it ends.
         let _ = rp.submit_transact(FIRST_CALL_TRANSACTION, &d, 0);
@@ -5065,8 +4947,7 @@ fn dump_server(
     }
     let root = Interface::as_binder(&Binder::new(Dumper(Arc::clone(&dumps))));
     server.set_root(root).expect("set_root");
-    let bg = server.run_background().expect("run_background");
-    let cleanup = ServeCleanup::new(Arc::clone(&server), bg, path.clone());
+    let cleanup = ServeCleanup::start(&server, &path);
     (cleanup, dumps, path)
 }
 

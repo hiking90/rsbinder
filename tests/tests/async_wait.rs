@@ -42,6 +42,7 @@
 use std::time::{Duration, Instant};
 
 use rsbinder::*;
+use tests::harness::registrations_supported;
 
 include!(concat!(env!("OUT_DIR"), "/async_rt.rs"));
 
@@ -50,15 +51,6 @@ use asyncrt::IAsyncRt::{BnAsyncRt, IAsyncRt};
 /// Unique per process, so parallel test binaries never collide on a name.
 fn service_name(tag: &str) -> String {
     format!("rsb.test.asyncwait.{tag}.{}", std::process::id())
-}
-
-/// Android 10's C service manager takes no registrations; a test that watches through one skips.
-fn registrations_supported() -> bool {
-    let supported = rsbinder::sdk_at_least(30);
-    if !supported {
-        println!("skipped: Android 10's service manager has no registerForNotifications");
-    }
-    supported
 }
 
 /// `rsb_hub`'s `MAX_CALLBACKS_PER_NAME`.

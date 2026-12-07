@@ -9,14 +9,14 @@
 
 #![cfg(feature = "rpc")]
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rsbinder::entry::{UriErrorKind, WireProfile, WireVersion};
 use rsbinder::reconnect::{ConnectError, ReconnectPolicy, Reconnecting};
-use rsbinder::{Endpoint, Interface, ServerGuard, Status, StatusCode, Strong, Uri};
+use rsbinder::{Interface, ServerGuard, Status, StatusCode, Strong, Uri};
+use tests::harness::SockPath;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -49,16 +49,13 @@ impl IRpcSmoke for Svc {
     }
 }
 
-struct Sock(PathBuf);
+struct Sock(SockPath);
 impl Sock {
     fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!("rsb_reconnect_{tag}_{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        Sock(p)
+        Sock(SockPath::new(&format!("rsb_reconnect_{tag}")))
     }
     fn uri(&self) -> Uri {
-        Uri::new(Endpoint::unix(&self.0))
+        self.0.uri()
     }
     fn serve(&self, wire: WireProfile, tag: &'static str) -> ServerGuard {
         rsbinder::serve(self.uri().with_wire(wire))
@@ -69,12 +66,6 @@ impl Sock {
             .expect("spawn")
     }
 }
-impl Drop for Sock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 const PROFILE: WireProfile = WireProfile::Android13Plus(WireVersion::MAX);
 const R34: WireProfile = WireProfile::R34;
 
@@ -82,16 +73,8 @@ fn echo(h: &Reconnecting<dyn IRpcSmoke>, s: &str) -> Result<String, Status> {
     h.with(|p| p.r#echo(s))
 }
 
-/// Up to five seconds for `f`; the last evaluation is the verdict.
-fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    f()
+fn eventually(f: impl FnMut() -> bool) -> bool {
+    tests::harness::eventually(Duration::from_secs(5), f)
 }
 
 /// AC-10b.1 (a): a session with an incoming connection notices the restart by itself.
@@ -341,7 +324,7 @@ fn drop_does_not_wait_for_a_stuck_attempt() {
         .expect("build");
     drop(guard);
     // Accepts and then says nothing: the attempt's lookup waits for a reply that never comes.
-    let listener = std::os::unix::net::UnixListener::bind(&sock.0).expect("bind");
+    let listener = std::os::unix::net::UnixListener::bind(sock.0.path()).expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     let (accepted_tx, accepted) = std::sync::mpsc::channel();
     let silent = std::thread::spawn(move || {

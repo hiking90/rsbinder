@@ -3,27 +3,131 @@
 
 //! Helpers the integration tests and the probe binaries share.
 
-use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rsbinder::observe::TxnContext;
-use rsbinder::{Parcel, Parcelable, TransportCaps};
+use rsbinder::{Endpoint, Parcel, Parcelable, ProcessState, SIBinder, TransportCaps, Uri};
+
+/// A child process, killed and reaped on drop.
+pub struct KillOnDrop(pub Child);
+
+impl KillOnDrop {
+    pub fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
 
 /// Spawns `reconnect_service` at `bin` with `args`, returned once it printed `ready` (registered).
-pub fn spawn_reconnect_service(bin: impl AsRef<OsStr>, args: &[&str]) -> Child {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn reconnect_service");
+pub fn spawn_reconnect_service(bin: impl AsRef<OsStr>, args: &[&str]) -> KillOnDrop {
+    let mut child = KillOnDrop(
+        Command::new(bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn reconnect_service"),
+    );
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
+    BufReader::new(child.0.stdout.take().unwrap())
         .read_line(&mut line)
         .expect("read ready");
     assert_eq!(line.trim(), "ready");
     child
+}
+
+/// The `reconnect_service` binary: `built`, unless `RSB_RECONNECT_SERVICE` names one (on a device).
+pub fn reconnect_service_bin(built: &str) -> OsString {
+    std::env::var_os("RSB_RECONNECT_SERVICE").unwrap_or_else(|| built.into())
+}
+
+/// Android 10's C service manager takes no registrations; a test that watches through one skips.
+pub fn registrations_supported() -> bool {
+    let supported = rsbinder::sdk_at_least(30);
+    if !supported {
+        println!("skipped: Android 10's service manager has no registerForNotifications");
+    }
+    supported
+}
+
+/// `<temp dir>/<stem>_<pid>_<n>.sock`, with nothing at it, unlinked again on drop.
+pub struct SockPath(PathBuf);
+
+impl SockPath {
+    /// A counter, not the clock: tests share stems, and macOS `SystemTime` is µs.
+    pub fn new(stem: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{stem}_{}_{n}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        SockPath(path)
+    }
+
+    /// `path` as the caller named it, unlinked on drop.
+    pub fn at(path: PathBuf) -> Self {
+        SockPath(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::unix(&self.0)
+    }
+
+    pub fn uri(&self) -> Uri {
+        Uri::new(self.endpoint())
+    }
+}
+
+impl Drop for SockPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Serves `binder` as `name` for good; `SERVING <name>` is flushed, as a script reads it by pipe.
+pub fn serve_kernel(name: &str, binder: SIBinder) -> rsbinder::Result<()> {
+    let _server = rsbinder::serve(Uri::kernel())?.add(name, binder)?.spawn()?;
+    println!("SERVING {name}");
+    std::io::stdout().flush().ok();
+    ProcessState::join_thread_pool()
+}
+
+/// Serves `root` on `server_t` while `body` runs on a client over `client_t`, then joins the server.
+#[cfg(feature = "rpc")]
+pub fn with_served_pair(
+    root: SIBinder,
+    server_t: Box<dyn rsbinder::rpc::RpcTransport>,
+    client_t: Box<dyn rsbinder::rpc::RpcTransport>,
+    body: impl FnOnce(&rsbinder::rpc::RpcSession),
+) {
+    use rsbinder::rpc::{AddressSpace, RpcSession};
+
+    let server = RpcSession::new(server_t, AddressSpace::Acceptor).expect("RpcSession::new");
+    server.set_root(root).expect("set_root");
+    let server_for_thread = server.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = server_for_thread.serve_blocking();
+    });
+
+    {
+        let client = RpcSession::new(client_t, AddressSpace::Initiator).expect("RpcSession::new");
+        body(&client);
+    }
+
+    handle.join().expect("server thread");
 }
 
 /// Up to `within` for `f`, asked every 10 ms; the last evaluation is the verdict.

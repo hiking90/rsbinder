@@ -12,10 +12,10 @@
 
 #![cfg(all(feature = "rpc", feature = "macros"))]
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rsbinder::{interface, BinderEnum, BinderResult, Endpoint, Interface, Parcelable, Strong};
+use rsbinder::{interface, BinderEnum, BinderResult, Interface, Parcelable, Strong};
+use tests::harness::SockPath;
 
 include!(concat!(env!("OUT_DIR"), "/macro_cross.rs"));
 
@@ -120,28 +120,10 @@ impl AidlIface for AidlSvc {
     }
 }
 
-struct SockPath(PathBuf);
-impl SockPath {
-    fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!("rsb_cross_{}_{}.sock", tag, std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        SockPath(p)
-    }
-    fn endpoint(&self) -> Endpoint {
-        Endpoint::unix(&self.0)
-    }
-}
-impl Drop for SockPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Macro-declared service, `.aidl`-generated proxy.
 #[test]
 fn aidl_client_calls_a_macro_service() {
-    let sock = SockPath::new("m2a");
+    let sock = SockPath::new("rsb_cross_m2a");
     let pinged = Arc::new(Mutex::new(0));
     let _guard = rsbinder::serve(sock.endpoint())
         .expect("serve")
@@ -194,7 +176,7 @@ fn aidl_client_calls_a_macro_service() {
 /// `.aidl`-generated service, macro-declared proxy.
 #[test]
 fn macro_client_calls_an_aidl_service() {
-    let sock = SockPath::new("a2m");
+    let sock = SockPath::new("rsb_cross_a2m");
     let pinged = Arc::new(Mutex::new(0));
     let _guard = rsbinder::serve(sock.endpoint())
         .expect("serve")

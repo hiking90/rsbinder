@@ -17,12 +17,9 @@
 ))]
 
 use std::io::{Read, Write};
-use std::sync::Arc;
 use std::thread;
 
-use rsbinder::rpc::{
-    FileDescriptorTransportMode as FdMode, RpcServer, RpcServerHandle, RpcSession,
-};
+use rsbinder::rpc::FileDescriptorTransportMode as FdMode;
 use rsbinder::{
     Binder, Interface, Parcel, ParcelFileDescriptor, Remotable, Result as RsResult,
     TransactionCode, FIRST_CALL_TRANSACTION,
@@ -83,76 +80,14 @@ impl Remotable for PipeSvc {
     }
 }
 
-/// One bound server + a connector, as in `rpc_shared_memory.rs`.
-struct Bound {
-    server: Arc<RpcServer>,
-    #[cfg(not(target_os = "android"))]
-    path: std::path::PathBuf,
-    #[cfg(target_os = "android")]
-    name: Vec<u8>,
-}
-
+mod bound;
 mod common;
 
-impl Bound {
-    fn new() -> Self {
-        let uniq = format!("rsb_pipe_{}", common::unique());
-        #[cfg(not(target_os = "android"))]
-        {
-            let mut path = std::env::temp_dir();
-            path.push(format!("{uniq}.sock"));
-            let server = RpcServer::setup_unix_server(&path).expect("bind");
-            Self { server, path }
-        }
-        #[cfg(target_os = "android")]
-        {
-            let name = uniq.into_bytes();
-            let server = RpcServer::setup_unix_server_abstract(&name).expect("bind abstract");
-            server.set_android13plus(1);
-            Self { server, name }
-        }
-    }
-
-    fn run(&self) -> RpcServerHandle {
-        let bg = self.server.run_background().expect("run_background");
-        #[cfg(not(target_os = "android"))]
-        for _ in 0..400 {
-            if self.path.exists() {
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-        bg
-    }
-
-    fn connect(&self) -> RpcSession {
-        #[cfg(not(target_os = "android"))]
-        {
-            let client = RpcSession::setup_unix_client(&self.path).expect("connect");
-            assert_eq!(
-                client.negotiate_fd_transport(FdMode::Unix).unwrap(),
-                FdMode::Unix
-            );
-            client
-        }
-        #[cfg(target_os = "android")]
-        {
-            use rsbinder::rpc::RpcClientConfig;
-            let cfg = RpcClientConfig::unix_abstract(&self.name, 1).fd_mode(FdMode::Unix);
-            RpcSession::setup_client_android13plus_with_config(cfg).expect("connect abstract")
-        }
-    }
-
-    fn finish(self, bg: RpcServerHandle) {
-        let _ = bg.stop_and_join();
-        #[cfg(not(target_os = "android"))]
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
+use bound::Bound;
 
 #[test]
 fn four_megabytes_cross_a_pipe_whose_fd_crossed_a_session() {
-    let bound = Bound::new();
+    let bound = Bound::new(format!("rsb_pipe_{}", common::unique()));
     bound
         .server
         .set_supported_fd_modes(&[FdMode::None, FdMode::Unix]);
@@ -161,7 +96,7 @@ fn four_megabytes_cross_a_pipe_whose_fd_crossed_a_session() {
         .set_root(Interface::as_binder(&Binder::new(PipeSvc)))
         .expect("set_root");
     let bg = bound.run();
-    let session = bound.connect();
+    let session = bound.connect(true);
 
     {
         let root = session.get_root().expect("get_root");

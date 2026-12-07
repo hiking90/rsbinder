@@ -89,13 +89,7 @@ fn serve(name: &str) -> Result<()> {
     let probe = Binder::new(Probe {
         current: Mutex::new(None),
     });
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&probe))?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    tests::harness::serve_kernel(name, Interface::as_binder(&probe))
 }
 
 fn status(remote: &dyn RemoteProxy) -> Result<bool> {

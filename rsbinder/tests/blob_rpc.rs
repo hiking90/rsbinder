@@ -16,12 +16,8 @@
     any(target_os = "linux", target_os = "android", target_os = "macos")
 ))]
 
-use std::sync::Arc;
-
 use rsbinder::blob::BLOB_INPLACE_LIMIT;
-use rsbinder::rpc::{
-    FileDescriptorTransportMode as FdMode, RpcServer, RpcServerHandle, RpcSession,
-};
+use rsbinder::rpc::{FileDescriptorTransportMode as FdMode, RpcServerHandle, RpcSession};
 use rsbinder::{
     Binder, Interface, Parcel, Remotable, Result as RsResult, TransactionCode,
     FIRST_CALL_TRANSACTION,
@@ -65,77 +61,10 @@ impl Remotable for BlobSvc {
     }
 }
 
-/// As in `rpc_shared_memory.rs`: Android binds an abstract name (`shell` can't in /data/local/tmp).
-struct Bound {
-    server: Arc<RpcServer>,
-    #[cfg(not(target_os = "android"))]
-    path: std::path::PathBuf,
-    #[cfg(target_os = "android")]
-    name: Vec<u8>,
-}
-
+mod bound;
 mod common;
 
-impl Bound {
-    fn new(tag: &str) -> Self {
-        let uniq = format!("rsb_blob_{tag}_{}", common::unique());
-        #[cfg(not(target_os = "android"))]
-        {
-            let mut path = std::env::temp_dir();
-            path.push(format!("{uniq}.sock"));
-            let server = RpcServer::setup_unix_server(&path).expect("bind");
-            Self { server, path }
-        }
-        #[cfg(target_os = "android")]
-        {
-            let name = uniq.into_bytes();
-            let server = RpcServer::setup_unix_server_abstract(&name).expect("bind abstract");
-            server.set_android13plus(1);
-            Self { server, name }
-        }
-    }
-
-    fn run(&self) -> RpcServerHandle {
-        let bg = self.server.run_background().expect("run_background");
-        #[cfg(not(target_os = "android"))]
-        for _ in 0..400 {
-            if self.path.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        bg
-    }
-
-    fn connect(&self, fd_mode: bool) -> RpcSession {
-        #[cfg(not(target_os = "android"))]
-        {
-            let client = RpcSession::setup_unix_client(&self.path).expect("connect");
-            if fd_mode {
-                assert_eq!(
-                    client.negotiate_fd_transport(FdMode::Unix).unwrap(),
-                    FdMode::Unix
-                );
-            }
-            client
-        }
-        #[cfg(target_os = "android")]
-        {
-            use rsbinder::rpc::RpcClientConfig;
-            let mut cfg = RpcClientConfig::unix_abstract(&self.name, 1);
-            if fd_mode {
-                cfg = cfg.fd_mode(FdMode::Unix);
-            }
-            RpcSession::setup_client_android13plus_with_config(cfg).expect("connect abstract")
-        }
-    }
-
-    fn finish(self, bg: RpcServerHandle) {
-        let _ = bg.stop_and_join();
-        #[cfg(not(target_os = "android"))]
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
+use bound::Bound;
 
 /// Ask for `len` bytes and return `(payload, went_inline)`.
 fn fetch(session: &RpcSession, len: usize) -> (Vec<u8>, bool) {
@@ -154,7 +83,7 @@ fn fetch(session: &RpcSession, len: usize) -> (Vec<u8>, bool) {
 }
 
 fn serve(tag: &str, fd_mode: bool) -> (Bound, RpcServerHandle, RpcSession) {
-    let bound = Bound::new(tag);
+    let bound = Bound::new(format!("rsb_blob_{tag}_{}", common::unique()));
     if fd_mode {
         bound
             .server

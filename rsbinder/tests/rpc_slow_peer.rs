@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use rsbinder::rpc::rustls::{ClientConfig, ServerConfig};
 use rsbinder::rpc::transport::TcpDebugTransport;
-use rsbinder::rpc::{RpcClientConfig, RpcProxy, RpcServer, RpcServerHandle, RpcSession};
+use rsbinder::rpc::{RpcClientConfig, RpcServer, RpcServerHandle, RpcSession};
 use rsbinder::{
     Binder, Interface, Parcel, Remotable, RemoteProxy, Result, SIBinder, Status, StatusCode,
     TransactionCode, FIRST_CALL_TRANSACTION, FLAG_ONEWAY,
@@ -109,15 +109,10 @@ fn client_config() -> Arc<ClientConfig> {
 
 mod common;
 
+use common::rpc_of as root_proxy;
+
 fn tmp_sock(tag: &str) -> PathBuf {
     common::sock_path(&format!("rsb_slow_{tag}"))
-}
-
-fn root_proxy(root: &SIBinder) -> &RpcProxy {
-    (**root)
-        .as_any()
-        .downcast_ref::<RpcProxy>()
-        .expect("RpcProxy")
 }
 
 fn echo(root: &SIBinder, payload: &[u8], flags: u32) -> Result<()> {

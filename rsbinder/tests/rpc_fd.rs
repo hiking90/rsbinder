@@ -33,9 +33,7 @@ use std::os::fd::AsFd;
 use std::thread;
 
 use rsbinder::rpc::transport::MemTransport;
-use rsbinder::rpc::{
-    AddressSpace, FileDescriptorTransportMode as FdMode, RpcProxy, RpcServer, RpcSession,
-};
+use rsbinder::rpc::{AddressSpace, FileDescriptorTransportMode as FdMode, RpcServer, RpcSession};
 use rsbinder::{
     Binder, Interface, Parcel, ParcelFileDescriptor, Remotable, RemoteProxy, Result, SIBinder,
     Status, StatusCode, TransactionCode, FIRST_CALL_TRANSACTION,
@@ -135,10 +133,6 @@ fn tempfile() -> std::fs::File {
     f
 }
 
-fn rp_of(b: &SIBinder) -> &RpcProxy {
-    (**b).as_any().downcast_ref::<RpcProxy>().expect("RpcProxy")
-}
-
 fn call_len_of(root: &SIBinder, pfd: &ParcelFileDescriptor) -> Result<i32> {
     let rp = rp_of(root);
     let mut d = rp.prepare_request(DESC)?;
@@ -146,14 +140,13 @@ fn call_len_of(root: &SIBinder, pfd: &ParcelFileDescriptor) -> Result<i32> {
     let mut r = rp
         .submit_transact(TX_LEN_OF, &d, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = r.read()?;
-    if !st.is_ok() {
-        return Err(StatusCode::from(st));
-    }
+    common::read_status(&mut r)?;
     r.read::<i32>()
 }
 
 mod common;
+
+use common::rpc_of as rp_of;
 
 fn tmp_sock(tag: &str) -> std::path::PathBuf {
     common::sock_path(&format!("rsb_rpcfd_{tag}"))

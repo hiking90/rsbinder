@@ -21,10 +21,8 @@
 
 #![cfg(feature = "rpc")]
 
-use std::thread;
-
 use rsbinder::rpc::transport::{MemTransport, UnixTransport};
-use rsbinder::rpc::{AddressSpace, RpcSession, RpcTransport};
+use rsbinder::rpc::RpcTransport;
 use rsbinder::{Binder, FromIBinder, Interface, Remotable, SIBinder, ServiceSpecificError};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
@@ -69,15 +67,7 @@ fn root() -> SIBinder {
 // ---- generated stub e2e over each transport -------------------------
 
 fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
-    let server = RpcSession::new(server_t, AddressSpace::Acceptor).expect("RpcSession::new");
-    server.set_root(root()).expect("set_root");
-    let server_for_thread = server.clone();
-    let handle = thread::spawn(move || {
-        let _ = server_for_thread.serve_blocking();
-    });
-
-    {
-        let client = RpcSession::new(client_t, AddressSpace::Initiator).expect("RpcSession::new");
+    tests::harness::with_served_pair(root(), server_t, client_t, |client| {
         let sib = client.get_root().expect("get_root");
 
         // try_from → Proxy::from_binder makes no transaction; methods go through as_remote().
@@ -112,9 +102,7 @@ fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
         let unknown = smoke.r#fail(41).expect_err("fail always fails");
         assert_eq!(unknown.service_error::<SmokeError>(), None);
         assert_eq!(unknown.service_specific_error(), 41);
-    }
-
-    handle.join().expect("server thread");
+    });
 }
 
 #[test]

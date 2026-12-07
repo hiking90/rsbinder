@@ -57,7 +57,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use rsbinder::*;
-use tests::harness::spawn_reconnect_service;
+use tests::harness::{reconnect_service_bin, spawn_reconnect_service, KillOnDrop};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -69,28 +69,26 @@ fn service_name(tag: &str) -> String {
     format!("rsb.test.freeze.{tag}.{}", std::process::id())
 }
 
-fn service_bin() -> std::ffi::OsString {
-    std::env::var_os("RSB_RECONNECT_SERVICE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_reconnect_service").into())
-}
-
 /// `reconnect_service NAME TAG`, returned once registered; killed on drop.
-struct Service(Child);
+struct Service(KillOnDrop);
 impl Service {
     fn start(name: &str) -> Self {
-        Service(spawn_reconnect_service(service_bin(), &[name, "freeze"]))
+        let bin = reconnect_service_bin(env!("CARGO_BIN_EXE_reconnect_service"));
+        Service(spawn_reconnect_service(bin, &[name, "freeze"]))
     }
 
     fn pid(&self) -> i32 {
-        self.0.id() as i32
+        self.child().id() as i32
+    }
+
+    fn child(&self) -> &Child {
+        &(self.0).0
     }
 }
 impl Drop for Service {
     fn drop(&mut self) {
-        // Thaw first: the driver keeps no freeze state past the process, but be tidy.
+        // Thaw first, before the field's drop kills: the driver keeps no freeze state, but be tidy.
         let _ = ProcessState::as_self().thaw(self.pid());
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -234,8 +232,9 @@ fn kill_and_await_obituary(svc: &mut Service, binder: &SIBinder) {
     let (tx, rx) = mpsc::channel();
     let died = Arc::new(Died(Mutex::new(tx)));
     binder.link_to_death_arc(&died).expect("link_to_death");
-    svc.0.kill().expect("kill the service");
-    let _ = svc.0.wait();
+    let child = &mut (svc.0).0;
+    child.kill().expect("kill the service");
+    let _ = child.wait();
     rx.recv_timeout(WAIT).expect("obituary");
 }
 
