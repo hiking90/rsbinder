@@ -808,7 +808,7 @@ const COMMAND_STRINGS: [&str; 22] = [
 ];
 
 fn command_to_str(cmd: std::os::raw::c_uint) -> &'static str {
-    let idx: usize = (cmd & 0xFF) as _;
+    let idx: usize = (cmd & binder::_IOC_NRMASK) as _;
 
     if idx < COMMAND_STRINGS.len() {
         COMMAND_STRINGS[idx]
@@ -1719,10 +1719,7 @@ fn execute_command(cmd: i32) -> Result<()> {
                 return Err(StatusCode::TimedOut);
             }
             binder::BR_DEAD_BINDER => {
-                let handle = {
-                    let mut state = thread_state.borrow_mut();
-                    state.in_parcel.read_cmd::<binder::binder_uintptr_t>()?
-                };
+                let handle = read_word(thread_state)?;
 
                 log::trace!("BR_DEAD_BINDER: handle {handle:X}");
 
@@ -1735,14 +1732,8 @@ fn execute_command(cmd: i32) -> Result<()> {
                     handle,
                     || ProcessState::as_self().send_obituary_for_handle(handle as _),
                     || {
-                        let mut state = thread_state.borrow_mut();
-                        state
-                            .out_parcel
-                            .write_cmd::<u32>(&(binder::BC_DEAD_BINDER_DONE))?;
-                        state
-                            .out_parcel
-                            .write_cmd::<binder::binder_uintptr_t>(&handle)?;
-                        Ok(())
+                        let out = &mut thread_state.borrow_mut().out_parcel;
+                        write_word_cmd(out, binder::BC_DEAD_BINDER_DONE, handle)
                     },
                     || ProcessState::as_self().finish_obituary(),
                 ) {
@@ -1750,10 +1741,7 @@ fn execute_command(cmd: i32) -> Result<()> {
                 }
             }
             binder::BR_CLEAR_DEATH_NOTIFICATION_DONE => {
-                let handle = {
-                    let mut state = thread_state.borrow_mut();
-                    state.in_parcel.read_cmd::<binder::binder_uintptr_t>()?
-                };
+                let handle = read_word(thread_state)?;
                 // AOSP drops the weak ref `linkToDeath` took (`IPCThreadState.cpp:1640-1644`).
                 ProcessState::as_self().death_clear_done(handle as _);
             }
@@ -1777,13 +1765,8 @@ fn execute_command(cmd: i32) -> Result<()> {
                     Err(_) => log::error!("BR_FROZEN_BINDER cookie {cookie:X} is not a handle"),
                 };
                 let queue_done = || {
-                    let mut state = thread_state.borrow_mut();
-                    state
-                        .out_parcel
-                        .write_cmd::<u32>(&(binder::BC_FREEZE_NOTIFICATION_DONE))?;
-                    state
-                        .out_parcel
-                        .write_cmd::<binder::binder_uintptr_t>(&cookie)
+                    let out = &mut thread_state.borrow_mut().out_parcel;
+                    write_word_cmd(out, binder::BC_FREEZE_NOTIFICATION_DONE, cookie)
                 };
                 // Logged, not returned, as the dead-binder handshake; module doc "Driver errors".
                 if let Err(e) = drive_frozen_binder_handshake(cookie, notify, queue_done) {
@@ -1793,10 +1776,7 @@ fn execute_command(cmd: i32) -> Result<()> {
                 }
             }
             binder::BR_CLEAR_FREEZE_NOTIFICATION_DONE => {
-                let cookie = {
-                    let mut state = thread_state.borrow_mut();
-                    state.in_parcel.read_cmd::<binder::binder_uintptr_t>()?
-                };
+                let cookie = read_word(thread_state)?;
                 log::trace!("BR_CLEAR_FREEZE_NOTIFICATION_DONE: cookie {cookie:X}");
                 match u32::try_from(cookie) {
                     Ok(handle) => ProcessState::as_self().freeze_clear_done(handle),
@@ -1845,7 +1825,7 @@ fn command_ending_at(out: &mut CommandStream, end: usize) -> Option<u32> {
     while at < end {
         out.set_data_position(at);
         let cmd = out.read_cmd::<u32>().ok()?;
-        at += 4 + ((cmd >> _IOC_SIZESHIFT) & _IOC_SIZEMASK) as usize;
+        at += 4 + binder::ioc_size(cmd);
         if at == end {
             return Some(cmd);
         }
@@ -1897,9 +1877,10 @@ fn discard_commands_of_a_lost_connection(seen: u64) {
                     Err(_) => break,
                 }
             } else {
-                let argument = ((cmd >> _IOC_SIZESHIFT) & _IOC_SIZEMASK) as usize;
                 let at = state.in_parcel.data_position();
-                state.in_parcel.set_data_position(at + argument);
+                state
+                    .in_parcel
+                    .set_data_position(at + binder::ioc_size(cmd));
             }
         }
         if let Err(e) = state.in_parcel.driver_read_done(0) {
@@ -2108,6 +2089,20 @@ fn write_handle_cmd(out: &mut CommandStream, cmd: u32, handle: u32) -> Result<()
     out.write_cmd::<u32>(&handle)
 }
 
+/// One command and its one pointer-sized argument.
+fn write_word_cmd(out: &mut CommandStream, cmd: u32, word: binder_uintptr_t) -> Result<()> {
+    out.write_cmd::<u32>(&cmd)?;
+    out.write_cmd::<binder_uintptr_t>(&word)
+}
+
+/// The one pointer-sized argument of the command just read; the borrow ends here (R1).
+fn read_word(thread_state: &RefCell<ThreadState>) -> Result<binder_uintptr_t> {
+    thread_state
+        .borrow_mut()
+        .in_parcel
+        .read_cmd::<binder_uintptr_t>()
+}
+
 /// Queues `BC_ACQUIRE`. A queued command counts as sent, as in AOSP `incStrongHandle`: a
 /// flush that fails leaves it applied or still queued, and either way the proxy this backs
 /// sends the `BC_RELEASE` after it. `InvalidOperation` once `THREAD_STATE` is torn down.
@@ -2201,7 +2196,6 @@ pub(crate) fn check_interface(reader: &mut Parcel, descriptor: &str) -> Result<b
         Ok(())
     })?;
 
-    reader.update_work_source_request_header_pos();
     let work_source: i32 = reader.read()?;
     set_calling_work_source_uid_without_propagation(work_source as _);
 
@@ -2337,10 +2331,7 @@ fn free_buffer(
     _: binder_uintptr_t,
     _: usize,
 ) -> Result<()> {
-    queue_then_flush(|out| {
-        out.write_cmd::<u32>(&binder::BC_FREE_BUFFER)?;
-        out.write_cmd::<binder_uintptr_t>(&data)
-    })
+    queue_then_flush(|out| write_word_cmd(out, binder::BC_FREE_BUFFER, data))
 }
 
 pub(crate) fn query_interface(handle: u32) -> Result<String> {

@@ -462,8 +462,7 @@ fn has_transaction(mut write: &[u8]) -> bool {
         if command == binder::BC_TRANSACTION {
             return true;
         }
-        // `_IOC_SIZE`: the bytes of the command's argument.
-        let Some(rest) = rest.get(((command >> 16) & 0x3fff) as usize..) else {
+        let Some(rest) = rest.get(binder::ioc_size(command)..) else {
             return false;
         };
         write = rest;
@@ -964,7 +963,7 @@ impl BrokerProcess {
         while let Some((command, tail)) = rest.split_first_chunk::<4>() {
             let at = write.len() - rest.len();
             let command = u32::from_ne_bytes(*command);
-            let size = ((command >> 16) & 0x3fff) as usize;
+            let size = binder::ioc_size(command);
             let (argument, tail) = tail.split_at_checked(size).ok_or(Errno::INVAL)?;
             rest = tail;
             let word = || {

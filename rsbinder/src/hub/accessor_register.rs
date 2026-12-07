@@ -286,9 +286,9 @@ fn connect_inet_owned_fd(
 // --- `LocalAccessor` (`BnAccessor` impl) -------
 
 use super::accessor_16::{
-    BnAccessor, IAccessor, ERROR_CONNECTION_INFO_NOT_FOUND, ERROR_FAILED_TO_CONNECT_EACCES,
-    ERROR_FAILED_TO_CONNECT_TO_SOCKET, ERROR_FAILED_TO_CREATE_SOCKET,
-    ERROR_UNSUPPORTED_SOCKET_FAMILY,
+    accessor_error_name, BnAccessor, IAccessor, ERROR_CONNECTION_INFO_NOT_FOUND,
+    ERROR_FAILED_TO_CONNECT_EACCES, ERROR_FAILED_TO_CONNECT_TO_SOCKET,
+    ERROR_FAILED_TO_CREATE_SOCKET, ERROR_UNSUPPORTED_SOCKET_FAMILY,
 };
 use crate::binder::{Interface, Strong};
 use crate::error::StatusCode;
@@ -368,12 +368,12 @@ impl IAccessor for LocalAccessor {
         match addr.connect_owned_fd() {
             Ok(fd) => Ok(ParcelFileDescriptor::new(fd)),
             Err(err) => {
-                let (code, label) = accessor_error_code_for(&err);
+                let code = accessor_error_code_for(&err);
                 let msg = format!(
                     "LocalAccessor({:?}) {} ({}): {err}",
                     self.instance,
                     addr.family_str(),
-                    label,
+                    accessor_error_name(code),
                 );
                 log::warn!("{msg}");
                 Err(Status::new_service_specific_error(code, Some(msg)))
@@ -386,25 +386,13 @@ impl IAccessor for LocalAccessor {
     }
 }
 
-/// Maps an [`AccessorConnectError`] to its AOSP `IAccessor::ERROR_*` code and a log label.
-fn accessor_error_code_for(err: &AccessorConnectError) -> (i32, &'static str) {
+/// Maps an [`AccessorConnectError`] to its AOSP `IAccessor::ERROR_*` code.
+fn accessor_error_code_for(err: &AccessorConnectError) -> i32 {
     match err {
-        AccessorConnectError::UnsupportedFamily => (
-            ERROR_UNSUPPORTED_SOCKET_FAMILY,
-            "ERROR_UNSUPPORTED_SOCKET_FAMILY",
-        ),
-        AccessorConnectError::CreateSocketFailed(_) => (
-            ERROR_FAILED_TO_CREATE_SOCKET,
-            "ERROR_FAILED_TO_CREATE_SOCKET",
-        ),
-        AccessorConnectError::ConnectFailedEacces => (
-            ERROR_FAILED_TO_CONNECT_EACCES,
-            "ERROR_FAILED_TO_CONNECT_EACCES",
-        ),
-        AccessorConnectError::ConnectFailed(_) => (
-            ERROR_FAILED_TO_CONNECT_TO_SOCKET,
-            "ERROR_FAILED_TO_CONNECT_TO_SOCKET",
-        ),
+        AccessorConnectError::UnsupportedFamily => ERROR_UNSUPPORTED_SOCKET_FAMILY,
+        AccessorConnectError::CreateSocketFailed(_) => ERROR_FAILED_TO_CREATE_SOCKET,
+        AccessorConnectError::ConnectFailedEacces => ERROR_FAILED_TO_CONNECT_EACCES,
+        AccessorConnectError::ConnectFailed(_) => ERROR_FAILED_TO_CONNECT_TO_SOCKET,
     }
 }
 

@@ -372,7 +372,7 @@ impl Parcel {
             // `writeInplace`: raw bytes, no own length, padded to 4 bytes.
             return self.write_aligned_data(data);
         };
-        let fd = heap.to_parcel_fd()?;
+        let dup = crate::file_descriptor::dup_cloexec(std::os::fd::AsFd::as_fd(&heap))?;
 
         self.write::<i32>(&len)?;
         self.write::<i32>(&if mutable_copy {
@@ -381,7 +381,7 @@ impl Parcel {
             BLOB_ASHMEM_IMMUTABLE
         })?;
         // Bare fd as AOSP `writeFileDescriptor`: no `ParcelFileDescriptor` not-null marker.
-        self.write_fd(std::os::fd::AsFd::as_fd(fd.as_ref()))
+        crate::file_descriptor::write_bare_owned_fd(self, dup)
     }
 
     /// Read a blob written by [`write_blob`](Parcel::write_blob) or Java

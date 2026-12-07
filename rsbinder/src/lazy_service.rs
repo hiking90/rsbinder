@@ -311,15 +311,7 @@ impl Shared {
             return false;
         }
 
-        let candidates: Vec<(String, SIBinder)> = {
-            let inner = self.lock();
-            inner
-                .services
-                .iter()
-                .filter(|(_, e)| e.registered)
-                .map(|(name, e)| (name.clone(), e.binder.clone()))
-                .collect()
-        };
+        let candidates = self.with_registered(true);
 
         // An empty registrar must not report "every service is down, safe to exit".
         if candidates.is_empty() {
@@ -328,11 +320,7 @@ impl Shared {
 
         for (name, binder) in candidates {
             match self.registry.try_unregister_service(&name, &binder) {
-                Ok(()) => {
-                    if let Some(entry) = self.lock().services.get_mut(&name) {
-                        entry.registered = false;
-                    }
-                }
+                Ok(()) => self.set_registered(&name, false),
                 Err(e) => {
                     log::info!("Failed to unregister service {name} ({e:?})");
                     return false;
@@ -340,6 +328,24 @@ impl Shared {
             }
         }
         true
+    }
+
+    /// The name and binder of each service whose `registered` is `registered`, in name order.
+    fn with_registered(&self, registered: bool) -> Vec<(String, SIBinder)> {
+        let inner = self.lock();
+        inner
+            .services
+            .iter()
+            .filter(|(_, e)| e.registered == registered)
+            .map(|(name, e)| (name.clone(), e.binder.clone()))
+            .collect()
+    }
+
+    /// Records the answer of a service-manager round trip, if `name` is still tracked.
+    fn set_registered(&self, name: &str, registered: bool) {
+        if let Some(entry) = self.lock().services.get_mut(name) {
+            entry.registered = registered;
+        }
     }
 
     /// Undoes the entry of a `register_service` that published it and then failed.
@@ -363,24 +369,10 @@ impl Shared {
 
     /// AOSP `reRegisterLocked`; keeps `has_clients`: a failed unregister changes no SM client view.
     fn re_register(&self) {
-        let pending: Vec<(String, SIBinder)> = {
-            let inner = self.lock();
-            inner
-                .services
-                .iter()
-                .filter(|(_, e)| !e.registered)
-                .map(|(name, e)| (name.clone(), e.binder.clone()))
-                .collect()
-        };
-
-        for (name, binder) in pending {
+        for (name, binder) in self.with_registered(false) {
             // `addService` only: the callback is registered once per name.
             match self.registry.add_lazy_service(&name, &binder) {
-                Ok(()) => {
-                    if let Some(entry) = self.lock().services.get_mut(&name) {
-                        entry.registered = true;
-                    }
-                }
+                Ok(()) => self.set_registered(&name, true),
                 // AOSP aborts; `registered` stays false so a later `re_register` retries.
                 Err(e) => log::error!("Bad state: could not re-register {name} ({e:?})"),
             }

@@ -569,10 +569,6 @@ impl<T: Clone + Default> ParcelData<T> {
         ParcelData::Vec(Vec::new())
     }
 
-    fn with_capacity(capacity: usize) -> Self {
-        ParcelData::Vec(Vec::with_capacity(capacity))
-    }
-
     // Adopts a ready-made buffer: the RPC stack, and `from_bytes` decoding a stored value.
     fn from_vec(data: Vec<T>) -> Self {
         ParcelData::Vec(data)
@@ -920,8 +916,6 @@ pub struct Parcel {
     read_boundary: Option<usize>,
     /// Current [`Parcel::sized_read`] depth, capped at [`MAX_NESTED_READ_DEPTH`].
     nested_read_depth: usize,
-    request_header_present: bool,
-    work_source_request_header_pos: usize,
     free_buffer: Option<FnFreeBuffer>,
     /// RPC state, `None` on the kernel path; only objects and FDs branch on it. See [`RpcFields`].
     rpc: Option<RpcFields>,
@@ -947,22 +941,7 @@ impl Parcel {
 
     /// Create a new parcel with the specified initial capacity.
     pub fn with_capacity(capacity: usize) -> Self {
-        Parcel {
-            data: ParcelData::with_capacity(capacity),
-            objects: ParcelData::new(),
-            objects_end: 0,
-            pos: 0,
-            next_object_hint: 0,
-            read_boundary: None,
-            nested_read_depth: 0,
-            request_header_present: false,
-            work_source_request_header_pos: 0,
-            free_buffer: None,
-            rpc: None,
-            kernel_pinned: Vec::new(),
-            kernel_fds: Vec::new(),
-            fd_handles_borrowed: false,
-        }
+        Parcel::from_vec(Vec::with_capacity(capacity))
     }
 
     /// A parcel over a received binder buffer, read in place and handed to
@@ -1056,34 +1035,24 @@ impl Parcel {
         object_count: usize,
         free_buffer: FnFreeBuffer,
     ) -> Self {
-        Parcel {
-            // SAFETY: `# Safety`: `data` readable, unshared until freed; `u8` needs no alignment.
-            data: unsafe { ParcelData::from_raw_parts_mut(data, length) },
-            objects: if (objects as usize) % std::mem::align_of::<binder_size_t>() == 0 {
-                // SAFETY: `# Safety`: `objects` readable, unshared; alignment checked above.
-                unsafe { ParcelData::from_raw_parts_mut(objects, object_count) }
-            } else {
-                ParcelData::Vec(
-                    (0..object_count)
-                        // SAFETY: `# Safety` makes `object_count` elements readable; no alignment.
-                        .map(|i| unsafe { objects.add(i).read_unaligned() })
-                        .collect(),
-                )
-            },
-            // Not tracked for a kernel-filled table: every write runs the full overlap scan.
-            objects_end: u64::MAX,
-            pos: 0,
-            next_object_hint: 0,
-            read_boundary: None,
-            nested_read_depth: 0,
-            request_header_present: false,
-            work_source_request_header_pos: 0,
-            free_buffer: Some(free_buffer),
-            rpc: None,
-            kernel_pinned: Vec::new(),
-            kernel_fds: Vec::new(),
-            fd_handles_borrowed: false,
-        }
+        let mut parcel = Parcel::from_vec(Vec::new());
+        // SAFETY: `# Safety`: `data` readable, unshared until freed; `u8` needs no alignment.
+        parcel.data = unsafe { ParcelData::from_raw_parts_mut(data, length) };
+        parcel.objects = if (objects as usize) % std::mem::align_of::<binder_size_t>() == 0 {
+            // SAFETY: `# Safety`: `objects` readable, unshared; alignment checked above.
+            unsafe { ParcelData::from_raw_parts_mut(objects, object_count) }
+        } else {
+            ParcelData::Vec(
+                (0..object_count)
+                    // SAFETY: `# Safety` makes `object_count` elements readable; no alignment.
+                    .map(|i| unsafe { objects.add(i).read_unaligned() })
+                    .collect(),
+            )
+        };
+        // Not tracked for a kernel-filled table: every write runs the full overlap scan.
+        parcel.objects_end = u64::MAX;
+        parcel.free_buffer = Some(free_buffer);
+        parcel
     }
 
     pub(crate) fn from_vec(data: Vec<u8>) -> Self {
@@ -1095,8 +1064,6 @@ impl Parcel {
             next_object_hint: 0,
             read_boundary: None,
             nested_read_depth: 0,
-            request_header_present: false,
-            work_source_request_header_pos: 0,
             free_buffer: None,
             rpc: None,
             kernel_pinned: Vec::new(),
@@ -1887,15 +1854,20 @@ impl Parcel {
         self.pos < end
     }
 
-    pub(crate) fn read_array<D: Deserialize + WireScalar>(&mut self) -> Result<Option<Vec<D>>> {
+    /// An array's length word: `None` for a null array (`-1`), `BadValue` below that.
+    pub(crate) fn read_array_len(&mut self, bad: &str) -> Result<Option<i32>> {
         let len: i32 = self.read()?;
         if len < -1 {
-            log::error!("Parcel: bad array length: {len}");
+            log::error!("{bad}: {len}");
             return Err(StatusCode::BadValue);
         }
-        if len == -1 {
+        Ok((len != -1).then_some(len))
+    }
+
+    pub(crate) fn read_array<D: Deserialize + WireScalar>(&mut self) -> Result<Option<Vec<D>>> {
+        let Some(len) = self.read_array_len("Parcel: bad array length")? else {
             return Ok(None);
-        }
+        };
         if len == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -1929,14 +1901,9 @@ impl Parcel {
     pub(crate) fn read_array_char<D: CharType>(
         &mut self,
     ) -> Result<Option<Vec<<D as CharType>::Output>>> {
-        let len: i32 = self.read()?;
-        if len < -1 {
-            log::error!("Parcel: bad array length: {len}");
-            return Err(StatusCode::BadValue);
-        }
-        if len == -1 {
+        let Some(len) = self.read_array_len("Parcel: bad array length")? else {
             return Ok(None);
-        }
+        };
         if len == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -2014,13 +1981,6 @@ impl Parcel {
         }
 
         Ok(())
-    }
-
-    pub(crate) fn update_work_source_request_header_pos(&mut self) {
-        if !self.request_header_present {
-            self.work_source_request_header_pos = self.data.len();
-            self.request_header_present = true;
-        }
     }
 
     pub fn write<S: Serialize + ?Sized>(&mut self, parcelable: &S) -> Result<()> {
@@ -2325,7 +2285,6 @@ impl Parcel {
 
     pub(crate) fn write_interface_token(&mut self, interface: &str) -> Result<()> {
         self.write(&(thread_state::get_strict_mode_policy() | STRICT_MODE_PENALTY_GATHER))?;
-        self.update_work_source_request_header_pos();
         let work_source: i32 = if thread_state::should_propagate_work_source() {
             thread_state::get_calling_work_source_uid() as _
         } else {

@@ -1681,10 +1681,19 @@ impl ServiceManager {
     /// during the fast path never registers a callback, and a cancel issued
     /// before the thread blocks stays set, so that wait also gives up.
     pub fn wait_for_service(&self, name: &str) -> Option<SIBinder> {
-        // Private state is never cancelled, so this is AOSP's `while(true)`.
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), None)
+        self.wait_within(name, None)
             .map_err(|end| end.log(name))
             .ok()
+    }
+
+    /// The wait with a state of its own, which nothing cancels; no `timeout` is AOSP's `while(true)`.
+    fn wait_within(
+        &self,
+        name: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> std::result::Result<SIBinder, WaitEnd> {
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
     }
 
     /// [`wait_for_service`](Self::wait_for_service) that gives up after
@@ -1714,8 +1723,7 @@ impl ServiceManager {
         name: &str,
         timeout: std::time::Duration,
     ) -> std::result::Result<SIBinder, Status> {
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
+        self.wait_within(name, Some(timeout))
             .map_err(WaitEnd::into_status)
     }
 
@@ -1823,8 +1831,7 @@ impl ServiceManager {
         name: &str,
         timeout: std::time::Duration,
     ) -> Result<Strong<T>> {
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
+        self.wait_within(name, Some(timeout))
             .map_err(WaitEnd::into_code)?
             .into_interface_checked()
     }

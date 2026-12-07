@@ -75,6 +75,11 @@ pub mod binder {
     use rustix::{io, ioctl};
     use std::os::fd::AsFd;
 
+    /// `_IOC_SIZE(cmd)`: the bytes of the argument that follows a `BC_*` or `BR_*` code.
+    pub(crate) const fn ioc_size(cmd: u32) -> usize {
+        ((cmd >> _IOC_SIZESHIFT) & _IOC_SIZEMASK) as usize
+    }
+
     // Shared SAFETY rationale for every ioctl below: module doc, "ioctl safety".
 
     /// Safety: `write` frees no buffer a live `Parcel` reads (module doc `BINDER_WRITE_READ`).

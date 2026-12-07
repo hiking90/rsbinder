@@ -321,19 +321,12 @@ pub(crate) fn read_bare_fd(parcel: &mut Parcel) -> Result<OwnedFd> {
 impl Serialize for ParcelFileDescriptor {
     fn serialize(&self, parcel: &mut Parcel) -> Result<()> {
         // `[1][hasComm=0][fd]` (`AParcel_writeParcelFileDescriptor`); R34/v0 RPC: `[1][idx]`.
-        let dup = dup_for_parcel(parcel, self.0.as_fd())?;
-        #[cfg(feature = "rpc")]
-        if let Some(profile) = rpc_fd_profile(parcel)? {
-            parcel.write::<i32>(&1)?; // not-null marker / present
-            if profile == RpcFdProfile::V1Plus {
-                parcel.write::<i32>(&0)?; // hasComm = 0 (no comm fd)
-            }
-            return write_bare_owned_fd(parcel, dup);
+        let profile = rpc_fd_profile(parcel)?;
+        let dup = dup_cloexec(self.0.as_fd())?;
+        parcel.write::<i32>(&1)?; // not-null marker / present
+        if profile != Some(RpcFdProfile::V0) {
+            parcel.write::<i32>(&0)?; // hasComm = 0 (no comm fd)
         }
-
-        // Not null
-        parcel.write::<i32>(&1)?;
-        parcel.write::<i32>(&0)?;
         write_bare_owned_fd(parcel, dup)
     }
 }

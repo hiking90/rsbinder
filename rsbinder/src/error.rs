@@ -240,32 +240,8 @@ impl Error for StatusCode {}
 
 impl fmt::Display for StatusCode {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            StatusCode::Ok => write!(f, "Ok"),
-            StatusCode::Unknown => write!(f, "Unknown"),
-            StatusCode::NoMemory => write!(f, "NoMemory"),
-            StatusCode::InvalidOperation => write!(f, "InvalidOperation"),
-            StatusCode::BadValue => write!(f, "BadValue"),
-            StatusCode::BadType => write!(f, "BadType"),
-            StatusCode::NameNotFound => write!(f, "NameNotFound"),
-            StatusCode::PermissionDenied => write!(f, "PermissionDenied"),
-            StatusCode::NoInit => write!(f, "NoInit"),
-            StatusCode::AlreadyExists => write!(f, "AlreadyExists"),
-            StatusCode::DeadObject => write!(f, "DeadObject"),
-            StatusCode::FailedTransaction => write!(f, "FailedTransaction"),
-            StatusCode::UnknownTransaction => write!(f, "UnknownTransaction"),
-            StatusCode::BadIndex => write!(f, "BadIndex"),
-            StatusCode::FdsNotAllowed => write!(f, "FdsNotAllowed"),
-            StatusCode::UnexpectedNull => write!(f, "UnexpectedNull"),
-            StatusCode::NotEnoughData => write!(f, "NotEnoughData"),
-            StatusCode::WouldBlock => write!(f, "WouldBlock"),
-            StatusCode::TimedOut => write!(f, "TimedOut"),
-            StatusCode::BadFd => write!(f, "BadFd"),
-            #[cfg(feature = "rpc")]
-            StatusCode::RpcError => write!(f, "RpcError"),
-            StatusCode::Errno(errno) => write!(f, "Errno({errno})"),
-            StatusCode::ServiceSpecific(v) => write!(f, "ServiceSpecific({v})"),
-        }
+        // The derived `Debug` prints `Name` or `Name(n)`; `write!` drops the caller's `{:#}`.
+        write!(f, "{self:?}")
     }
 }
 

@@ -732,6 +732,8 @@ pub struct ProcessState {
     death: Mutex<DeathRegistry>,
     /// Leaf lock: handles whose death clear-done a lost connection left; module doc "Death links".
     death_clears_owed: Mutex<Vec<u32>>,
+    /// Whether `death_clears_owed` holds any; written under its lock, read without it.
+    death_clears_are_owed: AtomicBool,
     /// Freeze-notification slots by handle; module doc "Freeze notifications".
     freeze: Mutex<FreezeRegistry<sync::Weak<ProxyHandle>>>,
     /// The driver's binderfs `features` dir, from [`features_dir`] at init.
@@ -922,6 +924,7 @@ impl ProcessState {
             pin_ledger: Mutex::new(PinLedger::default()),
             death: Mutex::new(DeathRegistry::default()),
             death_clears_owed: Mutex::new(Vec::new()),
+            death_clears_are_owed: AtomicBool::new(false),
             freeze: Mutex::new(FreezeRegistry::default()),
             features_dir,
             freeze_notification: OnceLock::new(),
@@ -1477,7 +1480,9 @@ impl ProcessState {
     pub(crate) fn owe_death_clears(cookies: &[binder::binder_uintptr_t]) {
         if let (false, Some(this)) = (cookies.is_empty(), Self::instance().get()) {
             let handles = cookies.iter().map(|cookie| *cookie as u32);
-            this.death_clears_owed_lock().extend(handles);
+            let mut owed = this.death_clears_owed_lock();
+            owed.extend(handles);
+            this.death_clears_are_owed.store(true, Ordering::Release);
         }
     }
 
@@ -1487,8 +1492,15 @@ impl ProcessState {
         let Some(this) = Self::instance().get() else {
             return;
         };
+        if !this.death_clears_are_owed.load(Ordering::Acquire) {
+            return;
+        }
         // Taken out first: a clear-done's own flush may lose a connection and list more.
-        let owed = std::mem::take(&mut *this.death_clears_owed_lock());
+        let owed = {
+            let mut owed = this.death_clears_owed_lock();
+            this.death_clears_are_owed.store(false, Ordering::Release);
+            std::mem::take(&mut *owed)
+        };
         for handle in owed {
             this.death_clear_done(handle);
         }

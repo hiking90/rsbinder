@@ -354,9 +354,7 @@ impl<T: FromIBinder + ?Sized + 'static> ReconnectBuilder<T> {
                     f.code
                 );
                 let mut st = shared.lock();
-                st.in_flight = None;
-                st.attempting = None;
-                st.last_error = Some(f.code);
+                st.attempt_failed(f.code);
                 shared.ensure_thread(&mut st);
             }
         }
@@ -653,6 +651,19 @@ impl<T: FromIBinder + ?Sized + 'static> State<T> {
             last_error: None,
         }
     }
+
+    /// The reconnect thread ends: no thread, and no id for `on_reconnect_thread` to match.
+    fn thread_ended(&mut self) {
+        self.thread_alive = false;
+        self.thread_id = None;
+    }
+
+    /// The attempt in flight ended with `code`.
+    fn attempt_failed(&mut self, code: StatusCode) {
+        self.in_flight = None;
+        self.attempting = None;
+        self.last_error = Some(code);
+    }
 }
 
 /// Lock rule K4 (plan 10-10b §1): memory only under `state`; death recipients take it.
@@ -833,8 +844,7 @@ impl<T: FromIBinder + ?Sized + 'static> Shared<T> {
             let attempt = {
                 let mut st = self.lock();
                 if st.phase == Phase::Closed {
-                    st.thread_alive = false;
-                    st.thread_id = None;
+                    st.thread_ended();
                     st.attempting = None;
                     drop(st);
                     self.notify();
@@ -853,9 +863,7 @@ impl<T: FromIBinder + ?Sized + 'static> Shared<T> {
             failures = failures.saturating_add(1);
             let delay = {
                 let mut st = self.lock();
-                st.in_flight = None;
-                st.attempting = None;
-                st.last_error = Some(failure.code);
+                st.attempt_failed(failure.code);
                 let exhausted = self
                     .cfg
                     .policy
@@ -870,8 +878,7 @@ impl<T: FromIBinder + ?Sized + 'static> Shared<T> {
                         );
                         st.phase = Phase::Closed;
                     }
-                    st.thread_alive = false;
-                    st.thread_id = None;
+                    st.thread_ended();
                     let old = st.conn.take();
                     drop(st);
                     self.notify();
@@ -904,8 +911,7 @@ impl<T: FromIBinder + ?Sized + 'static> Shared<T> {
         if st.phase == Phase::Closed {
             st.in_flight = None;
             if thread {
-                st.thread_alive = false;
-                st.thread_id = None;
+                st.thread_ended();
             }
             drop(st);
             self.notify();
@@ -932,8 +938,7 @@ impl<T: FromIBinder + ?Sized + 'static> Shared<T> {
         st.last_error = None;
         st.phase = Phase::Connected;
         if thread {
-            st.thread_alive = false;
-            st.thread_id = None;
+            st.thread_ended();
         }
         let old = st.conn.replace(conn);
         log::info!(
