@@ -1014,16 +1014,14 @@ pub(crate) fn look_every(d: std::time::Duration) -> std::time::Duration {
 /// A socket transport's read deadline, which the peer taking our bytes extends ("A slow peer").
 #[derive(Debug, Default)]
 pub(crate) struct ReadDeadline {
-    /// The `SO_RCVTIMEO` the transport last set, in nanoseconds; 0 for none.
-    limit_ns: std::sync::atomic::AtomicU64,
+    /// The `SO_RCVTIMEO` the transport last set.
+    limit: crate::rpc::deadline::AtomicDeadline,
 }
 
 impl ReadDeadline {
     /// What the transport just set as `SO_RCVTIMEO`: the read path looks only when one is armed.
     pub(crate) fn note(&self, timeout: Option<std::time::Duration>) {
-        let ns = timeout.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        self.limit_ns
-            .store(ns, std::sync::atomic::Ordering::Relaxed);
+        self.limit.store(timeout);
     }
 
     /// `read` (one blocking socket read), after waiting while the peer takes this end's bytes.
@@ -1033,14 +1031,12 @@ impl ReadDeadline {
         queue: &OutQueue,
         read: impl FnOnce() -> RpcResult<T>,
     ) -> RpcResult<T> {
-        let ns = self.limit_ns.load(std::sync::atomic::Ordering::Relaxed);
-        let (Some(sock), true) = (sock, ns != 0) else {
+        let (Some(sock), Some(limit)) = (sock, self.limit.load()) else {
             return read();
         };
         let Some(mut queued) = queue.bytes(sock).filter(|q| *q > 0) else {
             return read();
         };
-        let limit = std::time::Duration::from_nanos(ns);
         let mut since = std::time::Instant::now();
         loop {
             let left = match limit.checked_sub(since.elapsed()) {

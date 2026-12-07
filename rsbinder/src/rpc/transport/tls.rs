@@ -635,18 +635,29 @@ impl TlsTransport {
         let mut conn: Connection = cc.into();
         drive_handshake_within(&mut conn, &*stream, handshake_timeout)?;
         let peer = PeerIdentity::Certificate(cert_identity(conn.peer_certificates(), server_name)?);
-        Ok(TlsTransport {
+        let desc = format!("tls:{server_name}");
+        Ok(Self::established(conn, stream, peer, desc))
+    }
+
+    /// The transport of a connection whose handshake is done.
+    fn established(
+        conn: Connection,
+        stream: Box<dyn TlsStream>,
+        peer: PeerIdentity,
+        desc: String,
+    ) -> Self {
+        TlsTransport {
             conn: Mutex::new(conn),
             wlock: WriteLock::new(),
             stream,
             peer,
-            desc: format!("tls:{server_name}"),
+            desc,
             shut: std::sync::atomic::AtomicBool::new(false),
             pending_in: Mutex::new(Vec::new()),
             reads: ReadDeadline::default(),
             queue: OutQueue::default(),
             carry: super::unix::Carry::default(),
-        })
+        }
     }
 
     /// Server side over **any** stream: TLS-handshake per `config`. With
@@ -709,18 +720,8 @@ impl TlsTransport {
             }
             _ => PeerIdentity::Anonymous,
         };
-        Ok(TlsTransport {
-            conn: Mutex::new(conn),
-            wlock: WriteLock::new(),
-            stream,
-            peer,
-            desc: "tls:server".to_string(),
-            shut: std::sync::atomic::AtomicBool::new(false),
-            pending_in: Mutex::new(Vec::new()),
-            reads: ReadDeadline::default(),
-            queue: OutQueue::default(),
-            carry: super::unix::Carry::default(),
-        })
+        let desc = "tls:server".to_string();
+        Ok(Self::established(conn, stream, peer, desc))
     }
 
     /// Client side over an established `tcp` stream (back-compat
@@ -783,10 +784,7 @@ impl TlsTransport {
             let first = drain
                 .as_mut()
                 .map(|d| &mut **d as &mut dyn FnMut() -> RpcResult<()>);
-            match sock {
-                Some(sock) => self.write_socket_waiting(&carried, sock, first)?,
-                None => self.write_socket_locked(&carried)?,
-            }
+            self.write_socket(&carried, sock, first)?;
         }
         let mut cipher = Vec::new();
         let mut off = 0;
@@ -807,17 +805,25 @@ impl TlsTransport {
                 cipher.clear();
                 c.write_tls(&mut cipher)?;
             }
-            match sock {
-                Some(sock) => {
-                    let drain = drain
-                        .as_mut()
-                        .map(|d| &mut **d as &mut dyn FnMut() -> RpcResult<()>);
-                    self.write_socket_waiting(&cipher, sock, drain)?
-                }
-                None => self.write_socket_locked(&cipher)?,
-            }
+            let drain = drain
+                .as_mut()
+                .map(|d| &mut **d as &mut dyn FnMut() -> RpcResult<()>);
+            self.write_socket(&cipher, sock, drain)?;
         }
         Ok(())
+    }
+
+    /// Transmit `cipher` under `wlock`: waiting in `poll` on `sock`, else in the stream's write.
+    fn write_socket(
+        &self,
+        cipher: &[u8],
+        sock: Option<std::os::fd::BorrowedFd<'_>>,
+        drain: Option<&mut dyn FnMut() -> RpcResult<()>>,
+    ) -> RpcResult<()> {
+        match sock {
+            Some(sock) => self.write_socket_waiting(cipher, sock, drain),
+            None => self.write_socket_locked(cipher),
+        }
     }
 
     /// `__send_no_wait`: one record, whose ciphertext is sequenced, so all of it is sent or kept.
@@ -1037,16 +1043,11 @@ impl RpcTransport for TlsTransport {
     }
 
     fn __flush_carried(&self, drain: Option<&mut dyn FnMut() -> RpcResult<()>>) -> RpcResult<()> {
-        let sock = self.stream.socket();
+        let waits = drain.is_some() || super::unix::WAITING_SENDS;
+        let sock = self.stream.socket().filter(|_| waits);
         let _g = self.wlock.lock();
         let carried = self.carry.take();
-        match (sock, drain) {
-            (Some(sock), drain @ Some(_)) => self.write_socket_waiting(&carried, sock, drain),
-            (Some(sock), None) if super::unix::WAITING_SENDS => {
-                self.write_socket_waiting(&carried, sock, None)
-            }
-            _ => self.write_socket_locked(&carried),
-        }
+        self.write_socket(&carried, sock, drain)
     }
 
     fn __whole_small_frame_now(&self) -> bool {

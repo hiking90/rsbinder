@@ -79,14 +79,13 @@ impl VsockTransport {
 
     /// [`from_stream`](Self::from_stream) keeping the transport layer's error, for the server.
     pub(crate) fn wrap(stream: VsockStream) -> RpcResult<Self> {
-        let peer = match stream.peer_addr() {
-            Ok(a) => PeerIdentity::Vsock { cid: a.cid() },
+        let (peer, desc) = match stream.peer_addr() {
+            Ok(a) => (
+                PeerIdentity::Vsock { cid: a.cid() },
+                format!("vsock:cid={},port={}", a.cid(), a.port()),
+            ),
             // No peer addr ⇒ no identity; never forge one.
-            Err(_) => PeerIdentity::Anonymous,
-        };
-        let desc = match stream.peer_addr() {
-            Ok(a) => format!("vsock:cid={},port={}", a.cid(), a.port()),
-            Err(_) => "vsock".to_string(),
+            Err(_) => (PeerIdentity::Anonymous, "vsock".to_string()),
         };
         Ok(VsockTransport {
             stream,

@@ -1658,6 +1658,42 @@ impl RpcServer {
         }
     }
 
+    /// Count and log an android-13+ connection refused for its session id or its attach.
+    fn refuse_a13(&self, why: std::fmt::Arguments<'_>) {
+        self.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
+        log::warn!("android-13+ RPC: {why}");
+    }
+
+    /// The session `what` names, if it may join: a known id, its version, no shutdown under way.
+    fn admit_attach(
+        &self,
+        client_id: &[u8],
+        version: u32,
+        what: &str,
+    ) -> Option<Arc<RpcSessionInner>> {
+        let Some(inner) = self.resolve_session(client_id) else {
+            self.refuse_a13(format_args!(
+                "{what} supplied an unknown/stale session id; rejecting"
+            ));
+            return None;
+        };
+        // The founding inner's codec version is fixed for the session.
+        let founding = inner.wire_protocol_version();
+        if founding != Some(version) {
+            self.refuse_a13(format_args!(
+                "{what} codec version {version} ≠ founding inner version {founding:?}; rejecting"
+            ));
+            return None;
+        }
+        // Test barrier (`__set_attach_shutdown_probe`); the race window runs to the `load` below.
+        self.run_attach_shutdown_probe();
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.refuse_a13(format_args!("{what} after server shutdown; rejecting"));
+            return None;
+        }
+        Some(inner)
+    }
+
     /// Worker body after the wrap; `admission` is the accept's deadline, `None` arms one here.
     fn run_connection_in_worker(
         server: Arc<Self>,
@@ -1722,11 +1758,10 @@ impl RpcServer {
                         }
                         // An id no session can have: refused unread, but counted as a bad id.
                         Err(super::RpcError::Protocol(BAD_SESSION_ID_SIZE)) => {
-                            server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                            log::warn!(
-                                "android-13+ RPC: client supplied a session id that is not \
-                                 32 bytes; rejecting connection"
-                            );
+                            server.refuse_a13(format_args!(
+                                "client supplied a session id that is not 32 bytes; rejecting \
+                                 connection"
+                            ));
                             return;
                         }
                         Err(e) => {
@@ -1749,53 +1784,21 @@ impl RpcServer {
                     }
                     Self::arm_write_timeout(transport.as_ref(), idle);
                     // No read loop: clients call only on outgoing conns (AOSP `mOutgoing`).
-                    match server.resolve_session(&client_id) {
-                        Some(inner) => {
-                            if inner.wire_protocol_version() != Some(codec.version()) {
-                                server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                                log::warn!(
-                                    "android-13+ RPC: incoming attach codec version {} \
-                                     ≠ founding inner version {:?}; rejecting",
-                                    codec.version(),
-                                    inner.wire_protocol_version()
-                                );
-                                drop(transport);
-                                return;
-                            }
-                            // Test barrier (`__set_attach_shutdown_probe`); no-op unless set.
-                            server.run_attach_shutdown_probe();
-                            if server.shutdown.load(Ordering::SeqCst) {
-                                server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                                log::warn!(
-                                    "android-13+ RPC: incoming attach after server \
-                                     shutdown; rejecting"
-                                );
-                                drop(transport);
-                                return;
-                            }
-                            // Cap `2 * max_threads`, checked atomically (`set_max_threads`).
-                            let incoming_cap =
-                                (inner.max_threads_value() as usize).saturating_mul(2);
-                            let session = RpcSession::wrap_inner(inner);
-                            if let Err(e) =
-                                session.add_callback_slot_and_init(transport, incoming_cap, &codec)
-                            {
-                                server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                                log::warn!(
-                                    "android-13+ RPC: incoming callback attach refused \
-                                     (slot cap {incoming_cap} reached or session torn \
-                                     down): {e:?}"
-                                );
-                            }
-                        }
-                        None => {
-                            server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                            log::warn!(
-                                "android-13+ RPC: incoming connection supplied an \
-                                 unknown/stale session id; rejecting"
-                            );
-                            drop(transport);
-                        }
+                    let Some(inner) =
+                        server.admit_attach(&client_id, codec.version(), "incoming attach")
+                    else {
+                        return;
+                    };
+                    // Cap `2 * max_threads`, checked atomically (`set_max_threads`).
+                    let incoming_cap = (inner.max_threads_value() as usize).saturating_mul(2);
+                    let session = RpcSession::wrap_inner(inner);
+                    if let Err(e) =
+                        session.add_callback_slot_and_init(transport, incoming_cap, &codec)
+                    {
+                        server.refuse_a13(format_args!(
+                            "incoming callback attach refused (slot cap {incoming_cap} reached \
+                             or session torn down): {e:?}"
+                        ));
                     }
                     return;
                 }
@@ -1825,55 +1828,31 @@ impl RpcServer {
                     // Callback reply deadlines restore to this, else idle eviction would end.
                     session.set_serve_read_deadline(idle);
                     session.serve_blocking().log("RPC session ended");
-                } else if let Some(inner) = server.resolve_session(&client_id) {
-                    // Attach onto the founding inner; its codec version is fixed for the session.
-                    if inner.wire_protocol_version() != Some(codec.version()) {
-                        server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                        log::warn!(
-                            "android-13+ RPC: attach codec version {} ≠ \
-                             founding inner version {:?}; rejecting",
-                            codec.version(),
-                            inner.wire_protocol_version()
-                        );
-                        drop(transport);
-                        return;
-                    }
-                    // Test barrier; the race window runs from here to the `load` below.
-                    server.run_attach_shutdown_probe();
-                    // Refuse attaches once shutting down; the worker pool is winding down.
-                    if server.shutdown.load(Ordering::SeqCst) {
-                        server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                        log::warn!("android-13+ RPC: attach after server shutdown; rejecting");
-                        drop(transport);
-                        return;
-                    }
+                } else if let Some(inner) =
+                    server.admit_attach(&client_id, codec.version(), "attach")
+                {
                     // Cap, live-conn bump and push are one critical section (`set_max_threads`).
                     let cap = inner.max_threads_value() as usize;
                     let session = RpcSession::wrap_inner(inner);
                     let slot_id = match session.add_incoming_slot_capped(transport, cap) {
                         Ok(id) => id,
                         Err(StatusCode::FailedTransaction) => {
-                            server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                            log::warn!(
-                                "android-13+ RPC: attach refused (incoming slot \
-                                 cap reached: max_threads={cap})"
-                            );
+                            server.refuse_a13(format_args!(
+                                "attach refused (incoming slot cap reached: max_threads={cap})"
+                            ));
                             return;
                         }
                         Err(StatusCode::BadType) => {
-                            server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                            log::warn!(
-                                "android-13+ RPC: attach refused (transport or peer \
-                                 differs from the session's founding connection)"
-                            );
+                            server.refuse_a13(format_args!(
+                                "attach refused (transport or peer differs from the session's \
+                                 founding connection)"
+                            ));
                             return;
                         }
                         Err(e) => {
-                            server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                            log::warn!(
-                                "android-13+ RPC: session torn down between \
-                                 resolve and attach; rejecting: {e:?}"
-                            );
+                            server.refuse_a13(format_args!(
+                                "session torn down between resolve and attach; rejecting: {e:?}"
+                            ));
                             return;
                         }
                     };
@@ -1884,13 +1863,6 @@ impl RpcServer {
                     session
                         .serve_blocking_on(slot_id)
                         .log("RPC attached connection ended");
-                } else {
-                    server.rejected_unknown_id.fetch_add(1, Ordering::SeqCst);
-                    log::warn!(
-                        "android-13+ RPC: client supplied an unknown/stale \
-                         session id; rejecting connection"
-                    );
-                    drop(transport);
                 }
             }
             None => {

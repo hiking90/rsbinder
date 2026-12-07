@@ -979,8 +979,7 @@ impl RpcTransport for UnixTransport {
         use std::mem::MaybeUninit;
 
         let mut fds: Vec<std::os::fd::OwnedFd> = Vec::new();
-        let mut space =
-            vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_FRAME))];
+        let mut space = [MaybeUninit::uninit(); FD_SPACE];
         let mut anc = RecvAncillaryBuffer::new(&mut space);
         let r = self
             .reads
