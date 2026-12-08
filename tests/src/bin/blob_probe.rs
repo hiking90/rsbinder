@@ -29,21 +29,10 @@
 //! can check it without shipping the bytes back.
 
 use rsbinder::*;
+use tests::harness::{checksum, pattern, serve_kernel};
 
 const DESCRIPTOR: &str = "rsbinder.test.blob.IProbe";
 const GET: TransactionCode = FIRST_CALL_TRANSACTION;
-
-/// Same generator as the C++ half.
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
-}
-
-/// Cheap, order-sensitive check the C++ half computes the same way.
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().enumerate().fold(0u32, |acc, (i, b)| {
-        acc.wrapping_add((i as u32) ^ (*b as u32))
-    })
-}
 
 struct Probe;
 
@@ -79,14 +68,7 @@ impl Remotable for Probe {
 }
 
 fn serve(name: &str) -> Result<()> {
-    let probe = Binder::new(Probe);
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&probe))?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    serve_kernel(name, Interface::as_binder(&Binder::new(Probe)))
 }
 
 /// `Ok(false)` = the peer answered, but not with the blob asked for; the

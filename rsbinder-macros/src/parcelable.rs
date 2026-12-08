@@ -12,20 +12,7 @@ use crate::type_str;
 
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let rendered = render_source(input)?;
-
-    let file = syn::parse_file(&rendered).map_err(|e| {
-        syn::Error::new_spanned(
-            &input.ident,
-            format!("generated code did not parse ({e}); generated source follows:\n{rendered}"),
-        )
-    })?;
-    let mut top = file.items.into_iter();
-    let (Some(syn::Item::Mod(module)), None) = (top.next(), top.next()) else {
-        return Err(syn::Error::new_spanned(
-            &input.ident,
-            "generated code was not a single module (generator contract changed)",
-        ));
-    };
+    let module = crate::parse_single_module(&rendered, &input.ident)?;
     // Only what the codec can raise: the template's blanket allow would clash with a `forbid`.
     let deprecated = input.attrs.iter().any(|a| a.path().is_ident("deprecated"))
         || matches!(&input.data, Data::Struct(s)

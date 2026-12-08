@@ -335,10 +335,11 @@ fn attr_descriptor(attrs: &[syn::Attribute], name: &str) -> syn::Result<Option<S
 #[proc_macro_derive(Parcelable, attributes(parcelable))]
 pub fn derive_parcelable(item: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(item as syn::DeriveInput);
-    match parcelable::expand(&input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    emit(parcelable::expand(&input))
+}
+
+fn emit(expanded: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
+    expanded.unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
 /// Parcel codec for a plain Rust enum, carried as its `#[repr(..)]` scalar.
@@ -370,10 +371,7 @@ pub fn derive_parcelable(item: TokenStream) -> TokenStream {
 #[proc_macro_derive(BinderEnum)]
 pub fn derive_binder_enum(item: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(item as syn::DeriveInput);
-    match binder_enum::expand(&input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    emit(binder_enum::expand(&input))
 }
 
 /// Binder service-specific error codes for a plain Rust enum.
@@ -408,10 +406,7 @@ pub fn derive_binder_enum(item: TokenStream) -> TokenStream {
 #[proc_macro_derive(ServiceSpecificError)]
 pub fn derive_service_specific_error(item: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(item as syn::DeriveInput);
-    match service_error::expand(&input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    emit(service_error::expand(&input))
 }
 
 /// A binder interface from a plain Rust trait — the `.aidl`-free `interface`.
@@ -439,28 +434,12 @@ pub fn derive_service_specific_error(item: TokenStream) -> TokenStream {
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = syn::parse_macro_input!(attr as Args);
     let item_trait = syn::parse_macro_input!(item as ItemTrait);
-    match expand(&args, &item_trait) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    emit(expand(&args, &item_trait))
 }
 
 fn expand(args: &Args, item: &ItemTrait) -> syn::Result<proc_macro2::TokenStream> {
     let rendered = render_source(args, item)?;
-
-    let file = syn::parse_file(&rendered).map_err(|e| {
-        syn::Error::new_spanned(
-            &item.ident,
-            format!("generated code did not parse ({e}); generated source follows:\n{rendered}"),
-        )
-    })?;
-    let mut items = file.items.into_iter();
-    let (Some(syn::Item::Mod(mut module)), None) = (items.next(), items.next()) else {
-        return Err(syn::Error::new_spanned(
-            &item.ident,
-            "generated code was not a single module (generator contract changed)",
-        ));
-    };
+    let mut module = parse_single_module(&rendered, &item.ident)?;
 
     // Renamed: a module named like the trait would shadow the trait's glob re-export.
     let raw_name = item.ident.to_string();
@@ -1028,6 +1007,44 @@ fn check_attrs(attrs: &[syn::Attribute], allowed: &[&str]) -> syn::Result<()> {
     Ok(())
 }
 
+/// The one module a template renders; errors land on `at`, the item the user wrote.
+pub(crate) fn parse_single_module(rendered: &str, at: &syn::Ident) -> syn::Result<syn::ItemMod> {
+    let file = syn::parse_file(rendered).map_err(|e| {
+        syn::Error::new_spanned(
+            at,
+            format!("generated code did not parse ({e}); generated source follows:\n{rendered}"),
+        )
+    })?;
+    let mut items = file.items.into_iter();
+    let (Some(syn::Item::Mod(module)), None) = (items.next(), items.next()) else {
+        return Err(syn::Error::new_spanned(
+            at,
+            "generated code was not a single module (generator contract changed)",
+        ));
+    };
+    Ok(module)
+}
+
+/// Every identifier inside the item's `#[repr(..)]` attributes, in source order.
+pub(crate) fn repr_idents(attrs: &[syn::Attribute]) -> Vec<syn::Ident> {
+    let mut idents = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        // Token scan: `parse_nested_meta` chokes on `align(8)`'s list with `expected ,`.
+        let Ok(list) = attr.meta.require_list() else {
+            continue;
+        };
+        for token in list.tokens.clone() {
+            if let proc_macro2::TokenTree::Ident(ident) = token {
+                idents.push(ident);
+            }
+        }
+    }
+    idents
+}
+
 fn trim_comma(mut s: String) -> String {
     if s.ends_with(", ") {
         s.truncate(s.len() - 2);
@@ -1072,21 +1089,8 @@ mod golden {
 
     /// The interface module `rsbinder-aidl` generates from `aidl`, without the file header.
     fn from_aidl(aidl: &str, module: &str, enabled_async: bool) -> String {
-        let dir = TempDir::new(module);
-        let src = dir.path().join(format!("{module}.aidl"));
-        std::fs::write(&src, aidl).expect("write aidl");
-
-        rsbinder_aidl::Builder::new()
-            .source(src)
-            .include_dir(dir.path())
-            .dest_dir(dir.path())
-            .output(PathBuf::from("golden.rs"))
-            .set_async_support(enabled_async)
-            .generate()
-            .expect("aidl generate");
-
-        let text = std::fs::read_to_string(dir.path().join("golden.rs")).expect("read generated");
-        extract_module(&text, module)
+        let file = format!("{module}.aidl");
+        from_aidl_files(&[(&file, aidl)], &file, module, enabled_async)
     }
 
     /// `pub mod {module} { … }`, dedented: a packaged `.aidl` nests it, the macro does not.
@@ -1196,7 +1200,7 @@ mod golden {
         }
     }
 
-    /// [`from_aidl`] with sibling files, so a fixture can reference another interface.
+    /// The module of `main` generated beside sibling files a fixture can reference.
     pub(crate) fn from_aidl_files(
         files: &[(&str, &str)],
         main: &str,

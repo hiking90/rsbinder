@@ -26,13 +26,13 @@
 
 #![cfg(feature = "rpc")]
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rsbinder::bridge::{Delegating, Rewrap};
 use rsbinder::entry::{WireProfile, WireVersion};
-use rsbinder::{Endpoint, Interface, StatusCode, Strong, Uri};
+use rsbinder::{Endpoint, Interface, StatusCode, Strong};
+use tests::harness::SockPath;
 
 include!(concat!(env!("OUT_DIR"), "/mesh.rs"));
 
@@ -114,31 +114,6 @@ impl IMeshObserver for CountingObserver {
 
 // ---- scaffolding ----------------------------------------------------
 
-struct SockPath(PathBuf);
-impl SockPath {
-    fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rsb_gw_{}_{}_{}.sock",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        SockPath(p)
-    }
-    fn uri(&self) -> Uri {
-        Uri::new(Endpoint::unix(&self.0))
-    }
-}
-impl Drop for SockPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn msg(seq: i32, origin: &str) -> MeshMessage {
     MeshMessage {
         seq,
@@ -156,8 +131,8 @@ fn msg(seq: i32, origin: &str) -> MeshMessage {
 /// round-trip through both hops unchanged.
 #[test]
 fn gateway_forwards_calls_with_no_handwritten_delegate() {
-    let c_sock = SockPath::new("c");
-    let b_sock = SockPath::new("b");
+    let c_sock = SockPath::new("rsb_gw_c");
+    let b_sock = SockPath::new("rsb_gw_b");
 
     // C — the real service.
     let _c = rsbinder::serve(c_sock.uri())
@@ -210,8 +185,8 @@ fn gateway_forwards_calls_with_no_handwritten_delegate() {
 /// delegate cannot fix it.
 #[test]
 fn gateway_refuses_a_forwarded_callback() {
-    let c_sock = SockPath::new("cbc");
-    let b_sock = SockPath::new("cbb");
+    let c_sock = SockPath::new("rsb_gw_cbc");
+    let b_sock = SockPath::new("rsb_gw_cbb");
 
     let _c = rsbinder::serve(c_sock.uri())
         .expect("serve C")
@@ -249,8 +224,8 @@ fn gateway_refuses_a_forwarded_callback() {
 /// A's observer — through two hops and two re-wraps.
 #[test]
 fn gateway_rewrapping_a_callback_reaches_the_original_observer() {
-    let c_sock = SockPath::new("rwc");
-    let b_sock = SockPath::new("rwb");
+    let c_sock = SockPath::new("rsb_gw_rwc");
+    let b_sock = SockPath::new("rsb_gw_rwb");
 
     // A server→client callback needs a connection the server may send on
     // outside the reply, which is what `incoming_connections` opens (plan
@@ -322,12 +297,9 @@ fn gateway_rewrapping_a_callback_reaches_the_original_observer() {
 
     // `notify` is oneway on both hops, so wait for the callback rather
     // than assuming it has already run.
-    for _ in 0..400 {
-        if hits.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    tests::harness::eventually(std::time::Duration::from_secs(2), || {
+        hits.load(Ordering::SeqCst) > 0
+    });
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
@@ -453,7 +425,7 @@ fn serve_trunk(sock: &SockPath, service: rsbinder::SIBinder) -> rsbinder::Server
 /// red with 2 / "notfrozen".
 #[test]
 fn gateway_reports_the_upstream_version_and_hash() {
-    let c_sock = SockPath::new("verc");
+    let c_sock = SockPath::new("rsb_gw_verc");
     let _c = serve_trunk(&c_sock, BnTrunkV1::new_binder(TrunkV1Svc).as_binder());
 
     // B sees C through the *V2* stub and re-publishes it with the V2 `Bn`.
@@ -467,7 +439,7 @@ fn gateway_reports_the_upstream_version_and_hash() {
         ),
     ];
     for (kind, gateway) in gateways {
-        let b_sock = SockPath::new("verb");
+        let b_sock = SockPath::new("rsb_gw_verb");
         let _b = serve_trunk(&b_sock, gateway.as_binder());
 
         let a: Strong<dyn ITrunkV2> =
@@ -494,7 +466,7 @@ fn gateway_reports_the_upstream_version_and_hash() {
 /// not in the client-side `Strong` impl.
 #[test]
 fn an_older_gateway_reports_its_own_version_and_hash() {
-    let c_sock = SockPath::new("oldc");
+    let c_sock = SockPath::new("rsb_gw_oldc");
     let _c = serve_trunk(&c_sock, BnTrunkV2::new_binder(TrunkV2Svc).as_binder());
 
     let c_proxy: Strong<dyn ITrunkV1> =
@@ -522,7 +494,7 @@ fn an_older_gateway_reports_its_own_version_and_hash() {
             "{kind}"
         );
 
-        let b_sock = SockPath::new("oldb");
+        let b_sock = SockPath::new("rsb_gw_oldb");
         let _b = serve_trunk(&b_sock, gateway.as_binder());
 
         // A is a V2 client: it reads the version to learn what it may call.
@@ -592,7 +564,7 @@ impl IMeshNode for Recorder {
 /// names an object the upstream has never seen.
 #[test]
 fn rewrap_returns_one_local_object_per_remote() {
-    let sock = SockPath::new("rewrap");
+    let sock = SockPath::new("rsb_gw_rewrap");
     let rewrap = Rewrap::new(BnMeshObserver::new_binder);
     // The table is inside the service, so probe it through the calls.
     let svc = Recorder {

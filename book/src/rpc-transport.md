@@ -288,9 +288,7 @@ Each backend implements the
 trait — you can implement your own if you need a custom carrier. A
 session moves its bytes through `send_raw` / `recv_raw` on both wire
 profiles, so those are required methods, together with `shutdown`,
-`peer_identity` and `describe`; the trait's `send_frame` / `recv_frame`
-are a separate length-prefixed API no session calls, with default
-implementations framed on top of the raw calls. The bundled
+`peer_identity` and `describe`. The bundled
 transports' constructors return `rsbinder::Result`.
 
 ### Abstract Unix-domain sockets (Linux/Android)

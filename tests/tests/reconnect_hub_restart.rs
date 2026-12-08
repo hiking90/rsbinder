@@ -16,72 +16,27 @@
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use rsbinder::reconnect::Reconnecting;
 use rsbinder::*;
+use tests::harness::{spawn_reconnect_service, KillOnDrop};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
 use rpcsmoke::IRpcSmoke::IRpcSmoke;
 
-struct Killed(Child);
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+fn hub() -> KillOnDrop {
+    tests::harness::spawn_hub(Duration::from_secs(10))
 }
 
-fn hub() -> Killed {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bin = std::env::var_os("RSB_HUB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../target/debug/rsb_hub"));
-    let child = Command::new(&bin)
-        .arg("--config")
-        .arg(manifest.join("policy/permissive.toml"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
-    let hub = Killed(child);
-    // Up once it answers a lookup as the context manager.
-    assert!(
-        eventually(|| hub::default()
-            .and_then(|sm| sm.try_get_service("none").map_err(StatusCode::from))
-            .is_ok()),
-        "rsb_hub did not come up"
-    );
-    hub
+fn service(name: &str, tag: &str) -> KillOnDrop {
+    spawn_reconnect_service(env!("CARGO_BIN_EXE_reconnect_service"), &[name, tag])
 }
 
-fn service(name: &str, tag: &str) -> Killed {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_reconnect_service"))
-        .args([name, tag])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn reconnect_service");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .expect("read ready");
-    assert_eq!(line.trim(), "ready");
-    Killed(child)
-}
-
-fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    f()
+fn eventually(f: impl FnMut() -> bool) -> bool {
+    tests::harness::eventually(Duration::from_secs(10), f)
 }
 
 #[test]

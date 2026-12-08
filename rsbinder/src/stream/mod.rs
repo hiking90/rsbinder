@@ -206,6 +206,7 @@
 //! the calling thread instead and is exempt.
 
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -225,6 +226,8 @@ mod calls;
 #[cfg(feature = "tokio")]
 mod pool;
 mod ring;
+#[cfg(all(test, feature = "tokio"))]
+mod rt_tests;
 
 pub use generated::rsbinder::stream::StreamEndpoint::StreamEndpoint;
 
@@ -822,12 +825,6 @@ fn call_deadline(timeout: Option<Duration>) -> Option<Instant> {
     timeout.and_then(|timeout| Instant::now().checked_add(timeout))
 }
 
-/// One item as record bytes in `scratch`, emptied first; a data-only parcel refuses a binder or an fd.
-fn encode_item<T: Serialize + ?Sized>(scratch: &mut Parcel, item: &T) -> Result<()> {
-    scratch.set_data_size(0)?;
-    scratch.write(item)
-}
-
 /// One item from all of `bytes`, read through `parcel`, a data-only parcel kept for every record.
 fn decode_item<T: Deserialize>(parcel: &mut Parcel, bytes: &[u8]) -> Result<T> {
     parcel.refill_data_only(bytes);
@@ -865,7 +862,7 @@ fn dropped_terminator(lost: i32) -> String {
     )
 }
 
-/// What a producer's pool tokens left: the book its [`PoolGate`](crate::signal::PoolGate) holds.
+/// What pool tokens left: the book a [`Transit`]'s gate holds.
 #[derive(Default)]
 struct Book {
     /// Items accepted and never delivered; only the terminator reports them.
@@ -897,6 +894,115 @@ impl Book {
     /// A failure, returned once; a broken stream's error, returned on every call.
     fn reported(&mut self) -> Result<()> {
         self.unreported.take().or(self.broken).map_or(Ok(()), Err)
+    }
+}
+
+/// What an end's pool tokens left: one in transit at most, waited out before the next goes.
+#[derive(Default)]
+struct Transit {
+    /// Up while a token is on the pool; lowered as it settles into the book.
+    gate: crate::signal::PoolGate<Book>,
+    /// `unreported` or `broken` was ever set; never cleared, so while it is down neither is.
+    flagged: AtomicBool,
+    /// A pool thread took a `recv_async` wait, which its future can no longer take back.
+    #[cfg(all(test, feature = "tokio"))]
+    wait_started: AtomicBool,
+}
+
+impl Transit {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.gate.lock()
+    }
+
+    fn begin(&self) {
+        self.gate.begin();
+    }
+
+    fn in_transit(&self) -> bool {
+        self.gate.busy()
+    }
+
+    fn lost(&self) -> i32 {
+        self.lock().lost
+    }
+
+    fn add_lost(&self, count: i32) {
+        self.lock().add_lost(count);
+    }
+
+    fn take_unreported(&self) -> Option<StatusCode> {
+        self.lock().unreported.take()
+    }
+
+    /// Give back a failure taken with `take_unreported` and told to nobody; a newer one stands.
+    #[cfg(feature = "tokio")]
+    fn put_back_unreported(&self, e: StatusCode) {
+        self.lock().unreported.get_or_insert(e);
+        self.flagged.store(true, Ordering::SeqCst);
+    }
+
+    fn broken(&self) -> Option<StatusCode> {
+        self.lock().broken
+    }
+
+    fn mark_broken(&self, e: StatusCode) {
+        self.lock().broken.get_or_insert(e);
+        self.flagged.store(true, Ordering::SeqCst);
+    }
+
+    /// Nothing to wait out and nothing ever left to report: the owner may skip the lock.
+    fn quiet(&self) -> bool {
+        // `settle` raises `flagged` before it lowers the gate, so this order sees both.
+        !self.gate.busy() && !self.flagged.load(Ordering::SeqCst)
+    }
+
+    /// The error that broke the stream, if one has.
+    fn usable(&self) -> Result<()> {
+        if !self.flagged.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.lock().usable()
+    }
+
+    /// A transit failure, returned once; a broken stream's error, returned on every call.
+    fn reported(&self) -> Result<()> {
+        self.lock().reported()
+    }
+
+    /// The token is done: `lost` of its items did not go, and `failure` is the next call's answer.
+    fn settle(&self, failure: Option<StatusCode>, lost: i32, breaks: bool) {
+        // One critical section with the gate's lowering: a waiter that sees it down sees this.
+        self.gate.settle(|book| {
+            book.add_lost(lost);
+            if let Some(e) = failure {
+                book.record_failure(e, breaks);
+                self.flagged.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// The awaiting future takes back its own record's failure: reported to it, so not lost, as
+    /// a sync `send` that fails counts nothing lost. `broken` stays, as `mark_broken` leaves it.
+    #[cfg(feature = "tokio")]
+    fn reclaim_reported(&self) -> Option<StatusCode> {
+        let mut state = self.lock();
+        let failure = state.unreported.take()?;
+        state.lost = state.lost.saturating_sub(1);
+        Some(failure)
+    }
+
+    /// Block until nothing is in transit; `false` if `deadline` passes first.
+    fn wait_idle_until(&self, deadline: Option<Instant>) -> bool {
+        self.gate.join(deadline)
+    }
+
+    fn wait_idle(&self) {
+        self.gate.join(None);
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn idle_async(&self) {
+        self.gate.join_async().await;
     }
 }
 
@@ -969,6 +1075,17 @@ fn status_fields(status: &Status) -> Result<(i32, i32, Option<String>)> {
             status.message().map(str::to_owned),
         )),
         _ => Ok((exception as i32, 0, status.message().map(str::to_owned))),
+    }
+}
+
+/// The `onEnd` arguments that end a stream with `status`, and the refusal if it cannot be carried.
+fn end_fields(status: &Status) -> ((i32, i32, Option<String>), Result<()>) {
+    match status_fields(status) {
+        Ok(fields) => (fields, Ok(())),
+        Err(e) => {
+            let message = Some(UNCARRIABLE_TERMINATOR.to_owned());
+            ((ExceptionCode::IllegalArgument as i32, 0, message), Err(e))
+        }
     }
 }
 
@@ -1337,19 +1454,9 @@ impl<T: Serialize + ?Sized> Sink<T> {
     /// so the stream still ends — with `EX_ILLEGAL_ARGUMENT`, saying the
     /// producer's own status was the thing that could not be sent.
     pub fn end_with(self, status: &Status) -> Result<()> {
-        match status_fields(status) {
-            Ok((exception, service_specific, message)) => {
-                self.terminate(exception, service_specific, message.as_deref())
-            }
-            Err(e) => {
-                let _ = self.terminate(
-                    ExceptionCode::IllegalArgument as i32,
-                    0,
-                    Some(UNCARRIABLE_TERMINATOR),
-                );
-                Err(e)
-            }
-        }
+        let ((exception, service_specific, message), refused) = end_fields(status);
+        let ended = self.terminate(exception, service_specific, message.as_deref());
+        refused.and(ended)
     }
 
     fn terminate(self, exception: i32, service_specific: i32, message: Option<&str>) -> Result<()> {
@@ -1450,22 +1557,11 @@ impl<T: Serialize + ?Sized> Sink<T> {
     /// as [`end_async`](Self::end_async).
     #[cfg(feature = "tokio")]
     pub async fn end_with_async(self, status: &Status) -> Result<()> {
-        match status_fields(status) {
-            Ok((exception, service_specific, message)) => {
-                self.terminate_async(exception, service_specific, message)
-                    .await
-            }
-            Err(e) => {
-                let _ = self
-                    .terminate_async(
-                        ExceptionCode::IllegalArgument as i32,
-                        0,
-                        Some(UNCARRIABLE_TERMINATOR.to_owned()),
-                    )
-                    .await;
-                Err(e)
-            }
-        }
+        let ((exception, service_specific, message), refused) = end_fields(status);
+        let ended = self
+            .terminate_async(exception, service_specific, message)
+            .await;
+        refused.and(ended)
     }
 
     #[cfg(feature = "tokio")]
@@ -2020,9 +2116,11 @@ mod tests {
     #[test]
     fn a_reused_parcel_is_neither_lost_nor_left_with_the_last_item() {
         let mut scratch = Parcel::new_data_only();
-        encode_item(&mut scratch, &vec![9u8; 300]).expect("encode");
+        scratch.write(&vec![9u8; 300]).expect("encode");
         let long = scratch.as_bytes().expect("bytes").to_vec();
-        encode_item(&mut scratch, &7i32).expect("encode over it");
+        // How the ring producer empties its scratch for the next item.
+        scratch.set_data_size(0).expect("empty");
+        scratch.write(&7i32).expect("encode over it");
         let short = scratch.as_bytes().expect("bytes").to_vec();
         assert_eq!(short.len(), 4, "nothing of the earlier item is left");
 

@@ -10,10 +10,9 @@
 
 #![cfg(feature = "rpc")]
 
-use std::path::PathBuf;
-
 use rsbinder::entry::{UriErrorKind, WireProfile, WireVersion};
 use rsbinder::{Endpoint, Interface, StatusCode, Strong, Uri};
+use tests::harness::SockPath;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 
@@ -44,30 +43,13 @@ fn tagged(tag: &str) -> Strong<dyn IRpcSmoke> {
     BnRpcSmoke::new_binder(TaggedSvc { tag: tag.into() })
 }
 
-struct SockPath(PathBuf);
-impl SockPath {
-    fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!("rsb_entry_{}_{}.sock", tag, std::process::id()));
-        SockPath(p)
-    }
-    fn uri(&self) -> Uri {
-        Uri::new(Endpoint::unix(&self.0))
-    }
-}
-
 const A13: WireProfile = WireProfile::Android13Plus(WireVersion::MAX);
-impl Drop for SockPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 /// The three-line shape from the plan: `serve(...).add(...).spawn()` and
 /// `connect::<dyn I>(...)`. The proxy alone keeps the session alive.
 #[test]
 fn entry_serve_and_connect_over_unix() {
-    let sock = SockPath::new("basic");
+    let sock = SockPath::new("rsb_entry_basic");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("hello", tagged("hello"))
@@ -90,7 +72,7 @@ fn entry_serve_and_connect_over_unix() {
 /// what this pins.
 #[test]
 fn entry_guard_drop_ends_a_connected_client() {
-    let sock = SockPath::new("guard-drop");
+    let sock = SockPath::new("rsb_entry_guard-drop");
     let guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -118,7 +100,7 @@ fn entry_guard_drop_ends_a_connected_client() {
 /// the proxies working (D5).
 #[test]
 fn entry_client_multi_lookup_and_proxy_outlives_client() {
-    let sock = SockPath::new("multi");
+    let sock = SockPath::new("rsb_entry_multi");
     let server = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("first", tagged("first"))
@@ -149,8 +131,8 @@ fn entry_client_multi_lookup_and_proxy_outlives_client() {
 /// (`BnRpcSmoke::new_binder(proxy)`) instead of forwarding the binder.
 #[test]
 fn entry_add_refuses_a_remote_binder() {
-    let a = SockPath::new("gw_up");
-    let b = SockPath::new("gw_down");
+    let a = SockPath::new("rsb_entry_gw_up");
+    let b = SockPath::new("rsb_entry_gw_down");
 
     let _up = rsbinder::serve(a.uri())
         .expect("serve")
@@ -189,7 +171,7 @@ fn entry_add_refuses_a_remote_binder() {
 /// Service misuse, wrong-transport options and unencodable values are `BadValue` at the entry.
 #[test]
 fn entry_misuse_is_bad_value() {
-    let sock = SockPath::new("misuse");
+    let sock = SockPath::new("rsb_entry_misuse");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -223,7 +205,7 @@ fn entry_misuse_is_bad_value() {
         Some(StatusCode::BadValue)
     );
     // Kernel-only option on an RPC server surfaces when the server starts.
-    let sock2 = SockPath::new("misuse2");
+    let sock2 = SockPath::new("rsb_entry_misuse2");
     let r = rsbinder::serve(sock2.uri())
         .expect("serve")
         .with(|o| o.call_restriction = Some(rsbinder::CallRestriction::None))
@@ -241,7 +223,7 @@ fn entry_misuse_is_bad_value() {
 /// `RpcServer::set_max_connections` contract).
 #[test]
 fn entry_options_apply_to_rpc_server() {
-    let sock = SockPath::new("opts");
+    let sock = SockPath::new("rsb_entry_opts");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .with(|o| {
@@ -279,7 +261,7 @@ fn entry_options_apply_to_rpc_server() {
 /// session's reply deadline.
 #[test]
 fn entry_zero_timeout_is_refused() {
-    let sock13 = SockPath::new("zerohs13");
+    let sock13 = SockPath::new("rsb_entry_zerohs13");
     let _guard13 = rsbinder::serve(sock13.uri().with_wire(A13))
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -300,7 +282,7 @@ fn entry_zero_timeout_is_refused() {
     .and_then(|c| c.binder("svc"));
     assert!(ok.is_ok(), "a positive deadline still connects");
 
-    let sock = SockPath::new("zerohs");
+    let sock = SockPath::new("rsb_entry_zerohs");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -318,7 +300,7 @@ fn entry_zero_timeout_is_refused() {
 /// and hands back a proxy the async stub can drive with `.await`.
 #[test]
 fn entry_connect_async_over_unix() {
-    let sock = SockPath::new("async");
+    let sock = SockPath::new("rsb_entry_async");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -364,7 +346,7 @@ fn entry_non_utf8_unix_path() {
     use std::os::unix::ffi::OsStringExt;
     let mut name = format!("rsb_entry_nonutf8_{}_", std::process::id()).into_bytes();
     name.extend_from_slice(b"\xff.sock");
-    let sock = SockPath(std::env::temp_dir().join(std::ffi::OsString::from_vec(name)));
+    let sock = SockPath::at(std::env::temp_dir().join(std::ffi::OsString::from_vec(name)));
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("svc", tagged("svc"))
@@ -386,7 +368,7 @@ fn entry_non_utf8_unix_path() {
 /// `WireProfile::Android13Plus` selects the versioned wire on both sides.
 #[test]
 fn entry_android13plus_profile_roundtrip() {
-    let sock = SockPath::new("a13");
+    let sock = SockPath::new("rsb_entry_a13");
     let _guard = rsbinder::serve(sock.uri().with_wire(A13))
         .expect("serve")
         .add("svc", tagged("svc"))

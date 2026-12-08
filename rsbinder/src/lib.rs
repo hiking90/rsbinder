@@ -553,11 +553,27 @@ mod tests {
             eprintln!("skipped: no kernel binder driver");
             return;
         }
+        rerun_alone(test, CHILD);
+    }
+
+    /// Until `done`, or a panic that says `what` after ten seconds.
+    pub(crate) fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The test named `test` again, alone in a process of its own with `child` set; it must pass.
+    pub(crate) fn rerun_alone(test: &str, child: &str) {
+        use std::os::unix::process::ExitStatusExt;
         let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", test, "--test-threads=1"])
-            .env(CHILD, "1")
+            .env(child, "1")
             .output()
             .expect("spawn the child test");
+        assert_eq!(out.status.signal(), None, "child {test}: a signal");
         let stdout = String::from_utf8_lossy(&out.stdout);
         // Zero tests run exits 0 too: the filter must have found `test`.
         assert!(
@@ -586,17 +602,6 @@ mod tests {
             body();
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "child {test}: {:?}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr),
-        );
+        rerun_alone(test, CHILD);
     }
 }

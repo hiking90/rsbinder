@@ -28,12 +28,12 @@
 
 mod common;
 
-use common::SockFile;
+use common::{child_sock, is_child, SockFile};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use rsbinder_fmq::shm::Mapping;
@@ -41,8 +41,6 @@ use rsbinder_fmq::{
     AttachPolicy, Error, UnsyncCreate, UnsyncRead, UnsyncReader, UnsyncStart, UnsyncWriter,
 };
 
-const CHILD_ENV: &str = "RSBINDER_FMQ_CHILD";
-const SOCK_ENV: &str = "RSBINDER_FMQ_SOCK";
 const BATCH_ENV: &str = "RSBINDER_FMQ_BATCH";
 const SOAK_ENV: &str = "RSBINDER_FMQ_SOAK_SECS";
 const CAPACITY: usize = 64;
@@ -51,23 +49,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 const POLICY: AttachPolicy = AttachPolicy::new(1 << 16);
 
 fn spawn_child(test_name: &str, sock: &PathBuf, batch: usize) -> Child {
-    let exe = std::env::current_exe().expect("current_exe");
-    common::spawn(
-        Command::new(exe)
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-            .env(CHILD_ENV, "1")
-            .env(SOCK_ENV, sock)
-            .env(BATCH_ENV, batch.to_string()),
-    )
-}
-
-fn is_child() -> bool {
-    std::env::var_os(CHILD_ENV).is_some()
-}
-
-fn child_sock() -> UnixStream {
-    let path: PathBuf = std::env::var_os(SOCK_ENV).unwrap().into();
-    common::connect_with_retry(&path)
+    common::spawn(common::child_command(test_name, sock).env(BATCH_ENV, batch.to_string()))
 }
 
 fn child_batch() -> usize {

@@ -291,14 +291,9 @@ fn argument_proxy_dec_strong_goes_out_on_the_serving_connection() {
         .expect("attach an incoming (callback) connection");
     // The callback slot is admitted asynchronously by the accept worker.
     let id: [u8; 32] = sid.as_slice().try_into().expect("32-byte session id");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while server.session_slot_count(&id) != Some(2) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "callback slot never admitted"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::tests::eventually("callback slot never admitted", || {
+        server.session_slot_count(&id) == Some(2)
+    });
 
     let root = client.get_root().expect("root");
     let cb: SIBinder = Interface::as_binder(&Binder::new(Holder::default()));

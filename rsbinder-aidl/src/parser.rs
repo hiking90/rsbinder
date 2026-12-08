@@ -89,13 +89,52 @@ const KNOWN_ANNOTATIONS: &[&str] = &[
 
 /// Helper that creates a ParseError using the same thread-local source info as SourceGuard.
 fn make_parse_error(message: impl Into<String>, start: usize, end: usize) -> AidlError {
-    let filename = CURRENT_SOURCE_NAME.with(|name| name.borrow().clone());
-    let source = CURRENT_SOURCE_TEXT.with(|text| text.borrow().clone());
+    let (src, span) = diagnostic_at(Some((start, end)), "");
     AidlError::from(ParseError {
-        src: miette::NamedSource::new(filename, source),
-        span: miette::SourceSpan::new(start.into(), end - start),
+        src,
+        span,
         message: message.into(),
         help: None,
+    })
+}
+
+/// Current source and `span` clamped into it; `unnamed` names the source when none is active.
+pub(crate) fn diagnostic_at(
+    span: Option<(usize, usize)>,
+    unnamed: &str,
+) -> (miette::NamedSource<String>, miette::SourceSpan) {
+    let filename = current_source_name();
+    let source = current_source_text();
+    let (start, end) = span.unwrap_or((0, 0));
+    // Clamp against miette `OutOfBounds`; with no source, keep raw offsets for API consumers.
+    let (start, end) = if source.is_empty() {
+        (start, end.max(start))
+    } else {
+        let start = start.min(source.len());
+        (start, end.clamp(start, source.len()))
+    };
+    let name = if filename.is_empty() {
+        unnamed.to_owned()
+    } else {
+        filename
+    };
+    (
+        miette::NamedSource::new(name, source),
+        miette::SourceSpan::new(start.into(), end - start),
+    )
+}
+
+/// An `InvalidOperation` diagnostic at `span` of the current source.
+pub(crate) fn invalid_operation(
+    message: impl Into<String>,
+    span: Option<(usize, usize)>,
+    unnamed: &str,
+) -> AidlError {
+    let (src, span) = diagnostic_at(span, unnamed);
+    AidlError::from(crate::error::SemanticError::InvalidOperation {
+        message: message.into(),
+        src,
+        span,
     })
 }
 
@@ -422,50 +461,61 @@ fn declaration_document_context(ns: &Namespace) -> Option<Rc<DocumentContext>> {
     DECLARATION_DOCUMENT_MAP.with(|hashmap| hashmap.borrow().get(ns).cloned())
 }
 
-#[derive(Debug)]
-pub struct LookupDecl {
-    pub decl: Declaration,
-    pub ns: Namespace,
-    pub name: Namespace,
-}
-
-pub fn lookup_decl_from_name(name: &str, style: &str) -> Option<LookupDecl> {
-    let found = locate_decl(name, style)?;
-    let decl = with_decl(&found.key, Declaration::clone)?;
-    Some(LookupDecl {
-        decl,
-        ns: found.ns,
-        name: found.name,
-    })
-}
-
-/// [`lookup_decl_from_name`] without cloning the declaration; `key` is its `DECLARATION_MAP` entry.
-struct DeclLocation {
+/// Where a type name resolves: `key` is its `DECLARATION_MAP` entry, `ns` its module path.
+pub(crate) struct DeclLocation {
     key: Namespace,
-    ns: Namespace,
-    name: Namespace,
+    pub(crate) ns: Namespace,
+    pub(crate) name: Namespace,
+}
+
+impl DeclLocation {
+    /// Lends the declaration; `f` must not add declarations.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Declaration) -> R) -> Option<R> {
+        with_decl(&self.key, f)
+    }
+
+    pub(crate) fn is_enum(&self) -> bool {
+        self.with(|decl| matches!(decl, Declaration::Enum(_))) == Some(true)
+    }
+
+    pub(crate) fn is_interface(&self) -> bool {
+        self.with(|decl| matches!(decl, Declaration::Interface(_))) == Some(true)
+    }
+
+    pub(crate) fn is_union(&self) -> bool {
+        self.with(|decl| matches!(decl, Declaration::Union(_))) == Some(true)
+    }
+
+    /// A parcelable or a union: the declarations held by value.
+    pub(crate) fn is_value(&self) -> bool {
+        is_value_decl(&self.key)
+    }
 }
 
 fn with_decl<R>(key: &Namespace, f: impl FnOnce(&Declaration) -> R) -> Option<R> {
     DECLARATION_MAP.with(|map| map.borrow().get(key).map(f))
 }
 
-fn locate_decl(name: &str, style: &str) -> Option<DeclLocation> {
-    let namespace = Namespace::new(name, style);
+/// [`locate_decl`] lending the declaration and its namespace; `f` must not add declarations.
+pub(crate) fn with_decl_named<R>(
+    name: &str,
+    f: impl FnOnce(&Declaration, &Namespace) -> R,
+) -> Option<R> {
+    let found = locate_decl(name)?;
+    with_decl(&found.key, |decl| f(decl, &found.ns))
+}
+
+/// The declaration an AIDL type name binds to from the current scope.
+pub(crate) fn locate_decl(name: &str) -> Option<DeclLocation> {
+    let namespace = Namespace::new(name, Namespace::AIDL);
     let key = bind_type_name(&namespace)?;
     decl_location(key, namespace)
 }
 
-/// [`lookup_decl_from_name`] for a name already resolved: it is the key, never bound again.
-pub(crate) fn lookup_decl_from_canonical(name: &str) -> Option<LookupDecl> {
+/// [`locate_decl`] for a name already resolved: it is the key, never bound again.
+pub(crate) fn locate_canonical(name: &str) -> Option<DeclLocation> {
     let namespace = Namespace::new(name, Namespace::AIDL);
-    let found = decl_location(namespace.clone(), namespace)?;
-    let decl = with_decl(&found.key, Declaration::clone)?;
-    Some(LookupDecl {
-        decl,
-        ns: found.ns,
-        name: found.name,
-    })
+    decl_location(namespace.clone(), namespace)
 }
 
 fn decl_location(key: Namespace, mut namespace: Namespace) -> Option<DeclLocation> {
@@ -730,14 +780,11 @@ pub fn declaration_reaches(start: &Namespace, target: &Namespace, edges: SizingE
                 if skip {
                     continue;
                 }
-                let Some(found) = lookup_decl_from_name(name, Namespace::AIDL) else {
+                let Some(found) = locate_decl(name) else {
                     continue;
                 };
                 // By decl kind, not ns: a union `Tag` reports its union's ns but is a scalar.
-                if !matches!(
-                    found.decl,
-                    Declaration::Parcelable(_) | Declaration::Union(_)
-                ) {
+                if !found.is_value() {
                     continue;
                 }
                 if found.ns == *target {
@@ -939,7 +986,7 @@ fn symbol_in_decl(decl: &Declaration, ns: &Namespace, ident: &str) -> Option<Sym
 // AOSP `AidlConstantReference`: a type, then its member after the last `.`.
 fn symbol_from_lookup(name: &str) -> Option<Symbol> {
     let (qualifier, ident) = name.rsplit_once('.')?;
-    let found = locate_decl(qualifier, Namespace::AIDL)?;
+    let found = locate_decl(qualifier)?;
     with_decl(&found.key, |decl| symbol_in_decl(decl, &found.ns, ident)).flatten()
 }
 
@@ -1071,18 +1118,12 @@ pub(crate) fn name_to_const_expr(name: &str) -> Result<Option<ConstExpr>, ConstE
     symbol_for_name(name).map(resolve_symbol).transpose()
 }
 
-/// The discriminant of `member_name` in the enum `lookup_decl` holds.
+/// The discriminant of the `index`th enumerator of `decl`; `index` must be in range.
 pub(crate) fn enum_member_value(
-    lookup_decl: &LookupDecl,
-    member_name: &str,
+    decl: &EnumDecl,
+    index: usize,
 ) -> Result<ConstExpr, ConstExprError> {
-    let symbol = match &lookup_decl.decl {
-        Declaration::Enum(decl) => enum_member_symbol(decl, &lookup_decl.ns, member_name),
-        _ => None,
-    };
-    let symbol = symbol
-        .ok_or_else(|| ConstExprError::new(format!("'{member_name}' is not an enum member")))?;
-    resolve_symbol(symbol)
+    resolve_symbol(enum_member_symbol_at(decl, &decl.namespace, index))
 }
 
 // AOSP `Parser::CheckValidTypeName`; only an unstructured parcelable may be qualified.
@@ -1095,6 +1136,31 @@ fn reject_qualified_type_name(name: &str, span: &pest::Span<'_>) -> Result<(), A
         span.start(),
         span.end(),
     ))
+}
+
+/// A declaration's name and its span; `role` ("enum name") words the diagnostics.
+fn parse_type_name(
+    pair: &pest::iterators::Pair<Rule>,
+    role: &str,
+    may_be_qualified: bool,
+) -> Result<(String, Option<(usize, usize)>), AidlError> {
+    let span = pair.as_span();
+    reject_unrepresentable_identifier(pair.as_str(), role, &span)?;
+    reject_reserved_type_name(pair.as_str(), role, &span)?;
+    if !may_be_qualified {
+        reject_qualified_type_name(pair.as_str(), &span)?;
+    }
+    Ok((pair.as_str().into(), Some((span.start(), span.end()))))
+}
+
+/// The declarations of a `decl` rule, each carrying the rule's `@deprecated` note.
+fn parse_deprecable_decl(pair: pest::iterators::Pair<Rule>) -> Result<Vec<Declaration>, AidlError> {
+    let deprecated = deprecated_in(&pair);
+    let mut decls = parse_decl(pair.into_inner())?;
+    for decl in &mut decls {
+        decl.set_deprecated(deprecated.clone());
+    }
+    Ok(decls)
 }
 
 // The interface template declares `__Rsb*` names where signatures resolve (`RESERVED_NAME_PREFIX`).
@@ -1222,10 +1288,6 @@ impl VariableDecl {
             first.make_ascii_uppercase();
         }
         name
-    }
-
-    pub fn member_init(&self) -> String {
-        "::core::default::Default::default()".into()
     }
 }
 
@@ -1374,6 +1436,16 @@ impl Declaration {
         }
     }
 
+    pub(crate) fn name_span(&self) -> Option<(usize, usize)> {
+        match self {
+            Declaration::Parcelable(decl) => decl.name_span,
+            Declaration::Interface(decl) => decl.name_span,
+            Declaration::Enum(decl) => decl.name_span,
+            Declaration::Union(decl) => decl.name_span,
+            Declaration::Variable(_) => None,
+        }
+    }
+
     /// Records the `@deprecated` note resolved from the declaration's leading
     /// javadoc. Set by the parse sites, which are the only place the
     /// declaration's own start offset is still in hand.
@@ -1482,12 +1554,6 @@ impl Generic {
             } => vec![nested(non_array_type, type_args)],
             Generic::Type3 { type_args } => type_args.clone(),
         }
-    }
-
-    /// The first type argument's value type; panics on a `Generic` with no arguments.
-    pub fn to_value_type(&self) -> Result<ValueType, crate::error::AidlError> {
-        let args = self.type_args();
-        Ok(type_generator::TypeGenerator::new_with_type(&args[0])?.value_type)
     }
 }
 
@@ -1691,12 +1757,12 @@ pub fn enforce_permission_from_annotation_list(
         }
 
         // Present but malformed: refuse an unguarded Bn, as AOSP fails the build.
-        let (start, end) = annotation.annotation_span.unwrap_or((0, 0));
+        let (src, span) = diagnostic_at(annotation.annotation_span, "");
         return Err(crate::error::AidlError::Semantic(Box::new(
             crate::error::SemanticError::MalformedEnforcePermission {
                 method: method_name.to_string(),
-                src: miette::NamedSource::new(current_source_name(), current_source_text()),
-                span: (start, end.saturating_sub(start)).into(),
+                src,
+                span,
             },
         )));
     }
@@ -1716,17 +1782,7 @@ pub(crate) fn interface_version(
     };
     let fail = |message: String| make_invalid_operation_error(message, annotation.annotation_span);
     // Schema `{"version", kIntType, required}`, as AOSP `AidlAnnotation::CheckValid`.
-    let mut expr = None;
-    for param in &annotation.parameter_list {
-        if param.identifier != "version" {
-            return Err(fail(format!(
-                "Parameter {} not supported for annotation VersionSupport.",
-                param.identifier
-            )));
-        }
-        expr = Some(&param.const_expr);
-    }
-    let expr = expr.ok_or_else(|| fail("Missing 'version' on @VersionSupport.".into()))?;
+    let expr = required_param(annotation, "version", annotation.annotation_span)?;
     let version = match expr.calculate().map(|c| c.value) {
         Ok(ValueType::Byte(v)) => Some(i32::from(v)),
         Ok(ValueType::Int32(v)) => Some(v),
@@ -1757,17 +1813,7 @@ pub fn get_descriptor_from_annotation_list(
         return Ok(None);
     };
     let fail = |message: String| make_invalid_operation_error(message, annotation.annotation_span);
-    let mut expr = None;
-    for param in &annotation.parameter_list {
-        if param.identifier != "value" {
-            return Err(fail(format!(
-                "Parameter {} not supported for annotation Descriptor.",
-                param.identifier
-            )));
-        }
-        expr = Some(&param.const_expr);
-    }
-    let expr = expr.ok_or_else(|| fail("Missing 'value' on @Descriptor.".into()))?;
+    let expr = required_param(annotation, "value", annotation.annotation_span)?;
     let value = const_expr_as_string(expr).ok_or_else(|| {
         fail("Invalid value for parameter value on annotation Descriptor.".into())
     })?;
@@ -1787,73 +1833,83 @@ pub fn get_descriptor_from_annotation_list(
 }
 
 pub fn get_backing_type(
-    annotation_list: &Vec<Annotation>,
+    annotation_list: &[Annotation],
     name_span: Option<(usize, usize)>,
 ) -> Result<type_generator::TypeGenerator, crate::error::AidlError> {
     // parse "@Backing(type="byte")"
-    for annotation in annotation_list {
-        if annotation.annotation == "@Backing" {
-            // AOSP schema `{"type", kStringType, required}`: a missing `type` is no byte default.
-            let span = annotation.annotation_span.or(name_span);
-            if let Some(param) = annotation
-                .parameter_list
-                .iter()
-                .find(|p| p.identifier != "type")
-            {
-                return Err(make_invalid_operation_error(
-                    format!(
-                        "Parameter {} not supported for annotation Backing.",
-                        param.identifier
-                    ),
-                    span,
-                ));
-            }
-            for param in &annotation.parameter_list {
-                if param.identifier == "type" {
-                    // AOSP `Autofill` reads `ParamValue<std::string>`: the folded string.
-                    let type_name = const_expr_as_string(&param.const_expr).unwrap_or_else(|| {
-                        param.const_expr.to_value_string().trim_matches('"').into()
-                    });
+    let Some(annotation) = annotation_list.iter().find(|a| a.annotation == "@Backing") else {
+        return type_generator::TypeGenerator::new(&NonArrayType {
+            name: "byte".into(),
+            generic: None,
+            name_span: None,
+        });
+    };
+    // AOSP schema `{"type", kStringType, required}`: a missing `type` is no byte default.
+    let span = annotation.annotation_span.or(name_span);
+    let expr = required_param(annotation, "type", span)?;
+    // AOSP `Autofill` reads `ParamValue<std::string>`: the folded string.
+    let type_name = const_expr_as_string(expr)
+        .unwrap_or_else(|| expr.to_value_string().trim_matches('"').into());
 
-                    // AOSP `AidlEnumDeclaration::Autofill()`: only byte, int, long.
-                    if !matches!(type_name.as_str(), "byte" | "int" | "long") {
-                        return Err(make_invalid_backing_type_error(
-                            type_name,
-                            annotation.annotation_span.or(name_span),
-                        ));
-                    }
-
-                    return type_generator::TypeGenerator::new(&NonArrayType {
-                        name: type_name,
-                        generic: None,
-                        name_span,
-                    });
-                }
-            }
-            return Err(make_invalid_operation_error(
-                "Missing 'type' on @Backing.".into(),
-                span,
-            ));
-        }
+    // AOSP `AidlEnumDeclaration::Autofill()`: only byte, int, long.
+    if !matches!(type_name.as_str(), "byte" | "int" | "long") {
+        return Err(make_invalid_backing_type_error(type_name, span));
     }
 
     type_generator::TypeGenerator::new(&NonArrayType {
-        // The cstr is enclosed in quotes.
-        name: "byte".into(),
+        name: type_name,
         generic: None,
-        name_span: None,
+        name_span,
     })
+}
+
+/// AOSP `AidlAnnotation::CheckValid` for a schema of one required parameter, `key`.
+fn required_param<'a>(
+    annotation: &'a Annotation,
+    key: &str,
+    span: Option<(usize, usize)>,
+) -> Result<&'a ConstExpr, AidlError> {
+    let name = annotation.annotation.trim_start_matches('@');
+    let params = &annotation.parameter_list;
+    if let Some(param) = params.iter().find(|p| p.identifier != key) {
+        return Err(make_invalid_operation_error(
+            format!(
+                "Parameter {} not supported for annotation {name}.",
+                param.identifier
+            ),
+            span,
+        ));
+    }
+    // `parse_parameter_list` refuses a repeated name, so at most one is left.
+    params
+        .last()
+        .map(|p| &p.const_expr)
+        .ok_or_else(|| make_invalid_operation_error(format!("Missing '{key}' on @{name}."), span))
+}
+
+/// AOSP `ValueString(boolean)`: a boolean parameter takes a bool or an integer.
+fn is_bool_like(expr: &ConstExpr) -> bool {
+    matches!(
+        expr.calculate().map(|c| c.value),
+        Ok(ValueType::Bool(_) | ValueType::Byte(_) | ValueType::Int32(_) | ValueType::Int64(_))
+    )
+}
+
+/// Span of the `@nullable` annotation in `annotation_list`.
+pub(crate) fn nullable_span(annotation_list: &[Annotation]) -> Option<(usize, usize)> {
+    annotation_list
+        .iter()
+        .find(|a| a.annotation == "@nullable")
+        .and_then(|a| a.annotation_span)
 }
 
 /// Builds an `InvalidBackingType` diagnostic from the active source context.
 fn make_invalid_backing_type_error(type_name: String, span: Option<(usize, usize)>) -> AidlError {
-    let filename = CURRENT_SOURCE_NAME.with(|name| name.borrow().clone());
-    let source = CURRENT_SOURCE_TEXT.with(|text| text.borrow().clone());
-    let (start, end) = span.unwrap_or((0, 0));
+    let (src, span) = diagnostic_at(span, "");
     AidlError::from(crate::error::SemanticError::InvalidBackingType {
         type_name,
-        src: miette::NamedSource::new(filename, source),
-        span: miette::SourceSpan::new(start.into(), end.saturating_sub(start)),
+        src,
+        span,
     })
 }
 
@@ -1862,14 +1918,7 @@ pub(crate) fn make_invalid_operation_error(
     message: String,
     span: Option<(usize, usize)>,
 ) -> AidlError {
-    let filename = CURRENT_SOURCE_NAME.with(|name| name.borrow().clone());
-    let source = CURRENT_SOURCE_TEXT.with(|text| text.borrow().clone());
-    let (start, end) = span.unwrap_or((0, 0));
-    AidlError::from(crate::error::SemanticError::InvalidOperation {
-        message,
-        src: miette::NamedSource::new(filename, source),
-        span: miette::SourceSpan::new(start.into(), end.saturating_sub(start)),
-    })
+    invalid_operation(message, span, "")
 }
 
 /// Whether a method's return type is the AIDL primitive `void`.
@@ -1985,68 +2034,37 @@ fn parse_intvalue(arg_value: &str, span: (usize, usize)) -> Result<ConstExpr, Ai
     };
 
     // AOSP ParseIntegral: u32/u64 pin the size for decimal only; hex ignores them below.
+    let invalid = |what: &str, err: std::num::ParseIntError| {
+        make_parse_error(
+            format!("invalid {what} literal '{arg_value}': {err}"),
+            span.0,
+            span.1,
+        )
+    };
     if is_u32 && radix == 10 {
-        let parsed_value = u32::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid u32 literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = u32::from_str_radix(value, radix).map_err(|e| invalid("u32", e))?;
         return Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)));
     }
     if is_u64 && radix == 10 {
-        let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid u64 literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = u64::from_str_radix(value, radix).map_err(|e| invalid("u64", e))?;
         return Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)));
     }
 
     if radix == 16 {
         if is_u8 {
-            let parsed_value = u8::from_str_radix(value, radix).map_err(|err| {
-                make_parse_error(
-                    format!("invalid u8 hex literal '{arg_value}': {err}"),
-                    span.0,
-                    span.1,
-                )
-            })?;
-            Ok(ConstExpr::new(ValueType::Byte(parsed_value as _)))
-        } else if !is_long {
-            if let Ok(parsed_value) = u32::from_str_radix(value, radix) {
-                Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)))
-            } else {
-                let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-                    make_parse_error(
-                        format!("invalid hex literal '{arg_value}': {err}"),
-                        span.0,
-                        span.1,
-                    )
-                })?;
-                Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
-            }
-        } else {
-            let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-                make_parse_error(
-                    format!("invalid hex literal '{arg_value}': {err}"),
-                    span.0,
-                    span.1,
-                )
-            })?;
-            Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
+            let parsed_value =
+                u8::from_str_radix(value, radix).map_err(|e| invalid("u8 hex", e))?;
+            return Ok(ConstExpr::new(ValueType::Byte(parsed_value as _)));
         }
+        if !is_long {
+            if let Ok(parsed_value) = u32::from_str_radix(value, radix) {
+                return Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)));
+            }
+        }
+        let parsed_value = u64::from_str_radix(value, radix).map_err(|e| invalid("hex", e))?;
+        Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
     } else {
-        let parsed_value = i64::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid integer literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = i64::from_str_radix(value, radix).map_err(|e| invalid("integer", e))?;
         if is_u8 {
             if parsed_value > u8::MAX.into() || parsed_value < 0 {
                 return Err(make_parse_error(
@@ -2172,18 +2190,7 @@ fn parse_const_expr(pair: pest::iterators::Pair<Rule>) -> Result<ConstExpr, Aidl
             for pair in pair.into_inner() {
                 match pair.as_rule() {
                     Rule::const_expr => {
-                        // An empty `{}` has no inner pair: diagnose, don't `unwrap()`.
-                        let span = pair.as_span();
-                        match pair.into_inner().next() {
-                            Some(inner) => value_list.push(parse_const_expr(inner)?),
-                            None => {
-                                return Err(make_parse_error(
-                                    "empty `{}` is not a valid constant expression",
-                                    span.start(),
-                                    span.end(),
-                                ))
-                            }
-                        }
+                        value_list.push(parse_const_expr_body(pair, "constant expression")?)
                     }
                     _ => unreachable!("Unexpected rule in Rule::constant_value_list: {}", pair),
                 }
@@ -2238,6 +2245,22 @@ fn parse_const_expr(pair: pest::iterators::Pair<Rule>) -> Result<ConstExpr, Aidl
     }
 }
 
+/// The expression inside a `const_expr` pair; an empty `{}` has none and is not a valid `role`.
+fn parse_const_expr_body(
+    pair: pest::iterators::Pair<Rule>,
+    role: &str,
+) -> Result<ConstExpr, AidlError> {
+    let span = pair.as_span();
+    match pair.into_inner().next() {
+        Some(inner) => parse_const_expr(inner),
+        None => Err(make_parse_error(
+            format!("empty `{{}}` is not a valid {role}"),
+            span.start(),
+            span.end(),
+        )),
+    }
+}
+
 fn parse_parameter(pairs: pest::iterators::Pairs<Rule>) -> Result<Parameter, AidlError> {
     let mut parameter = Parameter {
         identifier: "".to_string(),
@@ -2250,17 +2273,7 @@ fn parse_parameter(pairs: pest::iterators::Pairs<Rule>) -> Result<Parameter, Aid
                 parameter.identifier = pair.as_str().into();
             }
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => parameter.const_expr = parse_const_expr(inner)?,
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid annotation parameter value",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                parameter.const_expr = parse_const_expr_body(pair, "annotation parameter value")?;
             }
             _ => unreachable!("Unexpected rule in parse_parameter(): {}", pair),
         }
@@ -2298,25 +2311,13 @@ fn parse_annotation(pairs: pest::iterators::Pairs<Rule>) -> Result<Annotation, A
             }
 
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => {
-                        let value = parse_const_expr(inner)?;
-                        // AOSP `aidl_language_y.yy`: `@A(expr)` is `@A(value = expr)`.
-                        annotation.parameter_list = vec![Parameter {
-                            identifier: "value".into(),
-                            const_expr: value.clone(),
-                        }];
-                        annotation.const_expr = Some(value);
-                    }
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid annotation argument",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                let value = parse_const_expr_body(pair, "annotation argument")?;
+                // AOSP `aidl_language_y.yy`: `@A(expr)` is `@A(value = expr)`.
+                annotation.parameter_list = vec![Parameter {
+                    identifier: "value".into(),
+                    const_expr: value.clone(),
+                }];
+                annotation.const_expr = Some(value);
             }
 
             Rule::parameter_list => {
@@ -2361,7 +2362,7 @@ fn parse_annotation_list(
         annotation.annotation_span = Some((span.start(), span.end()));
 
         if !KNOWN_ANNOTATIONS.contains(&annotation.annotation.as_str()) {
-            let filename = CURRENT_SOURCE_NAME.with(|n| n.borrow().clone());
+            let filename = current_source_name();
             CURRENT_WARNINGS.with(|w| {
                 w.borrow_mut().push(crate::error::AidlWarning::new(format!(
                     "{}: unknown AIDL annotation '{}' is being ignored",
@@ -2401,15 +2402,11 @@ fn parse_annotation_list(
                 ));
             }
             // AOSP `CheckValid`: each value must pass `ValueString(boolean)`, i.e. bool or integer.
-            if let Some(param) = annotation.parameter_list.iter().find(|p| {
-                !matches!(
-                    p.const_expr.calculate().map(|c| c.value),
-                    Ok(ValueType::Bool(_)
-                        | ValueType::Byte(_)
-                        | ValueType::Int32(_)
-                        | ValueType::Int64(_))
-                )
-            }) {
+            if let Some(param) = annotation
+                .parameter_list
+                .iter()
+                .find(|p| !is_bool_like(&p.const_expr))
+            {
                 return Err(make_invalid_operation_error(
                     format!(
                         "Invalid value for parameter {} on annotation RustDerive.",
@@ -2433,13 +2430,7 @@ fn parse_annotation_list(
                         annotation.annotation_span,
                     ));
                 }
-                if !matches!(
-                    param.const_expr.calculate().map(|c| c.value),
-                    Ok(ValueType::Bool(_)
-                        | ValueType::Byte(_)
-                        | ValueType::Int32(_)
-                        | ValueType::Int64(_))
-                ) {
+                if !is_bool_like(&param.const_expr) {
                     return Err(make_invalid_operation_error(
                         "Invalid value for parameter heap on annotation nullable.".into(),
                         annotation.annotation_span,
@@ -2544,17 +2535,7 @@ fn parse_array_type(pairs: pest::iterators::Pairs<Rule>) -> Result<ArrayType, Ai
     for pair in pairs {
         match pair.as_rule() {
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => array_type.const_expr = Some(parse_const_expr(inner)?),
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid array dimension",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                array_type.const_expr = Some(parse_const_expr_body(pair, "array dimension")?);
             }
             _ => unreachable!("Unexpected rule in parse_array_type(): {}", pair),
         }
@@ -2748,12 +2729,7 @@ fn parse_interface_members(
             }
 
             Rule::decl => {
-                let deprecated = deprecated_in(&pair);
-                let mut members = parse_decl(pair.into_inner())?;
-                for member in &mut members {
-                    member.set_deprecated(deprecated.clone());
-                }
-                interface.members.append(&mut members);
+                interface.members.extend(parse_deprecable_decl(pair)?);
             }
 
             _ => unreachable!("Unexpected rule in parse_interface_members(): {}", pair),
@@ -2778,12 +2754,8 @@ fn parse_interface_decl(
             }
 
             Rule::qualified_name => {
-                let span = pair.as_span();
-                reject_unrepresentable_identifier(pair.as_str(), "interface name", &span)?;
-                reject_reserved_type_name(pair.as_str(), "interface name", &span)?;
-                reject_qualified_type_name(pair.as_str(), &span)?;
-                interface.name = pair.as_str().into();
-                interface.name_span = Some((span.start(), span.end()));
+                (interface.name, interface.name_span) =
+                    parse_type_name(&pair, "interface name", false)?;
             }
 
             Rule::interface_members => {
@@ -2814,12 +2786,7 @@ fn parse_parcelable_members(
                 res.push(Declaration::Variable(var));
             }
             Rule::decl => {
-                let deprecated = deprecated_in(&pair);
-                let mut members = parse_decl(pair.into_inner())?;
-                for member in &mut members {
-                    member.set_deprecated(deprecated.clone());
-                }
-                res.append(&mut members);
+                res.extend(parse_deprecable_decl(pair)?);
             }
             _ => unreachable!("Unexpected rule in parse_parcelable_members(): {}", pair),
         }
@@ -2961,14 +2928,8 @@ fn parse_parcelable_decl(
     for pair in pairs {
         match pair.as_rule() {
             Rule::qualified_name => {
-                let span = pair.as_span();
-                reject_unrepresentable_identifier(pair.as_str(), "parcelable name", &span)?;
-                reject_reserved_type_name(pair.as_str(), "parcelable name", &span)?;
-                if !is_unstructured {
-                    reject_qualified_type_name(pair.as_str(), &span)?;
-                }
-                parcelable.name_span = Some((span.start(), span.end()));
-                parcelable.name = pair.as_str().into();
+                (parcelable.name, parcelable.name_span) =
+                    parse_type_name(&pair, "parcelable name", is_unstructured)?;
             }
 
             Rule::optional_type_params => {
@@ -3047,17 +3008,7 @@ fn parse_enumerator(pairs: pest::iterators::Pairs<Rule>) -> Result<Enumerator, A
                 res.identifier = pair.as_str().into();
             }
             Rule::const_expr => {
-                let span = pair.as_span();
-                match pair.into_inner().next() {
-                    Some(inner) => res.const_expr = Some(parse_const_expr(inner)?),
-                    None => {
-                        return Err(make_parse_error(
-                            "empty `{}` is not a valid enumerator value",
-                            span.start(),
-                            span.end(),
-                        ))
-                    }
-                }
+                res.const_expr = Some(parse_const_expr_body(pair, "enumerator value")?);
             }
             _ => unreachable!("Unexpected rule in parse_enumerator(): {}", pair),
         }
@@ -3078,12 +3029,7 @@ fn parse_enum_decl(
     for pair in pairs {
         match pair.as_rule() {
             Rule::qualified_name => {
-                let span = pair.as_span();
-                reject_unrepresentable_identifier(pair.as_str(), "enum name", &span)?;
-                reject_reserved_type_name(pair.as_str(), "enum name", &span)?;
-                reject_qualified_type_name(pair.as_str(), &span)?;
-                enum_decl.name = pair.as_str().into();
-                enum_decl.name_span = Some((span.start(), span.end()));
+                (enum_decl.name, enum_decl.name_span) = parse_type_name(&pair, "enum name", false)?;
             }
             Rule::enumerator => {
                 let deprecated = deprecated_in(&pair);
@@ -3121,12 +3067,8 @@ fn parse_union_decl(
     for pair in pairs {
         match pair.as_rule() {
             Rule::qualified_name => {
-                let span = pair.as_span();
-                reject_unrepresentable_identifier(pair.as_str(), "union name", &span)?;
-                reject_reserved_type_name(pair.as_str(), "union name", &span)?;
-                reject_qualified_type_name(pair.as_str(), &span)?;
-                union_decl.name = pair.as_str().into();
-                union_decl.name_span = Some((span.start(), span.end()));
+                (union_decl.name, union_decl.name_span) =
+                    parse_type_name(&pair, "union name", false)?;
             }
             Rule::optional_type_params => {
                 union_decl.type_params = parse_optional_type_params(pair.into_inner())?;
@@ -3448,12 +3390,7 @@ pub fn parse_document(ctx: &SourceContext) -> Result<Document, AidlError> {
                     }
 
                     Rule::decl => {
-                        let deprecated = deprecated_in(&pair);
-                        let mut decls = parse_decl(pair.into_inner())?;
-                        for decl in &mut decls {
-                            decl.set_deprecated(deprecated.clone());
-                        }
-                        document.decls.append(&mut decls);
+                        document.decls.extend(parse_deprecable_decl(pair)?);
                     }
 
                     Rule::EOI => {}

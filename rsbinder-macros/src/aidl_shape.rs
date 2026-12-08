@@ -123,47 +123,25 @@ pub(crate) fn shape_of(ty: &syn::Type) -> Option<Shape> {
 
 /// `Option<T>`'s `T`, matched structurally so `std::option::Option<T>` counts.
 fn option_arg(ty: &syn::Type) -> Option<&syn::Type> {
-    generic_arg(ty, "Option")
+    crate::type_str::generic_type_arg(ty, "Option")
 }
 
 /// `Vec<T>`'s `T`.
 fn vec_arg(ty: &syn::Type) -> Option<&syn::Type> {
-    generic_arg(ty, "Vec")
-}
-
-fn generic_arg<'a>(ty: &'a syn::Type, name: &str) -> Option<&'a syn::Type> {
-    let syn::Type::Path(p) = crate::type_str::unwrap_group(ty) else {
-        return None;
-    };
-    let seg = p.path.segments.last()?;
-    if seg.ident != name {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
-        return None;
-    };
-    args.args.iter().find_map(|a| match a {
-        syn::GenericArgument::Type(t) => Some(t),
-        _ => None,
-    })
+    crate::type_str::generic_type_arg(ty, "Vec")
 }
 
 /// The leaf's kind and scalar spelling; an array's `u8` is `byte`, kept as written.
 fn leaf_kind(leaf: &syn::Type, in_array: bool) -> Option<(Kind, String)> {
     // `Parcelable`: a field's `self::` is legal, so it must still reach the gate.
     let written = crate::type_str::as_written_in(leaf, crate::type_str::Ctx::Parcelable).ok()?;
-    let name = match crate::type_str::unwrap_group(leaf) {
-        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+    let last = match crate::type_str::unwrap_group(leaf) {
+        syn::Type::Path(p) => p.path.segments.last(),
         _ => None,
     };
-    let plain = matches!(
-        crate::type_str::unwrap_group(leaf),
-        syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| matches!(s.arguments, syn::PathArguments::None))
-    );
-    let angled = matches!(
-        crate::type_str::unwrap_group(leaf),
-        syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| matches!(s.arguments, syn::PathArguments::AngleBracketed(_)))
-    );
+    let name = last.map(|s| s.ident.to_string());
+    let plain = last.is_some_and(|s| matches!(s.arguments, syn::PathArguments::None));
+    let angled = last.is_some_and(|s| matches!(s.arguments, syn::PathArguments::AngleBracketed(_)));
     Some(match name.as_deref() {
         // `simplified` drops a `String` path, so a qualified spelling still compares equal.
         Some("str" | "String") => (Kind::Str, "String".to_string()),

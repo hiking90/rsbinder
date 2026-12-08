@@ -22,28 +22,13 @@ use std::time::Duration;
 
 use rsbinder::observe::{set_observer, TransactionObserver, TxnContext};
 use rsbinder::*;
+use tests::harness::{observer_line, serve_kernel};
 
 include!(concat!(env!("OUT_DIR"), "/trace_demo.rs"));
 
 use tracedemo::ITraceDemo::{BnTraceDemo, ITraceDemo};
 
 const DESCRIPTOR: &str = "tracedemo.ITraceDemo";
-
-fn line(ctx: &TxnContext<'_>, result: &rsbinder::Result<()>, tag: bool) -> String {
-    format!(
-        "{} oneway={} uid={} pid={} transport={} result={result:?} tag={}",
-        ctx.method.unwrap_or("?"),
-        ctx.is_oneway,
-        ctx.calling_uid,
-        ctx.calling_pid,
-        if ctx.transport == TransportCaps::KERNEL {
-            "kernel"
-        } else {
-            "rpc"
-        },
-        if tag { "some" } else { "none" },
-    )
-}
 
 struct Recorder {
     name: String,
@@ -81,7 +66,7 @@ impl TransactionObserver for Recorder {
             self.lines
                 .lock()
                 .unwrap()
-                .push(line(ctx, result, tag.is_some()));
+                .push(observer_line(ctx, result, tag.is_some()));
         }
     }
 }
@@ -114,13 +99,7 @@ fn serve(name: &str) -> Result<()> {
         lines: lines.clone(),
     })));
     let svc = BnTraceDemo::new_binder(Svc { lines });
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, svc.as_binder())?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    serve_kernel(name, svc.as_binder())
 }
 
 fn check(name: &str) -> Result<bool> {

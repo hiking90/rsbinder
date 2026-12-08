@@ -414,28 +414,6 @@ impl Links {
         futex
     }
 
-    /// The wake bytes sent so far.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn sends(&self) -> u64 {
-        self.sends
-    }
-
-    /// Take a wait in `state` as woken already in every link, as one `2^30` commits back is.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn take_as_woken(&self, state: u32) {
-        for link in &self.links {
-            link.woken.store(state, Ordering::Relaxed);
-        }
-    }
-
     /// Take out the subscriptions that ended.
     pub(crate) fn prune(&mut self) -> Vec<Arc<Link>> {
         let gone = pool::take_ended(&mut self.links, |link| link.ended());
@@ -455,6 +433,26 @@ impl Links {
             .position(|link| Arc::ptr_eq(&link.dead, dead))?;
         self.bump();
         Some(self.links.swap_remove(at))
+    }
+}
+
+/// What the tests read and set.
+#[cfg(all(
+    test,
+    not(loom),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+impl Links {
+    /// The wake bytes sent so far.
+    pub(crate) fn sends(&self) -> u64 {
+        self.sends
+    }
+
+    /// Take a wait in `state` as woken already in every link, as one `2^30` commits back is.
+    pub(crate) fn take_as_woken(&self, state: u32) {
+        for link in &self.links {
+            link.woken.store(state, Ordering::Relaxed);
+        }
     }
 }
 

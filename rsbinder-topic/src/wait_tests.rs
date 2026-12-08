@@ -16,19 +16,8 @@ use std::time::{Duration, Instant};
 
 use rsbinder::Status;
 
+use crate::fd_wait_tests::{asleep, eventually, num, topic, value};
 use crate::{Bytes, Closed, Publisher, RecvError, Start, Subscriber, Wake};
-
-fn num(n: u32) -> Bytes {
-    Bytes(n.to_le_bytes().to_vec())
-}
-
-fn value(bytes: &Bytes) -> u32 {
-    u32::from_le_bytes(bytes.0[..4].try_into().unwrap())
-}
-
-fn topic(ring_bytes: usize) -> Publisher<Bytes> {
-    Publisher::events().ring_bytes(ring_bytes).build().unwrap()
-}
 
 fn subscriber(publisher: &Publisher<Bytes>) -> Subscriber<Bytes> {
     Subscriber::<Bytes>::builder()
@@ -37,30 +26,10 @@ fn subscriber(publisher: &Publisher<Bytes>) -> Subscriber<Bytes> {
         .unwrap()
 }
 
-/// Poll `holds` until it does, failing after 10 s.
-fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
-    while !holds() {
-        assert!(Instant::now() < end, "never: {what}");
-        thread::sleep(Duration::from_micros(50));
-    }
-}
-
 /// Join `receiving` once it returns, failing after 10 s: a lost wake fails a test, not hangs it.
 fn joined<T>(receiving: thread::JoinHandle<T>) -> T {
     eventually("the receive returns", || receiving.is_finished());
     receiving.join().unwrap()
-}
-
-/// `recv` on a thread of its own, once the subscriber sleeps; its results by value.
-fn asleep(
-    mut subscriber: Subscriber<Bytes>,
-    receive: fn(&mut Subscriber<Bytes>) -> Result<Bytes, RecvError>,
-) -> thread::JoinHandle<Result<u32, RecvError>> {
-    let local = subscriber.local().clone();
-    let receiving = thread::spawn(move || receive(&mut subscriber).map(|bytes| value(&bytes)));
-    eventually("the subscriber sleeps", || local.is_parked());
-    receiving
 }
 
 #[test]

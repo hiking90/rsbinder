@@ -123,23 +123,9 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
 /// The `#[repr(..)]` backing type, which is what actually goes on the wire.
 fn backing_type(input: &DeriveInput) -> syn::Result<Ident> {
-    let mut found = None;
-    for attr in &input.attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-        // Token scan: `parse_nested_meta` chokes on `align(8)`'s list with `expected ,`.
-        let Ok(list) = attr.meta.require_list() else {
-            continue;
-        };
-        for token in list.tokens.clone() {
-            if let proc_macro2::TokenTree::Ident(ident) = token {
-                if BACKINGS.contains(&ident.to_string().as_str()) {
-                    found = Some(ident);
-                }
-            }
-        }
-    }
+    let found = crate::repr_idents(&input.attrs)
+        .into_iter()
+        .rfind(|ident| BACKINGS.contains(&ident.to_string().as_str()));
     found.ok_or_else(|| {
         syn::Error::new_spanned(
             &input.ident,

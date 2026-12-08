@@ -159,8 +159,6 @@ struct RegisteredService {
 /// `BTreeMap`: unregister order is observable and AOSP's `std::map` is ordered.
 struct Inner {
     services: BTreeMap<String, RegisteredService>,
-    /// AOSP `mNumConnectedServices`: how many services have clients.
-    num_connected_services: usize,
     /// AOSP `mPreviousHasClients`: last value given to the active-services callback.
     previous_has_clients: Option<bool>,
     active_services_callback: Option<ActiveServicesCallback>,
@@ -169,9 +167,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// AOSP `updateCacheClientCount`.
-    fn update_cache_client_count(&mut self) {
-        self.num_connected_services = self.services.values().filter(|e| e.has_clients).count();
+    /// AOSP `mNumConnectedServices`: how many services have clients.
+    fn connected_services(&self) -> usize {
+        self.services.values().filter(|e| e.has_clients).count()
     }
 }
 
@@ -240,10 +238,9 @@ impl Shared {
                 log::debug!("{name}: onClients({has_clients}) matched what we already believed");
             }
             entry.has_clients = has_clients;
-            inner.update_cache_client_count();
             log::info!(
                 "Process has {} (of {} available) client(s) in use after notification {name} has clients: {has_clients}",
-                inner.num_connected_services,
+                inner.connected_services(),
                 inner.services.len(),
             );
         }
@@ -263,7 +260,7 @@ impl Shared {
         // Fire on change only (`mPreviousHasClients`), outside `inner`; `ops` stays held (rustdoc).
         let to_fire = {
             let mut inner = self.lock();
-            let has_clients = inner.num_connected_services != 0;
+            let has_clients = inner.connected_services() != 0;
             match &inner.active_services_callback {
                 Some(cb) if inner.previous_has_clients != Some(has_clients) => {
                     let cb = cb.clone();
@@ -280,7 +277,7 @@ impl Shared {
         };
 
         // Advisory re-read: the service manager refuses an unregister while clients hold it.
-        if !handled && self.lock().num_connected_services == 0 {
+        if !handled && self.lock().connected_services() == 0 {
             self.try_shutdown();
         }
     }
@@ -314,15 +311,7 @@ impl Shared {
             return false;
         }
 
-        let candidates: Vec<(String, SIBinder)> = {
-            let inner = self.lock();
-            inner
-                .services
-                .iter()
-                .filter(|(_, e)| e.registered)
-                .map(|(name, e)| (name.clone(), e.binder.clone()))
-                .collect()
-        };
+        let candidates = self.with_registered(true);
 
         // An empty registrar must not report "every service is down, safe to exit".
         if candidates.is_empty() {
@@ -331,11 +320,7 @@ impl Shared {
 
         for (name, binder) in candidates {
             match self.registry.try_unregister_service(&name, &binder) {
-                Ok(()) => {
-                    if let Some(entry) = self.lock().services.get_mut(&name) {
-                        entry.registered = false;
-                    }
-                }
+                Ok(()) => self.set_registered(&name, false),
                 Err(e) => {
                     log::info!("Failed to unregister service {name} ({e:?})");
                     return false;
@@ -343,6 +328,24 @@ impl Shared {
             }
         }
         true
+    }
+
+    /// The name and binder of each service whose `registered` is `registered`, in name order.
+    fn with_registered(&self, registered: bool) -> Vec<(String, SIBinder)> {
+        let inner = self.lock();
+        inner
+            .services
+            .iter()
+            .filter(|(_, e)| e.registered == registered)
+            .map(|(name, e)| (name.clone(), e.binder.clone()))
+            .collect()
+    }
+
+    /// Records the answer of a service-manager round trip, if `name` is still tracked.
+    fn set_registered(&self, name: &str, registered: bool) {
+        if let Some(entry) = self.lock().services.get_mut(name) {
+            entry.registered = registered;
+        }
     }
 
     /// Undoes the entry of a `register_service` that published it and then failed.
@@ -362,29 +365,14 @@ impl Shared {
             }
             None => inner.services.remove(name),
         };
-        inner.update_cache_client_count();
     }
 
     /// AOSP `reRegisterLocked`; keeps `has_clients`: a failed unregister changes no SM client view.
     fn re_register(&self) {
-        let pending: Vec<(String, SIBinder)> = {
-            let inner = self.lock();
-            inner
-                .services
-                .iter()
-                .filter(|(_, e)| !e.registered)
-                .map(|(name, e)| (name.clone(), e.binder.clone()))
-                .collect()
-        };
-
-        for (name, binder) in pending {
+        for (name, binder) in self.with_registered(false) {
             // `addService` only: the callback is registered once per name.
             match self.registry.add_lazy_service(&name, &binder) {
-                Ok(()) => {
-                    if let Some(entry) = self.lock().services.get_mut(&name) {
-                        entry.registered = true;
-                    }
-                }
+                Ok(()) => self.set_registered(&name, true),
                 // AOSP aborts; `registered` stays false so a later `re_register` retries.
                 Err(e) => log::error!("Bad state: could not re-register {name} ({e:?})"),
             }
@@ -439,7 +427,6 @@ impl LazyServiceRegistrar {
                 ops: Mutex::new(()),
                 inner: Mutex::new(Inner {
                     services: BTreeMap::new(),
-                    num_connected_services: 0,
                     previous_has_clients: None,
                     active_services_callback: None,
                     callback: None,
@@ -512,16 +499,14 @@ impl LazyServiceRegistrar {
         let previous = {
             let mut inner = self.shared.lock();
             let has_clients = inner.services.get(name).is_some_and(|e| e.has_clients);
-            let previous = inner.services.insert(
+            inner.services.insert(
                 name.to_string(),
                 RegisteredService {
                     binder: binder.clone(),
                     has_clients,
                     registered: true,
                 },
-            );
-            inner.update_cache_client_count();
-            previous
+            )
         };
         // Keyed on the *name*: the service manager keys client callbacks on the name alone.
         let tracked = previous.is_some();
@@ -675,7 +660,7 @@ impl std::fmt::Debug for LazyServiceRegistrar {
         match inner {
             Some(inner) => d
                 .field("services", &inner.services.len())
-                .field("connected_services", &inner.num_connected_services),
+                .field("connected_services", &inner.connected_services()),
             None => d.field("state", &"<locked>"),
         };
         d.finish_non_exhaustive()

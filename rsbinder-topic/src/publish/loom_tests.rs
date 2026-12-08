@@ -515,8 +515,8 @@ const STEPS: [(&str, &str, &[&str]); 7] = [
             "match self.state.try_lock() {",
             "Err(TryLockError::WouldBlock) => return,",
             "let mut state = self.held(state);",
-            "if self.prune_owed.swap(false, Ordering::AcqRel) { state.links.prune() }",
-            "self.unlock(state, gone);",
+            "if self.prune_owed.swap(false, Ordering::AcqRel) { state.prune(); }",
+            "drop(state);",
         ],
     ),
     (
@@ -534,9 +534,9 @@ const STEPS: [(&str, &str, &[&str]); 7] = [
         &[
             "let counted = *self.changes.lock()",
             "let mut state = self.lock();",
-            "let gone = state.links.prune();",
-            "let done = timed_out || now.generation != seen || !gone.is_empty();",
-            "self.unlock(state, gone);",
+            "let ended = state.prune();",
+            "let done = timed_out || now.generation != seen || ended;",
+            "drop(state);",
             "if done { return now; }",
             "let changes = self.changes.lock()",
             "if *changes != counted { continue; }",

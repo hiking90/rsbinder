@@ -85,22 +85,8 @@ pub enum ExceptionCode {
 
 impl Display for ExceptionCode {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            ExceptionCode::None => write!(f, "None"),
-            ExceptionCode::Security => write!(f, "Security"),
-            ExceptionCode::BadParcelable => write!(f, "BadParcelable"),
-            ExceptionCode::IllegalArgument => write!(f, "IllegalArgument"),
-            ExceptionCode::NullPointer => write!(f, "NullPointer"),
-            ExceptionCode::IllegalState => write!(f, "IllegalState"),
-            ExceptionCode::NetworkMainThread => write!(f, "NetworkMainThread"),
-            ExceptionCode::UnsupportedOperation => write!(f, "UnsupportedOperation"),
-            ExceptionCode::ServiceSpecific => write!(f, "ServiceSpecific"),
-            ExceptionCode::Parcelable => write!(f, "Parcelable"),
-            ExceptionCode::HasNotedAppOpsReplyHeader => write!(f, "HasNotedAppOpsReplyHeader"),
-            ExceptionCode::HasReplyHeader => write!(f, "HasReplyHeader"),
-            ExceptionCode::TransactionFailed => write!(f, "TransactionFailed"),
-            ExceptionCode::JustError => write!(f, "JustError"),
-        }
+        // The derived `Debug` prints the variant name; `write!` drops the caller's `{:#}`.
+        write!(f, "{self:?}")
     }
 }
 
@@ -530,37 +516,39 @@ impl Serialize for Status {
 }
 
 fn read_check_header_size(parcel: &mut Parcel) -> error::Result<()> {
-    // Skip over the blob of Parcelable data
+    skip_sized_header(parcel, "header_size", true)
+}
+
+/// Skips a block whose leading i32 size counts itself; `seek_zero` seeks for a size of 0 too.
+fn skip_sized_header(parcel: &mut Parcel, name: &str, seek_zero: bool) -> error::Result<()> {
     let header_start = parcel.data_position();
-    // Get available size before reading more
+    // Taken before the size read, so it includes it, like AOSP's `header_avail`/`remote_avail`.
     let header_avail = parcel.data_avail();
 
     let header_size = parcel.read::<i32>()?;
 
-    // Check for negative values first
     if header_size < 0 {
-        log::error!("0x534e4554:132650049 Negative header_size({header_size}).");
+        log::error!("0x534e4554:132650049 Negative {name}({header_size}).");
         return Err(StatusCode::Unknown);
     }
 
-    // Safe conversion after negativity check
     let header_size_usize = header_size as usize;
 
-    // Check against available data
     if header_size_usize > header_avail {
         log::error!(
-            "0x534e4554:132650049 Invalid header_size({header_size}) exceeds available({header_avail})."
+            "0x534e4554:132650049 Invalid {name}({header_size}) exceeds available({header_avail})."
         );
         return Err(StatusCode::Unknown);
     }
 
-    // Prevent integer overflow in position calculation
-    let new_position = header_start.checked_add(header_size_usize).ok_or_else(|| {
-        log::error!("0x534e4554:132650049 Position overflow with header_size({header_size})");
-        StatusCode::Unknown
-    })?;
+    if header_size_usize != 0 || seek_zero {
+        let new_position = header_start.checked_add(header_size_usize).ok_or_else(|| {
+            log::error!("0x534e4554:132650049 Position overflow with {name}({header_size})");
+            StatusCode::Unknown
+        })?;
 
-    parcel.set_data_position(new_position);
+        parcel.set_data_position(new_position);
+    }
     Ok(())
 }
 
@@ -590,41 +578,8 @@ impl Deserialize for Status {
                 Some(parcel.read::<String>()?)
             };
 
-            // The trace header size includes its own i32 (AOSP): skip to `header_start + size`.
-            let header_start = parcel.data_position();
-            let header_avail = parcel.data_avail();
-            let remote_stack_trace_header_size = parcel.read::<i32>()?;
-
-            // Check for negative values first
-            if remote_stack_trace_header_size < 0 {
-                log::error!(
-                    "0x534e4554:132650049 Negative remote_stack_trace_header_size({remote_stack_trace_header_size})."
-                );
-                return Err(StatusCode::Unknown);
-            }
-
-            // Safe conversion after negativity check
-            let trace_size_usize = remote_stack_trace_header_size as usize;
-
-            // `header_avail` predates the size read, so it includes it, like AOSP's `remote_avail`.
-            if trace_size_usize > header_avail {
-                log::error!(
-                    "0x534e4554:132650049 Invalid remote_stack_trace_header_size({remote_stack_trace_header_size}) exceeds available({header_avail})."
-                );
-                return Err(StatusCode::Unknown);
-            }
-
-            if trace_size_usize != 0 {
-                // Prevent integer overflow in position calculation
-                let new_position = header_start.checked_add(trace_size_usize).ok_or_else(|| {
-                    log::error!(
-                        "0x534e4554:132650049 Position overflow with remote_stack_trace_header_size({remote_stack_trace_header_size})"
-                    );
-                    StatusCode::Unknown
-                })?;
-
-                parcel.set_data_position(new_position);
-            }
+            // AOSP leaves the cursor after the size word when the trace header size is 0.
+            skip_sized_header(parcel, "remote_stack_trace_header_size", false)?;
 
             let code = if exception == ExceptionCode::ServiceSpecific {
                 let code = parcel.read::<i32>()?;

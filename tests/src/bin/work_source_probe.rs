@@ -107,13 +107,7 @@ fn forward(binder: &SIBinder, set: i32) -> Result<(i32, i32)> {
 
 fn serve(name: &str, next: Option<String>) -> Result<()> {
     let probe = Binder::new(Probe { next });
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&probe))?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    tests::harness::serve_kernel(name, Interface::as_binder(&probe))
 }
 
 fn check(front: &str) -> Result<bool> {

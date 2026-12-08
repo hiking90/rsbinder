@@ -62,7 +62,7 @@
 //! # The `DRIVING` marker
 //!
 //! A thread-local stack of the `(session, slot)` pairs this thread drives (outermost
-//! `client_transact` / `serve_once_on_slot`). It lets a same-thread nested call re-enter the
+//! `client_transact` / `serve_frame_on_slot`). It lets a same-thread nested call re-enter the
 //! slot the inbound transaction arrived on, instead of deadlocking on its `exclusive_tid` or
 //! routing the callback over another slot, which would break AOSP's
 //! `exclusiveIncoming->allowNested` ordering. It is a recursion marker holding no node, address
@@ -794,7 +794,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{AccessError, LocalKey};
 use std::time::{Duration, Instant};
 
-use super::deadline::PhaseDeadline;
+use super::deadline::{AtomicDeadline, PhaseDeadline};
 use super::end::{EndReason, EndedBy, ServeStep, SessionEnd};
 use super::fd_mode::FileDescriptorTransportMode;
 use super::lifecycle::SessionLifecycle;
@@ -2132,6 +2132,31 @@ impl ConnState {
     fn has_outgoing(&self) -> bool {
         self.slots.iter().any(|s| s.role == SlotRole::Outgoing)
     }
+
+    fn slot(&self, id: u64) -> Option<&ConnSlot> {
+        self.slots.iter().find(|s| s.id == id)
+    }
+
+    fn slot_mut(&mut self, id: u64) -> Option<&mut ConnSlot> {
+        self.slots.iter_mut().find(|s| s.id == id)
+    }
+
+    fn count_role(&self, role: SlotRole) -> usize {
+        self.slots.iter().filter(|s| s.role == role).count()
+    }
+
+    /// Push a slot under the next id, which it returns.
+    fn push_slot(
+        &mut self,
+        transport: Arc<dyn RpcTransport>,
+        role: SlotRole,
+        exclusive_tid: Option<Tid>,
+    ) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.slots.push(transport, id, role, exclusive_tid);
+        id
+    }
 }
 
 use slot_pool::{ConnSlot, ConnState};
@@ -2227,9 +2252,9 @@ impl Drop for ConnGuard<'_> {
         stack_remove_last(&DRIVING, |&k| k == key);
         let (held, last_awaited) = {
             // `notify_all`: `notify_one` may wake only a waiter pinned to another slot.
-            let mut st = self.inner.conn_state.lock().expect("conn_state poisoned");
+            let mut st = self.inner.pool();
             let mut held = std::collections::HashMap::new();
-            if let Some(s) = st.slots.iter_mut().find(|s| s.id == self.slot_id) {
+            if let Some(s) = st.slot_mut(self.slot_id) {
                 s.exclusive_tid = None;
                 // With the release: the next holder's own hold is its own. Module doc step 1.
                 if s.role == SlotRole::Outgoing && !s.serving {
@@ -2265,7 +2290,7 @@ impl SlotClaim<'_> {
     /// Out of the pool while still claimed, then shut down: no other thread could have picked it.
     fn retire(self) {
         {
-            let mut st = self.inner.conn_state.lock().expect("conn_state poisoned");
+            let mut st = self.inner.pool();
             st.slots.unpush_retired(self.slot_id);
         }
         // Unpooled, so no later arm reaches it; the lock waits out an arm already running.
@@ -2283,13 +2308,7 @@ impl SlotClaim<'_> {
 
 impl Drop for SlotClaim<'_> {
     fn drop(&mut self) {
-        {
-            let mut st = self.inner.conn_state.lock().expect("conn_state poisoned");
-            if let Some(s) = st.slots.iter_mut().find(|s| s.id == self.slot_id) {
-                s.exclusive_tid = None;
-            }
-        }
-        self.inner.slot_cv.notify_all();
+        self.inner.release_claim(self.slot_id);
     }
 }
 
@@ -2304,8 +2323,8 @@ impl<'a> AllowNestedGuard<'a> {
     /// Arm on this thread's `DRIVING` slot; `None` only if the session ended mid-dispatch.
     fn arm(inner: &'a RpcSessionInner, allow: bool) -> Option<Self> {
         let slot_id = inner.driving_slot().ok().flatten()?;
-        let mut st = inner.conn_state.lock().expect("conn_state poisoned");
-        let slot = st.slots.iter_mut().find(|s| s.id == slot_id)?;
+        let mut st = inner.pool();
+        let slot = st.slot_mut(slot_id)?;
         let prev = std::mem::replace(&mut slot.allow_nested, allow);
         slot.peer_called |= allow;
         Some(Self {
@@ -2318,8 +2337,8 @@ impl<'a> AllowNestedGuard<'a> {
 
 impl Drop for AllowNestedGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.inner.conn_state.lock().expect("conn_state poisoned");
-        if let Some(s) = st.slots.iter_mut().find(|s| s.id == self.slot_id) {
+        let mut st = self.inner.pool();
+        if let Some(s) = st.slot_mut(self.slot_id) {
             s.allow_nested = self.prev;
         }
     }
@@ -2350,7 +2369,7 @@ pub(crate) struct SessionActivity(Arc<SharedSession>);
 impl SessionActivity {
     /// One lock-free load where no idle timeout is set (every client session, most servers).
     pub(crate) fn bump(&self) {
-        if self.0.serve_read_deadline.load(Ordering::Relaxed) != 0 {
+        if self.0.serve_read_deadline.load().is_some() {
             self.0.io_gen.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2378,9 +2397,9 @@ pub(crate) struct SharedSession {
     /// `min(local, remote)` after the client handshake (0 until done).
     negotiated: AtomicU32,
     /// `set_timeout`: reply, slot and send waits, and the liveness check (module doc "Liveness").
-    timeout: Mutex<Option<Duration>>,
-    /// Server `set_idle_timeout` in ns (0: none): serve slots' read baseline, every send bound.
-    serve_read_deadline: AtomicU64,
+    timeout: AtomicDeadline,
+    /// Server `set_idle_timeout`: serve slots' read baseline, every send bound.
+    serve_read_deadline: AtomicDeadline,
     /// Negotiated FD-over-RPC mode as its AOSP wire value (`fd_mode()`); `None` refuses every fd.
     fd_mode: AtomicU8,
     /// Server role: whether `GET_FD_MODE` advertises `Unix` fd support (default false).
@@ -2423,7 +2442,19 @@ pub(crate) struct SharedSession {
     fail_spawn: AtomicBool,
 }
 
+/// The connection header's byte for `mode`.
+fn fd_mode_wire(mode: FileDescriptorTransportMode) -> u8 {
+    match mode {
+        FileDescriptorTransportMode::None => FD_MODE_NONE,
+        FileDescriptorTransportMode::Unix => FD_MODE_UNIX,
+    }
+}
+
 impl SharedSession {
+    fn rpc_state(&self) -> std::sync::MutexGuard<'_, RpcState> {
+        self.state.lock().expect("rpc state poisoned")
+    }
+
     /// The negotiated fd mode; read by every send and receive, so an atomic, not a lock.
     fn fd_mode(&self) -> FileDescriptorTransportMode {
         match self.fd_mode.load(Ordering::Acquire) {
@@ -2433,20 +2464,13 @@ impl SharedSession {
     }
 
     fn set_fd_mode(&self, mode: FileDescriptorTransportMode) {
-        let bits = match mode {
-            FileDescriptorTransportMode::None => FD_MODE_NONE,
-            FileDescriptorTransportMode::Unix => FD_MODE_UNIX,
-        };
-        self.fd_mode.store(bits, Ordering::Release);
+        self.fd_mode.store(fd_mode_wire(mode), Ordering::Release);
     }
 
     /// Live local nodes; the `timesSent` books net to 0 once every proxy drops (leak check).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn local_node_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("rpc state poisoned")
-            .local_node_count()
+        self.rpc_state().local_node_count()
     }
 
     /// Live connection count (0 once `Dying`): a test's witness that a worker reaped a drop.
@@ -2466,10 +2490,7 @@ impl SharedSession {
 
     /// Server `set_idle_timeout`; a lock-free load, so a session without one pays nothing.
     fn serve_read_deadline(&self) -> Option<Duration> {
-        match self.serve_read_deadline.load(Ordering::Relaxed) {
-            0 => None,
-            ns => Some(Duration::from_nanos(ns)),
-        }
+        self.serve_read_deadline.load()
     }
 
     /// `Builder::spawn` for a serve thread or a watcher; `fail_spawn` fails the next one, in tests.
@@ -2565,9 +2586,14 @@ impl RpcParcelOps for SessionParcelOps {
 }
 
 impl RpcSessionInner {
+    /// The slot pool, locked.
+    fn pool(&self) -> std::sync::MutexGuard<'_, ConnState> {
+        self.conn_state.lock().expect("conn_state poisoned")
+    }
+
     /// The session's reply deadline as `set_timeout` left it (`None` = unbounded).
     pub(crate) fn timeout(&self) -> Option<Duration> {
-        *self.shared.timeout.lock().expect("timeout poisoned")
+        self.shared.timeout.load()
     }
 
     /// AOSP `ExclusiveConnection::find` for a twoway; order in module doc "Connection selection".
@@ -2591,8 +2617,8 @@ impl RpcSessionInner {
         };
         if let Some(slot_id) = pinned {
             let reusable = {
-                let st = self.conn_state.lock().expect("conn_state poisoned");
-                match st.slots.iter().find(|s| s.id == slot_id) {
+                let st = self.pool();
+                match st.slot(slot_id) {
                     // The session ended since the `DRIVING` push: typed error, no panic.
                     None => return Err(StatusCode::DeadObject),
                     Some(s)
@@ -2614,7 +2640,7 @@ impl RpcSessionInner {
                 });
             }
         }
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         loop {
             // Torn-down/drained recheck: a re-`wait` on a dead pool would park forever.
             if self.shared.lifecycle.is_torn_down() || st.slots.is_empty() {
@@ -2632,7 +2658,7 @@ impl RpcSessionInner {
                 return Ok(self.claim_slot(&mut st.slots[idx], tid));
             }
             // (3b) No `Outgoing` slot, and only a peer attach creates one: AOSP `WOULD_BLOCK`.
-            if !st.slots.iter().any(|s| s.role == SlotRole::Outgoing) {
+            if !st.has_outgoing() {
                 // A client's founding slot is `Outgoing` and leaves the pool only with the session.
                 if self.profile.wire_version().is_none() {
                     // r34 has no attach mechanism, so no incoming-connection advice applies.
@@ -2672,7 +2698,7 @@ impl RpcSessionInner {
                 return Err(StatusCode::WouldBlock);
             }
             // (4) Pool exhausted: wait under the session deadline; only the peer frees serve slots.
-            let deadline = *self.shared.timeout.lock().expect("timeout poisoned");
+            let deadline = self.timeout();
             // Absolute: unrelated `slot_cv` wakes would re-arm a per-wake deadline.
             let at = deadline.and_then(|d| {
                 // `None` inside: past what an `Instant` holds, so wait without a deadline.
@@ -2720,10 +2746,10 @@ impl RpcSessionInner {
         let tid = current_tid();
         // A proxy dropped by a thread-local's destructor: no pin to write on, a free slot will do.
         let pinned = self.driving_slot().ok().flatten();
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         let mut pending_on = None;
         if let Some(slot_id) = pinned {
-            match st.slots.iter().find(|s| s.id == slot_id) {
+            match st.slot(slot_id) {
                 // Read by the peer: it serves an `Outgoing` slot, awaits a twoway's reply here.
                 Some(s) if s.role == SlotRole::Outgoing || s.allow_nested => {
                     return DecRoute::Pin(ConnGuard {
@@ -2758,7 +2784,7 @@ impl RpcSessionInner {
     /// Reaper `find_conn`: a claim with no guard, as its wait holds no reference to the session.
     fn find_conn_for_reaper(&self) -> Option<(u64, Arc<dyn RpcTransport>)> {
         let tid = current_tid();
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         loop {
             if self.shared.lifecycle.is_torn_down() || st.slots.is_empty() {
                 return None;
@@ -2769,7 +2795,7 @@ impl RpcSessionInner {
                 return Some((slot.id, Arc::clone(&slot.transport)));
             }
             // Only a peer attach adds an `Outgoing` slot; parking would hold the strong `Arc`.
-            if !st.slots.iter().any(|s| s.role == SlotRole::Outgoing) {
+            if !st.has_outgoing() {
                 return None;
             }
             st = self.slot_cv.wait(st).expect("slot_cv poisoned");
@@ -2779,11 +2805,11 @@ impl RpcSessionInner {
     /// `slot_id` claimed for a reaper job if free now: no job of the reaper's waits for its holder.
     fn claim_if_free(&self, slot_id: u64) -> Option<Arc<dyn RpcTransport>> {
         let tid = current_tid();
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         if self.shared.lifecycle.is_torn_down() {
             return None;
         }
-        let slot = st.slots.iter_mut().find(|s| s.id == slot_id)?;
+        let slot = st.slot_mut(slot_id)?;
         if slot.serving || slot.exclusive_tid.is_some() {
             return None;
         }
@@ -2791,11 +2817,11 @@ impl RpcSessionInner {
         Some(Arc::clone(&slot.transport))
     }
 
-    /// Give back a claim `find_conn_for_reaper` or `claim_if_free` made.
-    fn release_reaper_claim(&self, slot_id: u64) {
+    /// Give back a claim `find_conn_for_reaper`, `claim_if_free` or a `SlotClaim` made.
+    fn release_claim(&self, slot_id: u64) {
         {
-            let mut st = self.conn_state.lock().expect("conn_state poisoned");
-            if let Some(s) = st.slots.iter_mut().find(|s| s.id == slot_id) {
+            let mut st = self.pool();
+            if let Some(s) = st.slot_mut(slot_id) {
                 s.exclusive_tid = None;
             }
         }
@@ -2804,8 +2830,8 @@ impl RpcSessionInner {
 
     /// A serve loop starts or ends on `slot_id`.
     fn mark_slot_serving(&self, slot_id: u64, serving: bool) {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
-        if let Some(slot) = st.slots.iter_mut().find(|s| s.id == slot_id) {
+        let mut st = self.pool();
+        if let Some(slot) = st.slot_mut(slot_id) {
             slot.serving = serving;
         }
     }
@@ -2819,8 +2845,8 @@ impl RpcSessionInner {
         let reentrant = stack_any(&DRIVING, |&k| k == key).map_err(|_| refuse_without_driving())?;
         if reentrant {
             let transport = {
-                let st = self.conn_state.lock().expect("conn_state poisoned");
-                match st.slots.iter().find(|s| s.id == want_slot_id) {
+                let st = self.pool();
+                match st.slot(want_slot_id) {
                     Some(s) => Arc::clone(&s.transport),
                     // The session ended since the `DRIVING` push: typed error, no panic.
                     None => return Err(StatusCode::DeadObject),
@@ -2833,10 +2859,9 @@ impl RpcSessionInner {
                 reentrant: true,
             });
         }
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         loop {
-            let target = st.slots.iter_mut().find(|s| s.id == want_slot_id);
-            let Some(slot) = target else {
+            let Some(slot) = st.slot_mut(want_slot_id) else {
                 // The session ended (or the id is not this pool's): `SessionEnded` for a loop.
                 return Err(StatusCode::DeadObject);
             };
@@ -2853,14 +2878,7 @@ impl RpcSessionInner {
 
     /// Lift a slot's read deadline (best-effort): r34's admission deadline after the first frame.
     fn clear_slot_read_timeout(&self, slot_id: u64) {
-        let transport = {
-            let st = self.conn_state.lock().expect("conn_state poisoned");
-            st.slots
-                .iter()
-                .find(|s| s.id == slot_id)
-                .map(|s| Arc::clone(&s.transport))
-        };
-        if let Some(t) = transport {
+        if let Some(t) = self.slot_transport(slot_id) {
             if let Err(e) = t.set_read_timeout(None) {
                 log::debug!("RPC: failed to clear first-frame read deadline: {e:?}");
             }
@@ -2892,7 +2910,7 @@ impl RpcSessionInner {
 
     /// Every pooled slot's transport, copied out so the syscalls run unlocked.
     fn slot_transports(&self) -> Vec<Arc<dyn RpcTransport>> {
-        let st = self.conn_state.lock().expect("conn_state poisoned");
+        let st = self.pool();
         st.slots.iter().map(|s| Arc::clone(&s.transport)).collect()
     }
 
@@ -2904,7 +2922,7 @@ impl RpcSessionInner {
 
     /// `arm_liveness` with `SharedSession::liveness` already held.
     fn arm_liveness_locked(&self, transport: &dyn RpcTransport) {
-        let timeout = *self.shared.timeout.lock().expect("timeout poisoned");
+        let timeout = self.timeout();
         if let Err(e) = transport.set_write_timeout(self.send_deadline()) {
             log::warn!("RPC: failed to arm a connection's send deadline: {e:?}");
         }
@@ -2915,7 +2933,7 @@ impl RpcSessionInner {
 
     /// The send deadline: the smaller of `set_timeout` and the idle deadline ("Liveness").
     fn send_deadline(&self) -> Option<Duration> {
-        let timeout = *self.shared.timeout.lock().expect("timeout poisoned");
+        let timeout = self.timeout();
         match (timeout, self.shared.serve_read_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2935,10 +2953,19 @@ impl RpcSessionInner {
         self.parcel_ops.clone()
     }
 
+    /// Bind `p` to this session: its ops, fd mode and whether fd positions are recorded.
+    pub(crate) fn configure_parcel(&self, p: &mut Parcel) {
+        p.configure_rpc(
+            self.parcel_ops(),
+            self.fd_mode(),
+            self.records_fd_positions(),
+        );
+    }
+
     /// Push a slot; `live_conns` is the caller's; module doc "Slot pool" has the refusals.
     fn add_slot_inner(&self, transport: Box<dyn RpcTransport>, role: SlotRole) -> Result<u64> {
         let transport: Arc<dyn RpcTransport> = Arc::from(transport);
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         // Anti-resurrection gate: must share the push's critical section (module doc).
         if self.shared.lifecycle.is_torn_down() {
             return Err(StatusCode::DeadObject);
@@ -2946,10 +2973,8 @@ impl RpcSessionInner {
         if !st.admits(&*transport) {
             return Err(StatusCode::BadType);
         }
-        let id = st.next_slot_id;
-        st.next_slot_id += 1;
         let armed = Arc::clone(&transport);
-        st.slots.push(transport, id, role, None);
+        let id = st.push_slot(transport, role, None);
         if role == SlotRole::Outgoing {
             Self::watch_added_slot(&st, &*armed);
         }
@@ -2965,14 +2990,8 @@ impl RpcSessionInner {
         transport: Box<dyn RpcTransport>,
         cap: usize,
     ) -> Result<u64> {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
-        if st
-            .slots
-            .iter()
-            .filter(|s| s.role == SlotRole::Incoming)
-            .count()
-            >= cap
-        {
+        let mut st = self.pool();
+        if st.count_role(SlotRole::Incoming) >= cap {
             return Err(StatusCode::FailedTransaction);
         }
         // Before the bump, which a refusal would have to undo.
@@ -2983,10 +3002,8 @@ impl RpcSessionInner {
             return Err(StatusCode::DeadObject);
         }
         let transport: Arc<dyn RpcTransport> = Arc::from(transport);
-        let id = st.next_slot_id;
-        st.next_slot_id += 1;
         let armed = Arc::clone(&transport);
-        st.slots.push(transport, id, SlotRole::Incoming, None);
+        let id = st.push_slot(transport, SlotRole::Incoming, None);
         drop(st);
         // Its handshake bytes crossed outside the funnel: the join is activity (module doc "Idle").
         self.shared.io_gen.fetch_add(1, Ordering::Relaxed);
@@ -3028,29 +3045,20 @@ impl RpcSessionInner {
         cap: usize,
         claimed: bool,
     ) -> Result<(u64, Arc<dyn RpcTransport>)> {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         // Anti-resurrection gate: same critical section as the cap check (module doc).
         if self.shared.lifecycle.is_torn_down() {
             return Err(StatusCode::DeadObject);
         }
-        if st
-            .slots
-            .iter()
-            .filter(|s| s.role == SlotRole::Outgoing)
-            .count()
-            >= cap
-        {
+        if st.count_role(SlotRole::Outgoing) >= cap {
             return Err(StatusCode::FailedTransaction);
         }
         if !st.admits(&*transport) {
             return Err(StatusCode::BadType);
         }
         let transport: Arc<dyn RpcTransport> = Arc::from(transport);
-        let id = st.next_slot_id;
-        st.next_slot_id += 1;
         let armed = Arc::clone(&transport);
-        st.slots
-            .push(transport, id, SlotRole::Outgoing, claimed.then(current_tid));
+        let id = st.push_slot(transport, SlotRole::Outgoing, claimed.then(current_tid));
         self.wake_reaper_for_owed(st);
         self.arm_liveness(&*armed);
         self.slot_cv.notify_all();
@@ -3064,10 +3072,15 @@ impl RpcSessionInner {
         }
     }
 
+    /// Whether a send was refused with the stream untouched; module doc "Failed sends".
+    fn refused_before_any_byte(e: &RpcError) -> bool {
+        matches!(e, RpcError::FrameTooLarge { .. } | RpcError::Protocol(_))
+    }
+
     /// Whether a failed send ends the session, logged if the peer's close did not cause it.
     fn failed_send_ends_session(e: &RpcError) -> bool {
         // Refused before any byte: the stream is untouched and the session goes on.
-        if matches!(e, RpcError::FrameTooLarge { .. } | RpcError::Protocol(_)) {
+        if Self::refused_before_any_byte(e) {
             return false;
         }
         if !matches!(e, RpcError::EndOfStream) {
@@ -3128,7 +3141,7 @@ impl RpcSessionInner {
             self.shutdown_all_transports();
         }
         {
-            let mut st = self.conn_state.lock().expect("conn_state poisoned");
+            let mut st = self.pool();
             st.slots.clear_at_session_end();
             st.holder_wait.clear();
             // A `shutdown` that does nothing leaves it no signal: this closes its duplicates.
@@ -3139,7 +3152,7 @@ impl RpcSessionInner {
         self.shared.lifecycle.mark_dead();
         let root = self.shared.root.lock().expect("root poisoned").take();
         let locals = {
-            let mut st = self.shared.state.lock().expect("rpc state poisoned");
+            let mut st = self.shared.rpc_state();
             st.clear_remote_counts();
             st.clear_local()
         };
@@ -3171,14 +3184,17 @@ impl RpcSessionInner {
         // A frame on its way out is activity until its write returns, at any pace ("Idle").
         let _sending = OpenCall::enter(&self.shared);
         // AOSP wire: no length prefix; fds ride the first `sendmsg` (`RpcTransportRaw`).
-        if self.fd_mode() == FileDescriptorTransportMode::Unix {
-            let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
-            return write_aosp_message_with_fds(transport, frame, &borrowed, drain);
-        }
         // Not `RawTransportIo`: it folds a not-started send's `Timeout` into `Io`.
+        write_aosp_message_with_fds(transport, frame, &self.fds_to_send(fds), drain)
+    }
+
+    /// The fds a frame goes out with: its own in `Unix` mode, none in any other.
+    fn fds_to_send<'f>(&self, fds: &'f [OwnedFd]) -> Vec<std::os::fd::BorrowedFd<'f>> {
+        if self.fd_mode() == FileDescriptorTransportMode::Unix {
+            return fds.iter().map(|f| f.as_fd()).collect();
+        }
         debug_assert!(fds.is_empty(), "a non-Unix session must not carry fds");
-        let _ = fds; // release: `debug_assert!` is compiled out, so `fds` is otherwise unused
-        write_aosp_message_with_fds(transport, frame, &[], drain)
+        Vec::new()
     }
 
     /// [`send_msg`](Self::send_msg) with no wait for room; `None` for a transport without one.
@@ -3193,13 +3209,7 @@ impl RpcSessionInner {
             return Some(Err(RpcError::EndOfStream));
         }
         let _sending = OpenCall::enter(&self.shared);
-        let sent = if self.fd_mode() == FileDescriptorTransportMode::Unix {
-            let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
-            transport.__send_no_wait(frame, &borrowed)
-        } else {
-            debug_assert!(fds.is_empty(), "a non-Unix session must not carry fds");
-            transport.__send_no_wait(frame, &[])
-        };
+        let sent = transport.__send_no_wait(frame, &self.fds_to_send(fds));
         self.queue_carried(transport);
         sent
     }
@@ -3213,7 +3223,7 @@ impl RpcSessionInner {
 
     /// The slots the reaper finishes a frame on; a serve loop does that itself before it reads.
     fn slots_carrying(&self) -> Vec<u64> {
-        let st = self.conn_state.lock().expect("conn_state poisoned");
+        let st = self.pool();
         st.slots
             .iter()
             .filter(|s| s.role == SlotRole::Outgoing && !s.serving && s.transport.__carrying())
@@ -3255,7 +3265,7 @@ impl RpcSessionInner {
             })?;
         match self.profile.codec().decode_message(&frame)? {
             WireMessage::DecStrong(addr, amount) => {
-                let mut st = self.shared.state.lock().expect("rpc state poisoned");
+                let mut st = self.shared.rpc_state();
                 after.released.extend(st.dec_strong_local(&addr, amount));
                 let held = st.pay_proxy_sends(&addr, amount);
                 if held > 0 {
@@ -3325,26 +3335,7 @@ impl RpcSessionInner {
     /// Slots in this session's pool, attaches included; for `RpcServer::session_slot_count`.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn slot_count(&self) -> usize {
-        self.conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .len()
-    }
-
-    /// Readable callback connections, by this end's role; see module doc "Callback slots".
-    pub(crate) fn callback_conn_count(&self) -> usize {
-        let callback_role = match self.shared.space() {
-            AddressSpace::Initiator => SlotRole::Incoming,
-            AddressSpace::Acceptor => SlotRole::Outgoing,
-        };
-        self.conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .iter()
-            .filter(|s| s.role == callback_role)
-            .count()
+        self.pool().slots.len()
     }
 
     /// A handle that counts a stream ring's traffic toward this session's idle check.
@@ -3355,7 +3346,15 @@ impl RpcSessionInner {
     /// This session's `TransportCaps` now; `RpcSession::caps` states what each bit means here.
     pub(crate) fn caps(&self) -> crate::TransportCaps {
         use crate::TransportCaps as C;
-        let traits = self.conn_state.lock().expect("conn_state poisoned").traits;
+        // A callback connection is one this end reads; module doc "Callback slots".
+        let callback_role = match self.shared.space() {
+            AddressSpace::Initiator => SlotRole::Incoming,
+            AddressSpace::Acceptor => SlotRole::Outgoing,
+        };
+        let (traits, has_callback) = {
+            let st = self.pool();
+            (st.traits, st.slots.iter().any(|s| s.role == callback_role))
+        };
         let mut caps = C::NONE;
         // `Unix` fd mode is agreed regardless of transport kind; vsock/TLS cannot send fds.
         if self.fd_mode() == FileDescriptorTransportMode::Unix && traits.passes_fds {
@@ -3365,21 +3364,16 @@ impl RpcSessionInner {
             // A kernel-vouched uid, and the same kernel on both ends.
             caps |= C::TRUSTED_UID | C::SAME_HOST;
         }
-        if self.callback_conn_count() > 0 {
+        if has_callback {
             caps |= C::CALLBACKS;
         }
         caps
     }
 
-    /// The slot's role while pooled; `None` once un-pushed or cleared by the session's end.
-    fn slot_role(&self, slot_id: u64) -> Option<SlotRole> {
-        self.conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .iter()
-            .find(|s| s.id == slot_id)
-            .map(|s| s.role)
+    /// The slot's transport while pooled; `None` once un-pushed or cleared by the session's end.
+    fn slot_transport(&self, slot_id: u64) -> Option<Arc<dyn RpcTransport>> {
+        let st = self.pool();
+        st.slot(slot_id).map(|s| Arc::clone(&s.transport))
     }
 
     /// Read deadline `slot_id` returns to after a reply deadline: serve-driven slots only.
@@ -3387,9 +3381,7 @@ impl RpcSessionInner {
         // No idle value (every client session): no pool lock.
         let idle = self.shared.serve_read_deadline()?;
         let serve_driven = self
-            .conn_state
-            .lock()
-            .expect("conn_state poisoned")
+            .pool()
             .slots
             .iter()
             .any(|s| s.id == slot_id && s.role == SlotRole::Incoming);
@@ -3401,7 +3393,7 @@ impl RpcSessionInner {
         // No idle value (every client session): no pool lock and no stack scan.
         let idle = self.shared.serve_read_deadline()?;
         let sess_ptr = self as *const RpcSessionInner as usize;
-        let st = self.conn_state.lock().expect("conn_state poisoned");
+        let st = self.pool();
         // The scan runs no user code and enters no binder.
         let serving = stack_any(&DRIVING, |&(sp, sid)| {
             sp == sess_ptr
@@ -3426,7 +3418,7 @@ impl RpcSessionInner {
         if self.notices_connection_loss() {
             return;
         }
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         if self.shared.lifecycle.is_torn_down() {
             return;
         }
@@ -3455,7 +3447,7 @@ impl RpcSessionInner {
     /// One watcher per session, of every `Outgoing` slot; module doc "A peer's close".
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn start_watcher(&self) -> Result<()> {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         // Under the lock: the session's end takes the watcher here, and would not take a later one.
         if st.watcher.is_some() || self.shared.lifecycle.is_torn_down() {
             return Ok(());
@@ -3465,13 +3457,13 @@ impl RpcSessionInner {
             let Some(socket) = s.transport.peer_close_fd() else {
                 return Err(StatusCode::InvalidOperation);
             };
-            sockets.push(socket.try_clone_to_owned().map_err(StatusCode::from)?);
+            sockets.push(socket.try_clone_to_owned()?);
         }
         let tell = self.reaper_tx.clone();
         let signal = move || {
             let _ = tell.send(ReaperJob::PeerClosed);
         };
-        let (watch, body) = PeerWatch::new(sockets, signal).map_err(StatusCode::from)?;
+        let (watch, body) = PeerWatch::new(sockets, signal)?;
         // Under the lock, so a link that finds the watcher here knows its thread began.
         let builder = std::thread::Builder::new().name("rsbinder-rpc-watch".into());
         drop(self.shared.spawn_thread(builder, body).map_err(|e| {
@@ -3516,39 +3508,18 @@ impl RpcSessionInner {
     }
 
     fn incoming_slot_count(&self) -> usize {
-        self.conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .iter()
-            .filter(|s| s.role == SlotRole::Incoming)
-            .count()
+        self.pool().count_role(SlotRole::Incoming)
     }
 
     /// `RpcSession::peer_closed`: the transports copied out, then polled outside the lock.
     pub(crate) fn peer_closed(&self) -> bool {
-        let transports: Vec<Arc<dyn RpcTransport>> = self
-            .conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .iter()
-            .map(|s| Arc::clone(&s.transport))
-            .collect();
+        let transports = self.slot_transports();
         transports.iter().any(|t| t.peer_closed() == Some(true))
     }
 
     /// Shut every slot down so a `recv`-blocked thread sees `EndOfStream`; unlocked syscalls.
     fn shutdown_all_transports(&self) {
-        let transports: Vec<Arc<dyn RpcTransport>> = self
-            .conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .slots
-            .iter()
-            .map(|s| Arc::clone(&s.transport))
-            .collect();
-        for t in transports {
+        for t in self.slot_transports() {
             if let Err(e) = t.shutdown() {
                 log::warn!("RPC: shutting a connection's transport down failed: {e}");
             }
@@ -3623,11 +3594,7 @@ impl RpcSessionInner {
                     }
                     let addr = rp.address();
                     // AOSP `onBinderLeaving` on every wire: the release waits for the payment.
-                    self.shared
-                        .state
-                        .lock()
-                        .expect("rpc state poisoned")
-                        .on_proxy_leaving(addr);
+                    self.shared.rpc_state().on_proxy_leaving(addr);
                     // Recorded so an unsent parcel gives it back on drop (`cancel_leaving`).
                     parcel.rpc_record_leaving_addr(addr);
                     // Pinned past the send, as the frame names the address this proxy keeps open.
@@ -3645,7 +3612,7 @@ impl RpcSessionInner {
                     }
                     // Recorded so an unsent parcel gives the bump back on drop (`cancel_leaving`).
                     let addr = {
-                        let mut st = self.shared.state.lock().expect("rpc state poisoned");
+                        let mut st = self.shared.rpc_state();
                         // AOSP `mTerminated`; `clear_local` holds this lock, so no late insert.
                         if self.shared.lifecycle.is_torn_down() {
                             return Err(StatusCode::DeadObject);
@@ -3728,7 +3695,7 @@ impl RpcSessionInner {
     /// AOSP `lookupAddress`, for a binder that did not arrive with its parcel: nothing is owed.
     fn lookup_binder(&self, addr: RpcAddress) -> Result<SIBinder> {
         let found = {
-            let st = self.shared.state.lock().expect("rpc state poisoned");
+            let st = self.shared.rpc_state();
             st.lookup_local(&addr).or_else(|| st.lookup_remote(&addr))
         };
         found.ok_or_else(|| {
@@ -3743,7 +3710,7 @@ impl RpcSessionInner {
         let strong = self.self_weak().upgrade().ok_or(StatusCode::DeadObject)?;
         // Explicit block: the state guard drops before the `DEC_STRONG` send (no I/O under it).
         let (binder, owed) = {
-            let mut st = self.shared.state.lock().expect("rpc state poisoned");
+            let mut st = self.shared.rpc_state();
             if let Some(local) = st.lookup_local(&addr) {
                 // Coming home: the peer took a `timesSent` to send it, and nothing else pays it.
                 (local, true)
@@ -3774,14 +3741,10 @@ impl RpcSessionInner {
     ) -> (Parcel, Result<()>) {
         let mut p = Parcel::from_vec(data);
         // Without the profile a v1+ fd reads as the R34 `[present|idx]` shape.
-        p.configure_rpc(
-            self.parcel_ops(),
-            self.fd_mode(),
-            self.records_fd_positions(),
-        );
+        self.configure_parcel(&mut p);
         let received_fds = in_fds.len();
         p.rpc_set_in_fds(in_fds);
-        // After `configure_rpc` (RPC mode), so binder/FD reads validate positions.
+        // After `configure_parcel` (RPC mode), so binder/FD reads validate positions.
         p.rpc_set_object_positions(object_positions);
         p.rpc_mark_received();
         let entered = if self.profile.records_fd_positions() {
@@ -3842,7 +3805,7 @@ impl RpcSessionInner {
         let mut release: Vec<SIBinder> = Vec::new();
         let mut releases: Vec<(RpcAddress, u32)> = Vec::new();
         let result = {
-            let mut st = self.shared.state.lock().expect("rpc state poisoned");
+            let mut st = self.shared.rpc_state();
             let result = self.acquire_copied_locked(&mut st, &addrs, &mut took, &mut release);
             if result.is_err() {
                 for addr in took.leaving.drain(..) {
@@ -3949,7 +3912,7 @@ impl RpcSessionInner {
     fn apply_dec_strong(&self, addr: RpcAddress, amount: u32) {
         // Bound: a statement temporary would drop the ref (user `Drop`) under the guard.
         let (released, held) = {
-            let mut st = self.shared.state.lock().expect("rpc state poisoned");
+            let mut st = self.shared.rpc_state();
             (
                 st.dec_strong_local(&addr, amount),
                 st.pay_proxy_sends(&addr, amount),
@@ -3974,9 +3937,7 @@ impl RpcSessionInner {
     /// Undo a oneway attempt's `async_number` reservation; binder bumps belong to the parcel.
     fn cancel_oneway_number(&self, addr: RpcAddress, consumed: u64) -> bool {
         self.shared
-            .state
-            .lock()
-            .expect("rpc state poisoned")
+            .rpc_state()
             .cancel_send_async_number(addr, consumed)
     }
 
@@ -4010,7 +3971,7 @@ impl RpcSessionInner {
         let counts_target = !addr.is_zero() && self.profile.counts_transaction_targets();
         // AOSP `BinderNode::asyncNumber` (send side, per-remote-addr).
         let async_number = {
-            let mut st = self.shared.state.lock().expect("rpc state poisoned");
+            let mut st = self.shared.rpc_state();
             if counts_target {
                 st.on_proxy_leaving(addr);
             }
@@ -4035,7 +3996,7 @@ impl RpcSessionInner {
             let numbered = !oneway || self.cancel_oneway_number(addr, async_number);
             data.rpc_end_send(false);
             let held = if counts_target {
-                let mut st = self.shared.state.lock().expect("rpc state poisoned");
+                let mut st = self.shared.rpc_state();
                 st.pay_proxy_sends(&addr, 1)
             } else {
                 0
@@ -4133,7 +4094,7 @@ impl RpcSessionInner {
                         Ok(g) => g,
                         Err(e) => return fail(e.into()),
                     };
-                    let peer = transport.peer_identity();
+                    let peer = Arc::new(transport.peer_identity());
                     if let Err(e) = self.dispatch_transact(t, in_fds, peer) {
                         return fail(e);
                     }
@@ -4223,7 +4184,7 @@ impl RpcSessionInner {
         }
         // Before the stop: a loop whose slot the reaper has emptied reads its end from this.
         if let Err(end) = Self::held_write_end(e) {
-            let mut st = self.conn_state.lock().expect("conn_state poisoned");
+            let mut st = self.pool();
             st.no_wait_write_ends.entry(conn.slot_id).or_insert(end);
         }
         self.stop_for_the_reaper();
@@ -4235,7 +4196,7 @@ impl RpcSessionInner {
         if !self.shared.lifecycle.is_torn_down() {
             return None;
         }
-        let st = self.conn_state.lock().expect("conn_state poisoned");
+        let st = self.pool();
         st.no_wait_write_ends.get(&slot_id).copied()
     }
 
@@ -4255,9 +4216,8 @@ impl RpcSessionInner {
         if amount == 0 {
             return;
         }
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
-        let owed = st.reaper_owed.entry(addr).or_insert(0);
-        *owed = owed.saturating_add(amount);
+        let mut st = self.pool();
+        owe(&mut st.reaper_owed, addr, amount);
         self.wake_reaper_for_owed(st);
     }
 
@@ -4273,7 +4233,7 @@ impl RpcSessionInner {
 
     /// What the reaper is to write next, as a whole; `None` ends its `ReaperJob::Dec`.
     fn take_reaper_owed(&self) -> Option<std::collections::HashMap<RpcAddress, u32>> {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         // Each is why `find_conn_for_reaper` finds nothing: asking again would spin.
         if st.reaper_owed.is_empty() || !st.has_outgoing() || self.shared.lifecycle.is_torn_down() {
             st.reaper_dec_queued = false;
@@ -4287,7 +4247,7 @@ impl RpcSessionInner {
         if left == 0 {
             return;
         }
-        let st = self.conn_state.lock().expect("conn_state poisoned");
+        let st = self.pool();
         let past = st.reaper_owed.len() >= HELD_DEC_STRONG_LIMIT;
         drop(st);
         if past {
@@ -4335,8 +4295,8 @@ impl RpcSessionInner {
 
     /// The pin itself once it holds `HELD_DEC_STRONG_LIMIT` other addresses: AOSP's write there.
     fn held_past_limit(&self, slot_id: u64, addr: &RpcAddress) -> Option<ConnGuard<'_>> {
-        let st = self.conn_state.lock().expect("conn_state poisoned");
-        let s = st.slots.iter().find(|s| s.id == slot_id)?;
+        let st = self.pool();
+        let s = st.slot(slot_id)?;
         if s.pending_dec.len() < HELD_DEC_STRONG_LIMIT || s.pending_dec.contains_key(addr) {
             return None;
         }
@@ -4351,20 +4311,19 @@ impl RpcSessionInner {
 
     /// Add to `slot_id`'s held `DEC_STRONG`s, one entry per address; lost if the slot is gone.
     fn hold_dec_strong(&self, slot_id: u64, addr: RpcAddress, amount: u32) {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
-        let Some(slot) = st.slots.iter_mut().find(|s| s.id == slot_id) else {
+        let mut st = self.pool();
+        let Some(slot) = st.slot_mut(slot_id) else {
             return;
         };
         // Keyed: a peer-sized backlog would make a linear search quadratic under `conn_state`.
-        let owed = slot.pending_dec.entry(addr).or_insert(0);
-        *owed = owed.saturating_add(amount);
+        owe(&mut slot.pending_dec, addr, amount);
     }
 
     /// What a reader's failed write of a hold ends it with; `Ok` reads on ("Failed sends").
     fn held_write_end(e: RpcError) -> std::result::Result<(), HeldWriteEnd> {
         match e {
             RpcError::EndOfStream => Err(HeldWriteEnd::PeerClosed),
-            RpcError::FrameTooLarge { .. } | RpcError::Protocol(_) => Ok(()),
+            e if Self::refused_before_any_byte(&e) => Ok(()),
             e => Err(HeldWriteEnd::Failed(Self::send_error_status(e))),
         }
     }
@@ -4383,9 +4342,9 @@ impl RpcSessionInner {
             return Err(end);
         }
         let past: Vec<(RpcAddress, u32)> = {
-            let mut guard = self.conn_state.lock().expect("conn_state poisoned");
+            let mut guard = self.pool();
             let st = &mut *guard;
-            let Some(slot) = st.slots.iter_mut().find(|s| s.id == conn.slot_id) else {
+            let Some(slot) = st.slot_mut(conn.slot_id) else {
                 return Ok(());
             };
             let mut past = past_limit(&mut slot.pending_dec);
@@ -4476,7 +4435,7 @@ impl RpcSessionInner {
 
     /// What this `Outgoing` slot holds, emptied; an `Incoming` slot's waits for its next frame.
     fn take_held_for_serve_read(&self, slot_id: u64) -> std::collections::HashMap<RpcAddress, u32> {
-        let mut st = self.conn_state.lock().expect("conn_state poisoned");
+        let mut st = self.pool();
         let slot = st
             .slots
             .iter_mut()
@@ -4487,7 +4446,7 @@ impl RpcSessionInner {
 
     /// Before a serve loop's read: no reply need follow on this slot, so the reaper takes the hold.
     fn hand_held_to_reaper(&self, slot_id: u64) {
-        let mut guard = self.conn_state.lock().expect("conn_state poisoned");
+        let mut guard = self.pool();
         let st = &mut *guard;
         // A serve loop's `Outgoing` slot waits for the peer's frame: the hold is no later here.
         let writable = |s: &ConnSlot| s.role == SlotRole::Outgoing && !s.serving;
@@ -4508,8 +4467,7 @@ impl RpcSessionInner {
         }
         for addr in addrs {
             if let Some(amount) = slot.pending_dec.remove(&addr) {
-                let owed = st.reaper_owed.entry(addr).or_insert(0);
-                *owed = owed.saturating_add(amount);
+                owe(&mut st.reaper_owed, addr, amount);
             }
         }
         self.wake_reaper_for_owed(guard);
@@ -4517,9 +4475,9 @@ impl RpcSessionInner {
 
     /// The `DEC_STRONG`s to write before `slot_id`'s next frame, emptied: the peer reads them.
     fn take_held_dec_strongs(&self, slot_id: u64) -> std::collections::HashMap<RpcAddress, u32> {
-        let mut guard = self.conn_state.lock().expect("conn_state poisoned");
+        let mut guard = self.pool();
         let st = &mut *guard;
-        let Some(slot) = st.slots.iter_mut().find(|s| s.id == slot_id) else {
+        let Some(slot) = st.slot_mut(slot_id) else {
             return std::collections::HashMap::new();
         };
         let mut held = std::mem::take(&mut slot.pending_dec);
@@ -4527,8 +4485,7 @@ impl RpcSessionInner {
         // With an `Outgoing` slot they are the reaper's; without one this is their way out.
         if called && !st.has_outgoing() {
             for (addr, amount) in std::mem::take(&mut st.reaper_owed) {
-                let owed = held.entry(addr).or_insert(0);
-                *owed = owed.saturating_add(amount);
+                owe(&mut held, addr, amount);
             }
         }
         held
@@ -4536,12 +4493,7 @@ impl RpcSessionInner {
 
     /// Fire each cached proxy's `binder_died` (AOSP `sendObituaries`) unlocked; idempotent.
     pub(crate) fn send_session_obituaries(&self) {
-        let snapshot = self
-            .shared
-            .state
-            .lock()
-            .expect("rpc state poisoned")
-            .remote_proxy_snapshot();
+        let snapshot = self.shared.rpc_state().remote_proxy_snapshot();
         for arc in snapshot {
             let Some(proxy) = arc.as_any().downcast_ref::<RpcProxy>() else {
                 continue;
@@ -4565,6 +4517,11 @@ impl RpcSessionInner {
             .map_err(|e| match e {
                 ReplyNotSent::Refused(s) | ReplyNotSent::Failed(s) => s,
             })
+    }
+
+    /// A `REPLY` of `status` alone.
+    fn send_status(&self, status: StatusCode) -> Result<()> {
+        self.send_reply(status.into(), &[], &[], &[])
     }
 
     /// `send_reply`, telling a refusal before any byte (module doc "Failed sends") from a failure.
@@ -4592,7 +4549,7 @@ impl RpcSessionInner {
         for (addr, amount) in self.take_held_dec_strongs(conn.slot_id) {
             if let Err(e) = self.write_dec_strong(&conn, addr, amount) {
                 // Only a codec error leaves the session up; any other already ended it.
-                if !matches!(e, RpcError::FrameTooLarge { .. } | RpcError::Protocol(_)) {
+                if !Self::refused_before_any_byte(&e) {
                     return Err(ReplyNotSent::Failed(Self::send_error_status(e)));
                 }
             }
@@ -4600,9 +4557,10 @@ impl RpcSessionInner {
         // No drain, as AOSP's reply `rpcSend`: the peer is reading for this `REPLY`.
         if let Err(e) = self.send_msg(conn.transport(), &frame, fds, None) {
             self.end_after_failed_send(&e);
-            return Err(match e {
-                RpcError::FrameTooLarge { .. } | RpcError::Protocol(_) => ReplyNotSent::refused(e),
-                e => ReplyNotSent::Failed(Self::send_error_status(e)),
+            return Err(if Self::refused_before_any_byte(&e) {
+                ReplyNotSent::refused(e)
+            } else {
+                ReplyNotSent::Failed(Self::send_error_status(e))
             });
         }
         Ok(())
@@ -4641,7 +4599,7 @@ impl RpcSessionInner {
             .and_then(|()| reply.rpc_begin_send())
         {
             // AOSP `processTransactInternal`: a reply failing `validateParcel` goes out as status.
-            return self.send_reply(e.into(), &[], &[], &[]);
+            return self.send_status(e);
         }
         let r = self.write_reply(
             0,
@@ -4653,17 +4611,17 @@ impl RpcSessionInner {
         match r {
             Ok(()) => Ok(()),
             // Nothing reached the slot, so the caller gets the status and the loop serves on.
-            Err(ReplyNotSent::Refused(s)) => self.send_reply(s.into(), &[], &[], &[]),
+            Err(ReplyNotSent::Refused(s)) => self.send_status(s),
             Err(ReplyNotSent::Failed(s)) => Err(s),
         }
     }
 
-    /// Dispatch one inbound `TRANSACT` and reply: from `serve_once_on_slot` or a reply wait's nest.
+    /// Dispatch one inbound `TRANSACT` and reply: from `serve_frame_on_slot` or a reply wait's nest.
     fn dispatch_transact(
         &self,
         t: WireTransaction,
         in_fds: Vec<OwnedFd>,
-        peer: PeerIdentity,
+        peer: Arc<PeerIdentity>,
     ) -> Result<()> {
         // Past `Live` a frame read here does not run: its target may be cleared ("Session end").
         if self.shared.lifecycle.is_torn_down() {
@@ -4677,7 +4635,6 @@ impl RpcSessionInner {
             return self.serve_special(t, oneway);
         }
         // One `Arc` (Plan 2-16): each oneway drain entry installs it with a refcount bump.
-        let peer = Arc::new(peer);
         if oneway {
             self.dispatch_oneway_ordered(t, in_fds, peer)
         } else {
@@ -4699,9 +4656,7 @@ impl RpcSessionInner {
         let mut owed: u32 = 0;
         let decision = self
             .shared
-            .state
-            .lock()
-            .expect("rpc state poisoned")
+            .rpc_state()
             .dispatch_async_or_enqueue(addr, wire_async, t, in_fds);
         let mut next = match decision {
             super::state::AsyncDecision::Dispatch(t, fds) => {
@@ -4751,7 +4706,7 @@ impl RpcSessionInner {
                 break;
             }
             let advance = {
-                let mut state = self.shared.state.lock().expect("rpc state poisoned");
+                let mut state = self.shared.rpc_state();
                 state.advance_and_pop_async(addr)
             };
             owed = owed.saturating_add(advance.purged);
@@ -4775,12 +4730,7 @@ impl RpcSessionInner {
         oneway: bool,
         peer: Arc<PeerIdentity>,
     ) -> Result<()> {
-        let target = self
-            .shared
-            .state
-            .lock()
-            .expect("rpc state poisoned")
-            .lookup_local(&t.address);
+        let target = self.shared.rpc_state().lookup_local(&t.address);
         let Some(target) = target else {
             if oneway {
                 // Seen only if `dec_strong_local` ran between the asyncTodo gate and now.
@@ -4789,7 +4739,7 @@ impl RpcSessionInner {
                     t.address
                 );
             } else {
-                self.send_reply(StatusCode::DeadObject.into(), &[], &[], &[])?;
+                self.send_status(StatusCode::DeadObject)?;
             }
             return Ok(());
         };
@@ -4834,7 +4784,7 @@ impl RpcSessionInner {
                 return Ok(());
             }
             pay_target();
-            return self.send_reply(StatusCode::BadValue.into(), &[], &[], &[]);
+            return self.send_status(StatusCode::BadValue);
         }
         // A oneway reply is never sent: no buffer unless the handler writes into it.
         let mut reply = if oneway {
@@ -4842,11 +4792,7 @@ impl RpcSessionInner {
         } else {
             Parcel::new()
         };
-        reply.configure_rpc(
-            self.parcel_ops(),
-            self.fd_mode(),
-            self.records_fd_positions(),
-        );
+        self.configure_parcel(&mut reply);
 
         // Before the guard: `caps()` locks the pool, which no one may hold across the callback.
         let caps = self.caps();
@@ -4901,12 +4847,20 @@ impl RpcSessionInner {
         match result {
             Ok(()) => self.send_reply_parcel(&reply),
             // `reply` then drops unsent and gives its bumps back; a panic's was already dropped.
-            Err(e) => self.send_reply(crate::binder::handler_reply_status(e).into(), &[], &[], &[]),
+            Err(e) => self.send_status(crate::binder::handler_reply_status(e)),
         }
     }
 
-    /// Serve one frame on the pinned slot.
+    /// [`serve_frame_on_slot`](Self::serve_frame_on_slot) for a test that serves one frame.
+    #[cfg(test)]
     fn serve_once_on_slot(&self, slot_id: u64) -> ServeStep {
+        let peer = self.slot_transport(slot_id).map(|t| t.peer_identity());
+        let peer = Arc::new(peer.unwrap_or(PeerIdentity::Anonymous));
+        self.serve_frame_on_slot(slot_id, &peer)
+    }
+
+    /// Serve one frame on the pinned slot, whose transport's peer is `peer`.
+    fn serve_frame_on_slot(&self, slot_id: u64, peer: &Arc<PeerIdentity>) -> ServeStep {
         // Only the death sequence empties the pool of a served slot: module doc "Session end".
         let Ok(conn) = self.find_conn_pinned(slot_id) else {
             return ServeStep::Ended(match self.no_wait_write_end(slot_id) {
@@ -4957,8 +4911,7 @@ impl RpcSessionInner {
         let step = match msg {
             WireMessage::Transact(t) => {
                 // Plan 2-16 Phase B: the dispatch stamps the calling uid/pid from this.
-                let peer = transport.peer_identity();
-                match self.dispatch_transact(t, in_fds, peer) {
+                match self.dispatch_transact(t, in_fds, Arc::clone(peer)) {
                     Ok(()) => ServeStep::Continue,
                     Err(e) => ServeStep::Ended(EndReason::Dispatch(e)),
                 }
@@ -5013,8 +4966,7 @@ impl RpcSessionInner {
                     // android-12 `writeInt32(id)`, an id only an `RpcServer` mints.
                     let id = self.shared.r34_session_id.load(Ordering::SeqCst);
                     if id == RPC_SESSION_ID_NEW {
-                        let status = StatusCode::UnknownTransaction.into();
-                        return self.send_reply(status, &[], &[], &[]);
+                        return self.send_status(StatusCode::UnknownTransaction);
                     }
                     reply.write(&id)?;
                 }
@@ -5022,7 +4974,7 @@ impl RpcSessionInner {
             }
             // android-13+ fixes the mode in the header (AOSP); a flip races other slots' reads.
             Some(SpecialTransaction::GetFdMode) if self.profile.wire_version().is_some() => {
-                self.send_reply(StatusCode::UnknownTransaction.into(), &[], &[], &[])
+                self.send_status(StatusCode::UnknownTransaction)
             }
             Some(SpecialTransaction::GetFdMode) => {
                 // `Unix` is never renegotiated: a flip to `None` drops in-flight fds, desyncs R34.
@@ -5059,7 +5011,7 @@ impl RpcSessionInner {
                 self.shared.set_fd_mode(agreed);
                 Ok(())
             }
-            None => self.send_reply(StatusCode::UnknownTransaction.into(), &[], &[], &[]),
+            None => self.send_status(StatusCode::UnknownTransaction),
         }
     }
 }
@@ -5220,8 +5172,8 @@ impl RpcSession {
             root: Mutex::new(None),
             max_threads: AtomicU32::new(1),
             negotiated: AtomicU32::new(0),
-            timeout: Mutex::new(None),
-            serve_read_deadline: AtomicU64::new(0),
+            timeout: AtomicDeadline::default(),
+            serve_read_deadline: AtomicDeadline::default(),
             fd_mode: AtomicU8::new(FD_MODE_NONE),
             fd_unix_supported: AtomicBool::new(false),
             discard_peer_fds: AtomicBool::new(false),
@@ -5455,15 +5407,10 @@ impl RpcSession {
         handshake_timeout: Option<Duration>,
     ) -> Result<RpcSession> {
         let want_unix = fd_mode == FileDescriptorTransportMode::Unix;
-        let hdr_fd_mode = if want_unix {
-            FD_MODE_UNIX
-        } else {
-            FD_MODE_NONE
-        };
+        let hdr_fd_mode = fd_mode_wire(fd_mode);
         let codec = {
             // Scoped: the deadline is cleared before `transport` moves into the session.
-            let mut hs = HandshakeDeadline::arm(transport.as_ref(), handshake_timeout)
-                .map_err(StatusCode::from)?;
+            let mut hs = HandshakeDeadline::arm(transport.as_ref(), handshake_timeout)?;
             let mut io = RawTransportIo(transport.as_ref());
             // An empty id requests a new session.
             let codec = client_connect_with_id(&mut io, max_version, false, hdr_fd_mode, &[])
@@ -5476,8 +5423,7 @@ impl RpcSession {
             transport,
             AddressSpace::Initiator,
             WireProfile::Android13Plus(codec),
-        )
-        .map_err(StatusCode::from)?;
+        )?;
         // v0 forbids fd-over-RPC: stay `None` below v1 (a fd write is AOSP's `BAD_TYPE`).
         if want_unix && negotiated >= PROTOCOL_V1 {
             session
@@ -5539,8 +5485,7 @@ impl RpcSession {
         server_fd_unix: bool,
     ) -> Result<RpcSession> {
         let (transport, codec, client_fd_mode, _client_id, incoming) =
-            Self::android13plus_accept_handshake(transport, server_max_version)
-                .map_err(StatusCode::from)?;
+            Self::android13plus_accept_handshake(transport, server_max_version)?;
         // No callback-slot path here; incoming attaches go through `RpcServer::serve_connection`.
         if incoming {
             return Err(StatusCode::BadType);
@@ -5554,10 +5499,7 @@ impl RpcSession {
     /// default android-12 r34 profile. Lets a caller assert the
     /// `min(client_max, server_max)` handshake outcome.
     pub fn wire_protocol_version(&self) -> Option<u32> {
-        match &self.inner.profile {
-            WireProfile::Android13Plus(c) => Some(c.version()),
-            WireProfile::R34(_) => None,
-        }
+        self.inner.wire_protocol_version()
     }
 
     /// This session's 32-byte id (AOSP `mId`); a client's is local, not the server's (module doc).
@@ -5886,7 +5828,7 @@ impl RpcSession {
     pub fn spawn_serve(&self) -> Result<std::thread::JoinHandle<SessionEnd>> {
         let declared = &self.inner.shared.serve_declared;
         // Nothing to serve: module doc "Session end".
-        let serves = self.inner.slot_role(Self::FOUNDING_SLOT_ID).is_some();
+        let serves = self.inner.slot_transport(Self::FOUNDING_SLOT_ID).is_some();
         if serves {
             declared.fetch_add(1, Ordering::SeqCst);
         }
@@ -5940,13 +5882,14 @@ impl RpcSession {
     ) -> SessionEnd {
         let declared = &self.inner.shared.serve_declared;
         // Nothing to serve or settle: module doc "Session end".
-        if self.inner.slot_role(slot_id).is_none() {
+        let peer = self.inner.slot_transport(slot_id);
+        let Some(peer) = peer.map(|t| Arc::new(t.peer_identity())) else {
             if spawn_declared && !self.inner.shared.lifecycle.is_torn_down() {
                 declared.fetch_sub(1, Ordering::SeqCst);
             }
             let ended_locally = self.inner.shared.ended_locally.load(Ordering::SeqCst);
             return SessionEnd::new(EndReason::SessionEnded, ended_locally, false);
-        }
+        };
         declared.fetch_add(1, Ordering::SeqCst);
         self.inner.mark_slot_serving(slot_id, true);
         // Only an armed deadline of ours makes a `TimedOut` an idle eviction (`SessionEnd::new`).
@@ -5961,7 +5904,7 @@ impl RpcSession {
             loop {
                 // An unwind would skip the session end below: module doc "Session end".
                 let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.inner.serve_once_on_slot(slot_id)
+                    self.inner.serve_frame_on_slot(slot_id, &peer)
                 }));
                 let step = match step {
                     Ok(step) => step,
@@ -5993,7 +5936,7 @@ impl RpcSession {
                     ServeStep::Ended(EndReason::Frame(StatusCode::TimedOut))
                         if baseline_deadline
                             && !first
-                            && self.inner.slot_role(slot_id).is_none() =>
+                            && self.inner.slot_transport(slot_id).is_none() =>
                     {
                         break (EndReason::SessionEnded, deadline_armed);
                     }
@@ -6189,21 +6132,14 @@ impl RpcSession {
 
     /// `set_reply_timeout` past its zero check, for callers that checked already.
     pub(crate) fn store_reply_timeout(&self, timeout: Option<Duration>) {
-        self.inner.arm_liveness_all(|| {
-            *self.inner.shared.timeout.lock().expect("timeout poisoned") = timeout;
-        });
+        self.inner
+            .arm_liveness_all(|| self.inner.shared.timeout.store(timeout));
     }
 
     /// The server's idle deadline: serve slots' read baseline and every slot's send bound.
     pub(crate) fn set_serve_read_deadline(&self, deadline: Option<Duration>) {
-        // A duration past `u64::MAX` ns (584 years) saturates; a zero one reads back as none.
-        let ns = deadline.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        self.inner.arm_liveness_all(|| {
-            self.inner
-                .shared
-                .serve_read_deadline
-                .store(ns, Ordering::Relaxed);
-        });
+        self.inner
+            .arm_liveness_all(|| self.inner.shared.serve_read_deadline.store(deadline));
     }
 
     /// `min(local, remote)` worker count established by
@@ -6500,17 +6436,70 @@ impl RpcSession {
     /// A server's `set_max_threads` caps the outgoing connections; stay
     /// within [`negotiate()`](Self::negotiate).
     pub fn add_outgoing_connection(&self) -> Result<u64> {
-        let (redial, session_id, version) =
-            self.redial_parts("RpcSession::add_outgoing_connection")?;
+        self.attach_redial("RpcSession::add_outgoing_connection", false)
+    }
+
+    /// One more connection from the founding config's connector, in the direction asked.
+    fn attach_redial(&self, entry: &str, incoming: bool) -> Result<u64> {
+        let (redial, session_id, version) = self.redial_parts(entry)?;
         let fd_mode = self.fd_transport_mode();
         let connect = || (redial.connect.lock().expect("redial poisoned"))();
-        self.add_outgoing_connection_android13plus_transport(
+        let handshake_timeout = redial.handshake_timeout;
+        self.attach(
+            incoming,
             connect,
             version,
             &session_id,
             fd_mode,
-            redial.handshake_timeout,
+            handshake_timeout,
         )
+    }
+
+    /// One more connection from a manual-attach config, in the direction asked.
+    fn attach_config(&self, config: RpcClientConfig, incoming: bool) -> Result<u64> {
+        let AttachParts {
+            mut connect,
+            max_version,
+            session_id,
+            fd_mode,
+            handshake_timeout,
+        } = self.attach_parts(config)?;
+        self.attach(
+            incoming,
+            &mut connect,
+            max_version,
+            &session_id,
+            fd_mode,
+            handshake_timeout,
+        )
+    }
+
+    fn attach(
+        &self,
+        incoming: bool,
+        connect: impl FnOnce() -> Result<Box<dyn RpcTransport>>,
+        max_version: u32,
+        session_id: &[u8],
+        fd_mode: FileDescriptorTransportMode,
+        handshake_timeout: Option<Duration>,
+    ) -> Result<u64> {
+        if incoming {
+            self.add_incoming_connection_android13plus_transport(
+                connect,
+                max_version,
+                session_id,
+                fd_mode,
+                handshake_timeout,
+            )
+        } else {
+            self.add_outgoing_connection_android13plus_transport(
+                connect,
+                max_version,
+                session_id,
+                fd_mode,
+                handshake_timeout,
+            )
+        }
     }
 
     /// Open one more **incoming (callback) connection** to this session's
@@ -6527,17 +6516,7 @@ impl RpcSession {
     /// [`add_incoming_connection_with_config`](Self::add_incoming_connection_with_config)
     /// documents.
     pub fn add_incoming_connection(&self) -> Result<u64> {
-        let (redial, session_id, version) =
-            self.redial_parts("RpcSession::add_incoming_connection")?;
-        let fd_mode = self.fd_transport_mode();
-        let connect = || (redial.connect.lock().expect("redial poisoned"))();
-        self.add_incoming_connection_android13plus_transport(
-            connect,
-            version,
-            &session_id,
-            fd_mode,
-            redial.handshake_timeout,
-        )
+        self.attach_redial("RpcSession::add_incoming_connection", true)
     }
 
     /// Client multi-outgoing using a [`RpcClientConfig`], which is held
@@ -6578,20 +6557,7 @@ impl RpcSession {
         note = "use `add_outgoing_connection()`, which reuses the founding config's connector and echoes the session's own id, version and fd mode"
     )]
     pub fn add_outgoing_connection_with_config(&self, config: RpcClientConfig) -> Result<u64> {
-        let AttachParts {
-            mut connect,
-            max_version,
-            session_id,
-            fd_mode,
-            handshake_timeout,
-        } = self.attach_parts(config)?;
-        self.add_outgoing_connection_android13plus_transport(
-            &mut connect,
-            max_version,
-            &session_id,
-            fd_mode,
-            handshake_timeout,
-        )
+        self.attach_config(config, false)
     }
 
     /// The connection and knobs of a manual attach, refusing what an attach cannot express.
@@ -6609,7 +6575,7 @@ impl RpcSession {
             return Err(StatusCode::BadValue);
         }
         // `timeout` is refused above: the session's own bounds the attach's handshake.
-        let handshake_timeout = *self.inner.shared.timeout.lock().expect("timeout poisoned");
+        let handshake_timeout = self.inner.timeout();
         Ok(AttachParts {
             connect: config.source.into_connector(handshake_timeout),
             max_version: config.max_version,
@@ -6617,6 +6583,58 @@ impl RpcSession {
             fd_mode,
             handshake_timeout,
         })
+    }
+
+    /// An attach's checks ahead of its header and its connect; a refusal leaves the session up.
+    fn attach_preflight(
+        &self,
+        connect: impl FnOnce() -> Result<Box<dyn RpcTransport>>,
+        max_version: u32,
+        session_id: &[u8],
+        incoming: bool,
+    ) -> Result<(Box<dyn RpcTransport>, u32)> {
+        // Only the side that connected attaches: a server's callback slots are its client's.
+        if self.inner.shared.space() != AddressSpace::Initiator {
+            return Err(StatusCode::InvalidOperation);
+        }
+        // AOSP: one version per session, 32-byte ids; checked before a handshake burns an attach.
+        if session_id.len() != 32 {
+            return Err(StatusCode::BadValue);
+        }
+        let session_version = self
+            .inner
+            .wire_protocol_version()
+            .ok_or(StatusCode::BadType)?;
+        // Checked early: reaching the pool costs a connect, a handshake and a server slot.
+        if self.inner.shared.lifecycle.is_torn_down() {
+            return Err(StatusCode::DeadObject);
+        }
+        let effective_max = max_version.min(session_version);
+        // An attach sends `effective_max` unnegotiated, and libbinder pools it at any version.
+        if effective_max != session_version {
+            if incoming {
+                log::error!(
+                    "android-13+ RPC: this incoming attach asks for wire v{effective_max} but the \
+                     session runs v{session_version}; pass `RpcSession::wire_protocol_version()`"
+                );
+            } else {
+                log::error!(
+                    "android-13+ RPC: this attach asks for wire v{effective_max} but the session \
+                     runs v{session_version} — a caller-supplied `max_version` below the \
+                     session's negotiated version can never attach; pass \
+                     `RpcSession::wire_protocol_version()`"
+                );
+            }
+            return Err(StatusCode::BadType);
+        }
+        // Refused before the header, where a server's close would end the session.
+        self.refuse_foreign_attach_id(session_id)?;
+        let t = connect()?;
+        // The pool would refuse it past the handshake, where a refusal ends the session.
+        if !self.inner.pool().admits(&*t) {
+            return Err(StatusCode::BadType);
+        }
+        Ok((t, effective_max))
     }
 
     fn add_outgoing_connection_android13plus_transport(
@@ -6627,53 +6645,10 @@ impl RpcSession {
         fd_mode: FileDescriptorTransportMode,
         handshake_timeout: Option<Duration>,
     ) -> Result<u64> {
-        // A server's outgoing slots are the callback slots its client opens, as for incoming.
-        if self.inner.shared.space() != AddressSpace::Initiator {
-            return Err(StatusCode::InvalidOperation);
-        }
-        // AOSP: one version per session, 32-byte ids; checked before a handshake burns an attach.
-        if session_id.len() != 32 {
-            return Err(StatusCode::BadValue);
-        }
-        let session_version = match &self.inner.profile {
-            WireProfile::Android13Plus(c) => c.version(),
-            WireProfile::R34(_) => return Err(StatusCode::BadType),
-        };
-        // Checked early: reaching `add_outgoing_slot` costs a connect, handshake and a server slot.
-        if self.inner.shared.lifecycle.is_torn_down() {
-            return Err(StatusCode::DeadObject);
-        }
-        let effective_max = max_version.min(session_version);
-        if effective_max != session_version {
-            // Refused before the header: libbinder pools an attach at any header version.
-            log::error!(
-                "android-13+ RPC: this attach asks for wire v{effective_max} but the session \
-                 runs v{session_version} — a caller-supplied `max_version` below the session's \
-                 negotiated version can never attach; pass `RpcSession::wire_protocol_version()`"
-            );
-            return Err(StatusCode::BadType);
-        }
-        // Refused before the header, where a server's close would end the session.
-        self.refuse_foreign_attach_id(session_id)?;
-        let hdr_fd_mode = if fd_mode == FileDescriptorTransportMode::Unix {
-            FD_MODE_UNIX
-        } else {
-            FD_MODE_NONE
-        };
-        let t = connect()?;
-        // The pool would refuse it past the header, where a refusal ends the session.
-        if !self
-            .inner
-            .conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .admits(&*t)
-        {
-            return Err(StatusCode::BadType);
-        }
+        let (t, effective_max) = self.attach_preflight(connect, max_version, session_id, false)?;
+        let hdr_fd_mode = fd_mode_wire(fd_mode);
         let codec = {
-            let mut hs =
-                HandshakeDeadline::arm(&*t, handshake_timeout).map_err(StatusCode::from)?;
+            let mut hs = HandshakeDeadline::arm(&*t, handshake_timeout)?;
             let mut io = RawTransportIo(&*t);
             // A failed header write leaves the server short of it, so none admitted.
             let codec = client_write_connection_header(
@@ -6697,8 +6672,7 @@ impl RpcSession {
         };
         {
             // Confirm admission before the slot joins; the probe falls back to `set_timeout`.
-            let probe_deadline =
-                handshake_timeout.or(*self.inner.shared.timeout.lock().expect("timeout poisoned"));
+            let probe_deadline = handshake_timeout.or_else(|| self.inner.timeout());
             let mut hs = match HandshakeDeadline::arm(&*t, probe_deadline) {
                 Ok(hs) => hs,
                 Err(e) => return Err(self.end_past_outgoing_header(StatusCode::from(e))),
@@ -6755,20 +6729,7 @@ impl RpcSession {
         note = "use `add_incoming_connection()`, which reuses the founding config's connector and echoes the session's own id, version and fd mode"
     )]
     pub fn add_incoming_connection_with_config(&self, config: RpcClientConfig) -> Result<u64> {
-        let AttachParts {
-            mut connect,
-            max_version,
-            session_id,
-            fd_mode,
-            handshake_timeout,
-        } = self.attach_parts(config)?;
-        self.add_incoming_connection_android13plus_transport(
-            &mut connect,
-            max_version,
-            &session_id,
-            fd_mode,
-            handshake_timeout,
-        )
+        self.attach_config(config, true)
     }
 
     fn add_incoming_connection_android13plus_transport(
@@ -6779,50 +6740,11 @@ impl RpcSession {
         fd_mode: FileDescriptorTransportMode,
         handshake_timeout: Option<Duration>,
     ) -> Result<u64> {
-        // Only the side that connected owns incoming threads.
-        if self.inner.shared.space() != AddressSpace::Initiator {
-            return Err(StatusCode::InvalidOperation);
-        }
-        if session_id.len() != 32 {
-            return Err(StatusCode::BadValue);
-        }
-        let session_version = match &self.inner.profile {
-            WireProfile::Android13Plus(c) => c.version(),
-            WireProfile::R34(_) => return Err(StatusCode::BadType),
-        };
-        if self.inner.shared.lifecycle.is_torn_down() {
-            return Err(StatusCode::DeadObject);
-        }
-        let effective_max = max_version.min(session_version);
-        // An attach sends `effective_max` unnegotiated; refused here, as past `"cci"` it would end.
-        if effective_max != session_version {
-            log::error!(
-                "android-13+ RPC: this incoming attach asks for wire v{effective_max} but the \
-                 session runs v{session_version}; pass `RpcSession::wire_protocol_version()`"
-            );
-            return Err(StatusCode::BadType);
-        }
-        self.refuse_foreign_attach_id(session_id)?;
-        let hdr_fd_mode = if fd_mode == FileDescriptorTransportMode::Unix {
-            FD_MODE_UNIX
-        } else {
-            FD_MODE_NONE
-        };
-        let t = connect()?;
-        // The pool would refuse it past `"cci"`, where a refusal ends the session.
-        if !self
-            .inner
-            .conn_state
-            .lock()
-            .expect("conn_state poisoned")
-            .admits(&*t)
-        {
-            return Err(StatusCode::BadType);
-        }
+        let (t, effective_max) = self.attach_preflight(connect, max_version, session_id, true)?;
+        let hdr_fd_mode = fd_mode_wire(fd_mode);
         {
             // Cleared before the push: a lingering read deadline would break the serve loop.
-            let mut hs =
-                HandshakeDeadline::arm(&*t, handshake_timeout).map_err(StatusCode::from)?;
+            let mut hs = HandshakeDeadline::arm(&*t, handshake_timeout)?;
             let mut io = RawTransportIo(&*t);
             // An INCOMING header; a failed write leaves the server short of it, so none admitted.
             let codec = client_write_connection_header(
@@ -6981,16 +6903,14 @@ impl RpcSession {
     /// cleared on the established session.
     pub fn from_preconnected_fd(fd: OwnedFd, max_version: u32) -> Result<RpcSession> {
         // (a) `getsockname`, not `SO_DOMAIN` (absent on macOS); a connected fd always has a name.
-        let local = rustix::net::getsockname(fd.as_fd())
-            .map_err(|e| RpcError::from(std::io::Error::from(e)))?;
+        let local = rustix::net::getsockname(fd.as_fd()).map_err(RpcError::os)?;
         let family = local.address_family();
 
         // (a') Clear `O_NONBLOCK`: an Accessor fd arrives non-blocking (rustdoc).
-        let flags = rustix::fs::fcntl_getfl(fd.as_fd())
-            .map_err(|e| RpcError::from(std::io::Error::from(e)))?;
+        let flags = rustix::fs::fcntl_getfl(fd.as_fd()).map_err(RpcError::os)?;
         if flags.contains(rustix::fs::OFlags::NONBLOCK) {
             rustix::fs::fcntl_setfl(fd.as_fd(), flags - rustix::fs::OFlags::NONBLOCK)
-                .map_err(|e| RpcError::from(std::io::Error::from(e)))?;
+                .map_err(RpcError::os)?;
         }
 
         // (b) family → backend; a compiled-out backend is AOSP `UNSUPPORTED_SOCKET_FAMILY`.
@@ -7078,12 +6998,7 @@ impl RpcSession {
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn local_node_count(&self) -> usize {
-        self.inner
-            .shared
-            .state
-            .lock()
-            .expect("rpc state poisoned")
-            .local_node_count()
+        self.inner.shared.rpc_state().local_node_count()
     }
 }
 
@@ -7151,6 +7066,12 @@ fn reap_owed(weak: &Weak<RpcSessionInner>, mut inner: Arc<RpcSessionInner>) {
     }
 }
 
+/// Add `amount` to `addr`'s entry of a `DEC_STRONG` book, saturating.
+fn owe(book: &mut std::collections::HashMap<RpcAddress, u32>, addr: RpcAddress, amount: u32) {
+    let owed = book.entry(addr).or_insert(0);
+    *owed = owed.saturating_add(amount);
+}
+
 /// One address's amount: best-effort, but a transport failure ends the session ("Failed sends").
 fn reap_dec(
     weak: &Weak<RpcSessionInner>,
@@ -7164,9 +7085,8 @@ fn reap_dec(
     // Waits only on this thread, and gives up on teardown or drain.
     let Some((slot_id, transport)) = inner.find_conn_for_reaper() else {
         // Owed still, as this job ends: an attach, a `REPLY` or a nested request writes it.
-        let mut st = inner.conn_state.lock().expect("conn_state poisoned");
-        let owed = st.reaper_owed.entry(addr).or_insert(0);
-        *owed = owed.saturating_add(amount);
+        let mut st = inner.pool();
+        owe(&mut st.reaper_owed, addr, amount);
         drop(st);
         return Some(inner);
     };
@@ -7181,7 +7101,7 @@ fn reap_dec(
         Ok(()) => inner.pay_receipts(&addr, amount),
         Err(e) => inner.end_after_failed_send(&e),
     }
-    inner.release_reaper_claim(slot_id);
+    inner.release_claim(slot_id);
     Some(inner)
 }
 
@@ -7205,7 +7125,7 @@ fn flush_carried(weak: &Weak<RpcSessionInner>, mut inner: Arc<RpcSessionInner>) 
         if let Err(e) = flushed {
             inner.end_after_failed_send(&e);
         }
-        inner.release_reaper_claim(slot_id);
+        inner.release_claim(slot_id);
     }
 }
 
@@ -7684,7 +7604,7 @@ mod tests {
 
         // Reentrant: this thread already drives the only slot, as an outer call leaves it.
         let (slot_id, slot_transport) = {
-            let st = session.inner.conn_state.lock().expect("conn_state");
+            let st = session.inner.pool();
             (st.slots[0].id, Arc::clone(&st.slots[0].transport))
         };
         let sess_ptr = &*session.inner as *const RpcSessionInner as usize;
@@ -7864,13 +7784,11 @@ mod tests {
         let cb_addr = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&cb)
             .expect("address for the callback");
         let (slot_id, slot_transport) = {
-            let st = session.inner.conn_state.lock().expect("conn_state");
+            let st = session.inner.pool();
             (st.slots[0].id, Arc::clone(&st.slots[0].transport))
         };
 
@@ -7928,13 +7846,7 @@ mod tests {
             "the nested call must have run and failed on the undecodable frame"
         );
         assert!(
-            session
-                .inner
-                .conn_state
-                .lock()
-                .expect("conn_state")
-                .slots
-                .is_empty(),
+            session.inner.pool().slots.is_empty(),
             "the session's end empties the pool, slot {slot_id} with it"
         );
         assert!(
@@ -7960,7 +7872,7 @@ mod tests {
         session.set_reply_timeout(None).unwrap();
         let server_tid = std::thread::spawn(current_tid).join().expect("tid thread");
         {
-            let mut st = session.inner.conn_state.lock().expect("conn_state");
+            let mut st = session.inner.pool();
             let slot = &mut st.slots[0];
             // As `serve_blocking` leaves a client's founding slot while the peer is quiet.
             slot.role = SlotRole::Outgoing;
@@ -7976,7 +7888,7 @@ mod tests {
         );
 
         // A slot held by a call, not a serve loop, is still waited for (here: bounded).
-        session.inner.conn_state.lock().expect("conn_state").slots[0].serving = false;
+        session.inner.pool().slots[0].serving = false;
         session
             .set_reply_timeout(Some(Duration::from_millis(50)))
             .unwrap();
@@ -7996,7 +7908,7 @@ mod tests {
         let (a, _b) = super::super::transport::UnixTransport::pair().expect("socketpair");
         let session = RpcSession::new(Box::new(a), AddressSpace::Acceptor).expect("session");
         let slot_id = {
-            let mut st = session.inner.conn_state.lock().expect("conn_state");
+            let mut st = session.inner.pool();
             let slot = &mut st.slots[0];
             // As a serve loop dispatching a twoway leaves it.
             slot.role = SlotRole::Incoming;
@@ -8162,7 +8074,7 @@ mod tests {
         let sess_ptr = inner as *const RpcSessionInner as usize;
         DRIVING.with(|d| d.borrow_mut().push((sess_ptr, slot_id)));
         let held = || {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             st.slots
                 .iter()
                 .find(|s| s.id == slot_id)
@@ -8243,7 +8155,7 @@ mod tests {
         let inner = &*session.inner;
         let slot_id = RpcSession::FOUNDING_SLOT_ID;
         let held = || {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             st.slots
                 .iter()
                 .find(|s| s.id == slot_id)
@@ -8377,7 +8289,7 @@ mod tests {
             .expect("deadline");
         let addr = peer_address(2);
         {
-            let mut st = session.inner.shared.state.lock().expect("state");
+            let mut st = session.inner.shared.rpc_state();
             st.on_proxy_leaving(addr);
             assert_eq!(st.release_proxy(&addr, std::ptr::null()), 0, "it is held");
         }
@@ -8428,9 +8340,7 @@ mod tests {
         let (kept, _) = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("state")
+            .rpc_state()
             .remote_proxy(watched, || {
                 SIBinder::new(Arc::new(RpcProxy::new(watched, inner))).expect("proxy")
             })
@@ -8442,11 +8352,9 @@ mod tests {
         drop(peer);
         let released = RpcAddress::unique(&mut counter, AddressSpace::Acceptor);
         drop(RpcProxy::new(released, session.inner.clone()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while ran.0.lock().expect("lock").is_none() {
-            assert!(Instant::now() < deadline, "the session did not end");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::tests::eventually("the session did not end", || {
+            ran.0.lock().expect("lock").is_some()
+        });
         let ran_on = ran.0.lock().expect("lock").take();
         assert_ne!(ran_on, Some(std::thread::current().id()));
     }
@@ -8494,11 +8402,7 @@ mod tests {
         let mut counter = 13;
         let addr = RpcAddress::unique(&mut counter, AddressSpace::Acceptor);
         drop(RpcProxy::new(addr, session.inner.clone()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while wrote_on.lock().expect("lock").is_none() {
-            assert!(Instant::now() < deadline, "no write");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::tests::eventually("no write", || wrote_on.lock().expect("lock").is_some());
         let wrote_on = wrote_on.lock().expect("lock").take();
         assert_ne!(wrote_on, Some(std::thread::current().id()));
     }
@@ -8567,11 +8471,9 @@ mod tests {
         let mut counter = 37;
         let addr = RpcAddress::unique(&mut counter, AddressSpace::Acceptor);
         inner.send_dec_strong(addr, 1);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while transport.flushed_on.lock().expect("lock").is_none() {
-            assert!(Instant::now() < deadline, "no flush");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("no flush", || {
+            transport.flushed_on.lock().expect("lock").is_some()
+        });
         let flushed_on = transport.flushed_on.lock().expect("lock").take();
         assert_ne!(flushed_on, Some(std::thread::current().id()));
         assert!(!inner.shared.lifecycle.is_torn_down());
@@ -8801,9 +8703,7 @@ mod tests {
         let address = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&target)
             .expect("an address");
         let mut token = Parcel::new();
@@ -8952,17 +8852,7 @@ mod tests {
     /// Until the reaper's death sequence has emptied the pool.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn await_empty_pool(inner: &RpcSessionInner) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !inner
-            .conn_state
-            .lock()
-            .expect("conn_state")
-            .slots
-            .is_empty()
-        {
-            assert!(std::time::Instant::now() < deadline, "the session went on");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("the session went on", || inner.pool().slots.is_empty());
     }
 
     /// Another thread's release finds the close between a loop's frames: no order with the reaper.
@@ -9054,9 +8944,7 @@ mod tests {
         let address = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&target)
             .expect("an address");
         let mut token = Parcel::new();
@@ -9136,9 +9024,7 @@ mod tests {
         let home = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&local)
             .expect("an address");
         let mut counter = 0;
@@ -9280,11 +9166,9 @@ mod tests {
             .expect("the slot");
         transport.carrying.store(true, Ordering::SeqCst);
         drop(held);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while transport.flushed_on.lock().expect("lock").is_none() {
-            assert!(Instant::now() < deadline, "no flush");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("no flush", || {
+            transport.flushed_on.lock().expect("lock").is_some()
+        });
         let flushed_on = transport.flushed_on.lock().expect("lock").take();
         assert_ne!(flushed_on, Some(std::thread::current().id()));
     }
@@ -9301,7 +9185,7 @@ mod tests {
         inner.mark_slot_serving(slot, false);
         let claimed = inner.claim_if_free(slot);
         assert!(claimed.is_some());
-        inner.release_reaper_claim(slot);
+        inner.release_claim(slot);
     }
 
     /// A last drop on a full TCP socket returns, and the frame it left arrives whole and in order.
@@ -9365,7 +9249,7 @@ mod tests {
         let inner = session.inner.clone();
         let slot_id = RpcSession::FOUNDING_SLOT_ID;
         let held = || {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             st.slots
                 .iter()
                 .find(|s| s.id == slot_id)
@@ -9402,21 +9286,12 @@ mod tests {
 
     /// How many addresses the reaper owes and has not taken yet.
     fn reaper_owed_len(inner: &RpcSessionInner) -> usize {
-        inner
-            .conn_state
-            .lock()
-            .expect("conn_state")
-            .reaper_owed
-            .len()
+        inner.pool().reaper_owed.len()
     }
 
     /// Wait until the reaper has taken what it owes: it now writes or waits for a slot with that.
     fn reaper_takes_what_it_owes(inner: &RpcSessionInner) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while reaper_owed_len(inner) > 0 {
-            assert!(Instant::now() < deadline, "the reaper took nothing");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("the reaper took nothing", || reaper_owed_len(inner) == 0);
     }
 
     /// A burst of drops past any limit, with the only slot busy: no end, and every amount goes.
@@ -9483,16 +9358,11 @@ mod tests {
         let addr = RpcAddress::unique(&mut counter, AddressSpace::Initiator);
         drop(inner.enter_binder(addr).expect("a receipt"));
         assert_eq!(reaper_owed_len(inner), 1);
-        let st = inner.conn_state.lock().expect("conn_state");
+        let st = inner.pool();
         assert!(!st.reaper_dec_queued, "no job: no slot could carry it");
         drop(st);
         assert!(!inner.shared.lifecycle.is_torn_down());
-        let books = inner
-            .shared
-            .state
-            .lock()
-            .expect("state")
-            .remote_book_count();
+        let books = inner.shared.rpc_state().remote_book_count();
         assert_eq!(books, 1, "the amount is not on the wire");
     }
 
@@ -9512,7 +9382,7 @@ mod tests {
         )
         .expect("session");
         let inner = session.inner.clone();
-        inner.conn_state.lock().expect("conn_state").slots[0].peer_called = true;
+        inner.pool().slots[0].peer_called = true;
         let codec = Android13PlusCodec::android14_15();
         let mut counter = 0;
         let addr = RpcAddress::unique(&mut counter, AddressSpace::Initiator);
@@ -9547,7 +9417,7 @@ mod tests {
         )
         .expect("session");
         let inner = session.inner.clone();
-        inner.conn_state.lock().expect("conn_state").slots[0].peer_called = true;
+        inner.pool().slots[0].peer_called = true;
         let codec = Android13PlusCodec::android14_15();
         let mut counter = 0;
         for _ in 0..HELD_DEC_STRONG_LIMIT + EXCESS {
@@ -9697,7 +9567,7 @@ mod tests {
         reaper_takes_what_it_owes(&inner);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             if st.slots.iter().any(|s| s.exclusive_tid.is_some()) {
                 break;
             }
@@ -9720,7 +9590,7 @@ mod tests {
             HELD_DEC_STRONG_LIMIT,
             "added past it"
         );
-        let st = inner.conn_state.lock().expect("conn_state");
+        let st = inner.pool();
         let held = st
             .slots
             .iter()
@@ -9756,7 +9626,7 @@ mod tests {
             inner.serve_once_on_slot(slot_id),
             ServeStep::Continue
         ));
-        let st = inner.conn_state.lock().expect("conn_state");
+        let st = inner.pool();
         assert!(st.slots.iter().all(|s| s.id != slot_id || s.serving));
         drop(st);
         session.close_session();
@@ -9778,8 +9648,8 @@ mod tests {
         let inner = session.inner.clone();
         let slot_id = RpcSession::FOUNDING_SLOT_ID;
         let held = || {
-            let st = inner.conn_state.lock().expect("conn_state");
-            let slot = st.slots.iter().find(|s| s.id == slot_id);
+            let st = inner.pool();
+            let slot = st.slot(slot_id);
             slot.map(|s| s.pending_dec.len())
         };
         let codec = Android13PlusCodec::android14_15();
@@ -9802,7 +9672,7 @@ mod tests {
         let (t, callback) = UnixTransport::pair().expect("socketpair");
         let added = session.add_callback_slot(Box::new(t), 2).expect("a slot");
         let mark_serving = |serving: bool| {
-            let mut st = inner.conn_state.lock().expect("conn_state");
+            let mut st = inner.pool();
             let slot = st.slots.iter_mut().find(|s| s.id == added).expect("slot");
             slot.serving = serving;
         };
@@ -9895,14 +9765,9 @@ mod tests {
             "before the slot goes back"
         );
         // With the slot still held: the stop's own wake is what the reaper needs.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while inner.slot_count() > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "the reaper ran no death sequence"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("the reaper ran no death sequence", || {
+            inner.slot_count() == 0
+        });
         drop(conn);
         assert_eq!(
             writes_after.load(Ordering::SeqCst),
@@ -10079,7 +9944,7 @@ mod tests {
         reaper_takes_what_it_owes(&inner);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             if st.slots.iter().any(|s| s.exclusive_tid.is_some()) {
                 break;
             }
@@ -10135,7 +10000,7 @@ mod tests {
                 let Some(inner) = session else {
                     return Ok(());
                 };
-                let mut st = inner.shared.state.lock().expect("state");
+                let mut st = inner.shared.rpc_state();
                 st.next_send_async_number(self.addr);
                 Err(RpcError::Protocol("refused before any byte"))
             }
@@ -10178,7 +10043,7 @@ mod tests {
         let inner = session.inner.clone();
         let slot_id = RpcSession::FOUNDING_SLOT_ID;
         let held = || {
-            let st = inner.conn_state.lock().expect("conn_state");
+            let st = inner.pool();
             st.slots
                 .iter()
                 .find(|s| s.id == slot_id)
@@ -10339,9 +10204,7 @@ mod tests {
         let target: SIBinder = Binder::new(TargetOfACall(Mutex::new(None))).as_binder();
         let addr = inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&target)
             .expect("an address");
         let codec = Android13PlusCodec::with_version(PROTOCOL_V2).expect("v2");
@@ -10365,9 +10228,7 @@ mod tests {
             0,
             "not handed on as the frame ended"
         );
-        let held = inner.conn_state.lock().expect("conn_state").slots[0]
-            .pending_dec
-            .len();
+        let held = inner.pool().slots[0].pending_dec.len();
         assert_eq!(held, 1, "held for the slot's next REPLY");
         session.close_session();
     }
@@ -10382,7 +10243,7 @@ mod tests {
         let slot_id = RpcSession::FOUNDING_SLOT_ID;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let st = session.inner.conn_state.lock().expect("conn_state");
+            let st = session.inner.pool();
             let claimed = st
                 .slots
                 .iter()
@@ -10436,14 +10297,9 @@ mod tests {
         session.close_session();
         let probe = session.inner_weak();
         drop(session);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while probe.strong_count() > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "the reaper's wait keeps the session"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        crate::tests::eventually("the reaper's wait keeps the session", || {
+            probe.strong_count() == 0
+        });
     }
 
     /// A reply with fds past the uid's fds in flight fails the call; its session stays up.
@@ -10779,12 +10635,6 @@ mod tests {
     /// A Unix connection that reports a close as a TLS end without `close_notify` does.
     struct NoCloseNotify(super::super::transport::UnixTransport);
     impl RpcTransport for NoCloseNotify {
-        fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-            self.0.send_frame(buf)
-        }
-        fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-            self.0.recv_frame()
-        }
         fn peer_identity(&self) -> PeerIdentity {
             self.0.peer_identity()
         }
@@ -10817,12 +10667,6 @@ mod tests {
     /// A Unix connection that claims no fd passing: not the founding connection's kind.
     struct NoFds(super::super::transport::UnixTransport);
     impl RpcTransport for NoFds {
-        fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-            self.0.send_frame(buf)
-        }
-        fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-            self.0.recv_frame()
-        }
         fn peer_identity(&self) -> PeerIdentity {
             self.0.peer_identity()
         }
@@ -11400,12 +11244,6 @@ mod tests {
         }
     }
     impl RpcTransport for FailsAt {
-        fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-            self.t.send_frame(buf)
-        }
-        fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-            self.t.recv_frame()
-        }
         fn peer_identity(&self) -> PeerIdentity {
             self.t.peer_identity()
         }
@@ -12119,7 +11957,7 @@ mod tests {
         };
         {
             // A proxy of the peer's `addr` dropped while a send of it is unpaid: its release waits.
-            let mut st = session.inner.shared.state.lock().expect("state");
+            let mut st = session.inner.shared.rpc_state();
             st.on_proxy_leaving(addr);
             assert_eq!(st.release_proxy(&addr, std::ptr::null()), 0);
         }
@@ -12306,7 +12144,7 @@ mod tests {
             .expect("fan-out slot");
         let founding = RpcSession::FOUNDING_SLOT_ID;
         // A caller waiting for its reply on the founding slot, so the loop parks in `slot_cv`.
-        let mut st = session.inner.conn_state.lock().expect("conn_state");
+        let mut st = session.inner.pool();
         let slot = st
             .slots
             .iter_mut()
@@ -12355,7 +12193,7 @@ mod tests {
         let idle = Duration::from_millis(200);
         session.set_serve_read_deadline(Some(idle));
         let (slot_id, slot) = {
-            let mut st = session.inner.conn_state.lock().expect("conn_state");
+            let mut st = session.inner.pool();
             // What a handler's dispatch arms for its own callbacks (`AllowNestedGuard`).
             st.slots[0].allow_nested = true;
             (st.slots[0].id, Arc::clone(&st.slots[0].transport))
@@ -12438,7 +12276,7 @@ mod tests {
         let session = RpcSession::new(Box::new(a), AddressSpace::Initiator).expect("session");
         let inner = Arc::clone(&session.inner);
         // Held across both queries: one that took the lock would not answer.
-        let held = session.inner.conn_state.lock().expect("conn_state");
+        let held = session.inner.pool();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             // The pin `find_conn` leaves for a client's own call.
@@ -12469,12 +12307,6 @@ mod tests {
             release: Mutex<mpsc::Receiver<()>>,
         }
         impl RpcTransport for Parked {
-            fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-                self.t.send_frame(buf)
-            }
-            fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-                self.t.recv_frame()
-            }
             fn peer_identity(&self) -> PeerIdentity {
                 self.t.peer_identity()
             }
@@ -12569,12 +12401,6 @@ mod tests {
             }
         }
         impl RpcTransport for Parked {
-            fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-                self.t.send_frame(buf)
-            }
-            fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-                self.t.recv_frame()
-            }
             fn peer_identity(&self) -> PeerIdentity {
                 self.t.peer_identity()
             }
@@ -12616,7 +12442,7 @@ mod tests {
             let unix = session.inner.fd_mode() == FileDescriptorTransportMode::Unix;
             assert_eq!(unix, fd_mode == FD_MODE_UNIX, "the reader under test");
             let slot = {
-                let st = session.inner.conn_state.lock().expect("conn_state");
+                let st = session.inner.pool();
                 Arc::clone(&st.slots[0].transport)
             };
             // A 16-byte `RpcWireHeader` with `bodySize` (LE at offset 4) = 4, then the body.
@@ -13413,9 +13239,7 @@ mod tests {
         let addr = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&target)
             .expect("an address");
         let codec = Android13PlusCodec::with_version(PROTOCOL_V2).expect("v2");
@@ -13488,9 +13312,7 @@ mod tests {
         let addr = session
             .inner
             .shared
-            .state
-            .lock()
-            .expect("rpc state")
+            .rpc_state()
             .on_binder_leaving(&target)
             .expect("an address");
         let codec = Android13PlusCodec::with_version(PROTOCOL_V2).expect("v2");

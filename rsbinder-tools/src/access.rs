@@ -5,7 +5,27 @@
 //! create what a process opens to speak binder: `rsb_device`'s device node
 //! and `rsb_hub --socket`'s socket. One reading of them, so the two agree.
 
-use crate::nss::{NssError, MAX_ID};
+use crate::nss::{gid_for_group, uid_for_owner, NssError, MAX_ID};
+
+/// `--owner`'s user name or numeric uid as the uid chown(2) sets.
+///
+/// # Errors
+///
+/// A message for the command line: [`lookup_error`]'s or [`chown_id`]'s.
+pub fn owner_uid(spec: &str) -> Result<u32, String> {
+    let uid = uid_for_owner(spec).map_err(|err| lookup_error(err, "user", "uid"))?;
+    chown_id("uid", spec, uid)
+}
+
+/// `--group`'s group name or numeric gid as the gid chown(2) sets.
+///
+/// # Errors
+///
+/// As [`owner_uid`].
+pub fn group_gid(spec: &str) -> Result<u32, String> {
+    let gid = gid_for_group(spec).map_err(|err| lookup_error(err, "group", "gid"))?;
+    chown_id("gid", spec, gid)
+}
 
 /// Octal permission bits, `777` at most.
 ///

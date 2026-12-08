@@ -132,6 +132,78 @@
 use std::borrow::Borrow;
 use std::sync::{Arc, OnceLock};
 
+/// The debug-info and declared-instances helpers of `servicemanager_{12..15}`.
+#[cfg(all(
+    target_os = "android",
+    any(
+        feature = "android_12",
+        feature = "android_13",
+        feature = "android_14",
+        feature = "android_15",
+    )
+))]
+macro_rules! sm_declared_helpers {
+    () => {
+        pub use android::os::ServiceDebugInfo::ServiceDebugInfo;
+
+        pub fn get_service_debug_info(sm: &BpServiceManager) -> Result<Vec<ServiceDebugInfo>> {
+            sm.getServiceDebugInfo().map_err(|e| e.into())
+        }
+
+        /// Every declared instance of `iface`. An interface declared as
+        /// `pack.age.IFoo/foo` contributes `"foo"` when asked for
+        /// `pack.age.IFoo`. An error is reported as "none declared", matching
+        /// the other lookup helpers here.
+        pub fn get_declared_instances(sm: &BpServiceManager, iface: &str) -> Vec<String> {
+            match sm.getDeclaredInstances(iface) {
+                Ok(result) => result,
+                Err(err) => {
+                    log::error!("Failed to get_declared_instances({iface}): {err}");
+                    Vec::new()
+                }
+            }
+        }
+    };
+}
+#[cfg(all(
+    target_os = "android",
+    any(
+        feature = "android_12",
+        feature = "android_13",
+        feature = "android_14",
+        feature = "android_15",
+    )
+))]
+pub(crate) use sm_declared_helpers;
+
+/// The connection-info helper of `servicemanager_{13..15}`.
+#[cfg(all(
+    target_os = "android",
+    any(feature = "android_13", feature = "android_14", feature = "android_15",)
+))]
+macro_rules! sm_connection_info {
+    () => {
+        /// Connection info declared for `name`, if any.
+        pub fn get_connection_info(
+            sm: &BpServiceManager,
+            name: &str,
+        ) -> Option<android::os::ConnectionInfo::ConnectionInfo> {
+            match sm.getConnectionInfo(name) {
+                Ok(result) => result,
+                Err(err) => {
+                    log::error!("Failed to get_connection_info({name}): {err}");
+                    None
+                }
+            }
+        }
+    };
+}
+#[cfg(all(
+    target_os = "android",
+    any(feature = "android_13", feature = "android_14", feature = "android_15",)
+))]
+pub(crate) use sm_connection_info;
+
 /// Common body of `servicemanager_{11..15}`, plus `$extra`; `include!` the AIDL bindings first.
 #[cfg(all(
     target_os = "android",
@@ -1681,10 +1753,19 @@ impl ServiceManager {
     /// during the fast path never registers a callback, and a cancel issued
     /// before the thread blocks stays set, so that wait also gives up.
     pub fn wait_for_service(&self, name: &str) -> Option<SIBinder> {
-        // Private state is never cancelled, so this is AOSP's `while(true)`.
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), None)
+        self.wait_within(name, None)
             .map_err(|end| end.log(name))
             .ok()
+    }
+
+    /// The wait with a state of its own, which nothing cancels; no `timeout` is AOSP's `while(true)`.
+    fn wait_within(
+        &self,
+        name: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> std::result::Result<SIBinder, WaitEnd> {
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
     }
 
     /// [`wait_for_service`](Self::wait_for_service) that gives up after
@@ -1714,8 +1795,7 @@ impl ServiceManager {
         name: &str,
         timeout: std::time::Duration,
     ) -> std::result::Result<SIBinder, Status> {
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
+        self.wait_within(name, Some(timeout))
             .map_err(WaitEnd::into_status)
     }
 
@@ -1823,8 +1903,7 @@ impl ServiceManager {
         name: &str,
         timeout: std::time::Duration,
     ) -> Result<Strong<T>> {
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        self.wait_for_service_cancellable(name, Arc::new(WaiterState::default()), deadline)
+        self.wait_within(name, Some(timeout))
             .map_err(WaitEnd::into_code)?
             .into_interface_checked()
     }

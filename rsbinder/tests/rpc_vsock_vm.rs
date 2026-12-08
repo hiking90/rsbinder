@@ -29,10 +29,9 @@ use rsbinder::{
     Result, SIBinder, Status, StatusCode, TransactionCode, Uri, WIBinder, FIRST_CALL_TRANSACTION,
     FLAG_ONEWAY,
 };
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use vsock::VMADDR_CID_ANY;
+
+mod tls_fixtures;
 
 const DESC: &str = "rsbinder.test.IVsockVm";
 const TX_PING: TransactionCode = FIRST_CALL_TRANSACTION;
@@ -59,10 +58,6 @@ const FLOOD_FRAME_LEN: usize = 32 * 1024;
 const PEER_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a session may take to hear that its peer has gone.
 const DEATH_DEADLINE: Duration = Duration::from_secs(5);
-
-const CA: &str = include_str!("tls_fixtures/ca.crt");
-const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
 
 fn env_u32(name: &str) -> u32 {
     let v = std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
@@ -615,24 +610,10 @@ fn request_kill() {
     panic!("still running after TX_KILL_GUEST: {got:?}");
 }
 
-fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<std::result::Result<_, _>>()
-        .expect("parse certs")
-}
-
 #[test]
 #[ignore = "one side of tests/scripts/run_vsock_vm.sh"]
 fn tls_serve() {
-    let cfg = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                certs(SRV_CRT),
-                PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("parse key"),
-            )
-            .expect("server config"),
-    );
+    let cfg = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
     let server = RpcServer::setup_vsock_server_tls(VMADDR_CID_ANY, port(), cfg)
         .expect("setup_vsock_server_tls");
     let (stop, stopped) = sync_channel(1);
@@ -649,15 +630,7 @@ fn tls_serve() {
 #[test]
 #[ignore = "one side of tests/scripts/run_vsock_vm.sh"]
 fn tls_call() {
-    let mut roots = RootCertStore::empty();
-    for c in certs(CA) {
-        roots.add(c).expect("add ca");
-    }
-    let cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let cfg = tls_fixtures::client_config_trusting(tls_fixtures::CA);
     let until = Instant::now() + PEER_DEADLINE;
     let addr = vsock::VsockAddr::new(peer_cid(), port());
     let stream = loop {

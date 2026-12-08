@@ -235,6 +235,19 @@ peers; peers of either release still subscribe to each other.
   names every variant of either needs an arm for it.
   `config::Policy::group_could_grant` and `config::TopicPolicy::group_could_grant`
   take the caller's uid as a third argument.
+- `rsbinder-tools`: `config::Enforcer::check_in` takes the place of
+  `check_uid_in`, `check_caller_in` and `check_asked_in`; its last argument,
+  an `nss::Origin`, says whether the identity called or was asked about.
+  `Enforcer::subject_for` and `config::Subject::uid_only` are removed.
+- `rpc::transport::RpcTransport` has no `send_frame`, `recv_frame`,
+  `send_frame_with_fds` or `recv_frame_with_fds`: the `u32`-length frame they
+  carried is not the AOSP RPC wire and no session called them. A transport
+  that implemented them deletes those methods; a caller that used them for
+  bytes of its own writes the length itself over `send_raw` / `recv_raw`.
+- `rsbinder-aidl`: `Generator::pre_register_enums`, which did nothing, is
+  removed; delete the call. `Namespace::push_ns`, `ConstExpr::set_raw_expr`,
+  `parser::VariableDecl::member_init` and `parser::Generic::to_value_type`,
+  which the generator did not call, are removed.
 
 ### Added
 
@@ -569,6 +582,9 @@ peers; peers of either release still subscribe to each other.
 
 ### Changed
 
+- `rsb_hub` reads a uid's groups only for a rule that names a group and does
+  not name the uid: a rule of `"any"` or of uids alone asks the name service
+  nothing. The verdicts are the same.
 - A blob past `BLOB_INPLACE_LIMIT` costs fewer page faults on Linux and
   Android. `Parcel::write_blob` fills its region with `pwrite(2)` and makes
   no mapping of it, and `Blob::to_vec` copies a memfd out with `pread(2)`; an
@@ -644,6 +660,12 @@ peers; peers of either release still subscribe to each other.
 
 ### Fixed
 
+- Reading a reliable `ParcelFileDescriptor` whose sender has closed its
+  status socket no longer raises `SIGPIPE` off Linux and Android: the
+  `DETACHED` notice is sent with `MSG_NOSIGNAL` on FreeBSD too, and on Apple
+  the socket gets `SO_NOSIGPIPE` first, and a socket that refuses the option
+  (its peer has closed) is sent nothing. A process that had not ignored the
+  signal was ended by it.
 - A topic `Wake::Fd` subscriber's `recv_async` registers a duplicate of the
   fd `Wait::wait_fd` returns with the runtime's reactor, so an event loop may
   register `wait_fd` with that same runtime. On Linux that registration, or

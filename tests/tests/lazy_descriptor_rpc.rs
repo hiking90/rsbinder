@@ -31,13 +31,6 @@ const NODE: &str = "lazydesc.ILazyNode";
 struct Counted(MemTransport, Arc<AtomicUsize>);
 
 impl RpcTransport for Counted {
-    fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        self.0.send_frame(buf)
-    }
-    fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-        self.0.recv_frame()
-    }
     fn send_raw(&self, buf: &[u8]) -> RpcResult<()> {
         self.1.fetch_add(1, Ordering::SeqCst);
         self.0.send_raw(buf)
@@ -250,8 +243,8 @@ fn a_checked_cast_refuses_another_interface() {
 
 #[test]
 fn get_interface_refuses_another_interface() {
-    let path = std::env::temp_dir().join(format!("rsb_lazydesc_{}.sock", std::process::id()));
-    let server = RpcServer::setup_unix_server(&path).expect("server object");
+    let sock = tests::harness::SockPath::new("rsb_lazydesc");
+    let server = RpcServer::setup_unix_server(sock.path()).expect("server object");
     server
         .add_service("node", local_node())
         .expect("add_service");
@@ -265,7 +258,6 @@ fn get_interface_refuses_another_interface() {
     );
     assert!(client.get_interface::<dyn ILazyNode>("node").is_ok());
     client.close_session();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

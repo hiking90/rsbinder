@@ -7,19 +7,13 @@
 //! from [`MemTransport::pair`] are wired cross-over so a write on one is a
 //! read on the other.
 //!
-//! It carries either kind of traffic the trait defines. Through
-//! `send_frame`/`recv_frame` one channel message **is** one frame, so the
-//! length-prefix framing is bypassed entirely. Through `send_raw`/`recv_raw`
-//! it is a byte stream, as the socket backends are: each `send_raw` queues
+//! It is a byte stream, as the socket backends are: each `send_raw` queues
 //! its bytes as one message, and `recv_raw` hands them out across as many
 //! reads as the caller's buffers take, keeping the unread rest of a message
-//! for the next read. So the AOSP framing that the android-13+ profile
-//! drives itself runs over `mem` byte for byte as it runs over a socket.
-//! One direction carries one kind: a `recv_frame` while a raw read has left
-//! part of a message unread is refused, since a socket stream at that
-//! point would not be at a frame boundary either.
+//! for the next read. So the AOSP framing a session drives itself runs over
+//! `mem` byte for byte as it runs over a socket.
 //!
-//! `shutdown` models a **Linux** socket, deliberately: frames and bytes
+//! `shutdown` models a **Linux** socket, deliberately: bytes
 //! already queued on either side are still delivered, then the end of
 //! stream; later sends on either side fail. Linux is the deployment target,
 //! and it is the platform where a caller that assumes a shutdown discards
@@ -28,11 +22,11 @@
 //! developer's machine and let it break on the device.
 //!
 //! Each end's shutdown sets a flag shared with the peer. Once the queue is
-//! empty, `recv_frame` reports `EndOfStream` and `recv_raw` `Ok(0)`. A
+//! empty, `recv_raw` reports `Ok(0)`. A
 //! blocked read notices the flag within one poll tick; a sender into its
 //! own `rx` would wake it sooner, but would also keep the channel alive past
 //! the peer's drop and hide the end of stream.
-//! `mem_shutdown_models_a_linux_socket` pins this, so a teardown bug a real
+//! `mem_raw_shutdown_models_a_linux_socket` pins this, so a teardown bug a real
 //! transport would surface on the device is visible to every hermetic test.
 //!
 //! There is no global state — every test makes its own independent
@@ -45,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use super::{PeerIdentity, RpcTransport};
 use crate::rpc::{RpcError, RpcResult};
 
-/// An in-process, in-memory endpoint carrying frames or a byte stream.
+/// An in-process, in-memory endpoint carrying a byte stream.
 ///
 /// `tx: Sender<…>` is not wrapped in a `Mutex`: `mpsc::Sender` is
 /// `Sync + Clone` and `Sender::send` takes `&self`, so a `Mutex` would
@@ -188,27 +182,6 @@ pub(crate) fn self_identity() -> PeerIdentity {
 }
 
 impl RpcTransport for MemTransport {
-    fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-        // Same cap as the default `send_frame`, so no frame passes here that a socket refuses.
-        if buf.len() > super::MAX_FRAME_LEN {
-            return Err(RpcError::FrameTooLarge {
-                declared: buf.len(),
-                max: super::MAX_FRAME_LEN,
-            });
-        }
-        self.push(buf)
-    }
-
-    fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-        let inbox = self.inbox.lock().expect("mem inbox poisoned");
-        if !inbox.unread().is_empty() {
-            return Err(RpcError::Protocol(
-                "mem: a frame read while a raw read left a message partly unread",
-            ));
-        }
-        self.next_message(&inbox.rx)
-    }
-
     /// One message of the peer's, as many reads as `buf` takes; a zero-length send moves no byte.
     fn send_raw(&self, buf: &[u8]) -> RpcResult<()> {
         // An empty message would read as `Ok(0)`, the end of stream.
@@ -243,7 +216,6 @@ impl RpcTransport for MemTransport {
             return Ok(0);
         }
         let mut inbox = self.inbox.lock().expect("mem inbox poisoned");
-        // A zero-length frame from `send_frame` carries no byte for a stream reader.
         while inbox.unread().is_empty() {
             match self.next_message(&inbox.rx) {
                 Ok(message) => {
@@ -281,6 +253,7 @@ impl RpcTransport for MemTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::super::recv_exact;
     use super::*;
     use std::sync::Arc;
 
@@ -297,35 +270,11 @@ mod tests {
     #[test]
     fn mem_roundtrip_all_sizes() {
         let (a, b) = MemTransport::pair();
-        for size in [0usize, 1, 64, 64 * 1024, 1 << 20, (1 << 20) + 1] {
+        for size in [1usize, 64, 64 * 1024, 1 << 20, (1 << 20) + 1] {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            a.send_frame(&payload).expect("send");
-            assert_eq!(b.recv_frame().expect("recv"), payload, "size {size}");
+            a.send_raw(&payload).expect("send");
+            assert_eq!(recv_exact(&b, size).expect("recv"), payload, "size {size}");
         }
-    }
-
-    /// `shutdown` behaves as on a Linux socket (module doc): queued frames, then end of stream.
-    #[test]
-    fn mem_shutdown_models_a_linux_socket() {
-        let (a, b) = MemTransport::pair();
-        a.send_frame(b"a->b before").expect("send before shutdown");
-        b.send_frame(b"b->a before").expect("send before shutdown");
-        a.shutdown().expect("shutdown");
-        a.shutdown().expect("a second shutdown is Ok");
-        // Our side: the queued frame first, then the end of stream; sends fail.
-        assert_eq!(
-            a.recv_frame().expect("queued frame survives"),
-            b"b->a before"
-        );
-        assert!(matches!(a.recv_frame(), Err(RpcError::EndOfStream)));
-        assert!(
-            matches!(a.send_frame(b"after"), Err(RpcError::EndOfStream)),
-            "a send after shutdown must fail, not queue"
-        );
-        // The peer drains what we sent, then sees end of stream; its sends fail (socket: EPIPE).
-        assert_eq!(b.recv_frame().expect("peer drains"), b"a->b before");
-        assert!(matches!(b.recv_frame(), Err(RpcError::EndOfStream)));
-        assert!(matches!(b.send_frame(b"x"), Err(RpcError::EndOfStream)));
     }
 
     #[test]
@@ -345,8 +294,6 @@ mod tests {
     fn mem_peer_closed_on_drop() {
         let (a, b) = MemTransport::pair();
         drop(b);
-        assert!(matches!(a.recv_frame(), Err(RpcError::EndOfStream)));
-        assert!(matches!(a.send_frame(b"x"), Err(RpcError::EndOfStream)));
         assert_eq!(a.recv_raw(&mut [0u8; 4]).expect("raw end of stream"), 0);
         assert!(matches!(a.send_raw(b"x"), Err(RpcError::EndOfStream)));
     }
@@ -363,7 +310,7 @@ mod tests {
             let a = a.clone();
             std::thread::spawn(move || {
                 for i in 0..N {
-                    a.send_frame(&(i as u32).to_le_bytes()).unwrap();
+                    a.send_raw(&(i as u32).to_le_bytes()).unwrap();
                 }
             })
         };
@@ -371,17 +318,17 @@ mod tests {
             let b = b.clone();
             std::thread::spawn(move || {
                 for i in 0..N {
-                    b.send_frame(&(i as u32).to_le_bytes()).unwrap();
+                    b.send_raw(&(i as u32).to_le_bytes()).unwrap();
                 }
             })
         };
 
         for i in 0..N {
-            let got = b.recv_frame().unwrap();
+            let got = recv_exact(&*b, 4).unwrap();
             assert_eq!(u32::from_le_bytes(got.try_into().unwrap()), i as u32);
         }
         for i in 0..N {
-            let got = a.recv_frame().unwrap();
+            let got = recv_exact(&*a, 4).unwrap();
             assert_eq!(u32::from_le_bytes(got.try_into().unwrap()), i as u32);
         }
         a_send.join().unwrap();
@@ -394,8 +341,8 @@ mod tests {
         let (a, b) = MemTransport::pair();
         a.set_read_timeout(Some(std::time::Duration::MAX))
             .expect("set_read_timeout");
-        b.send_frame(b"hi").expect("send");
-        assert_eq!(a.recv_frame().expect("recv"), b"hi");
+        b.send_raw(b"hi").expect("send");
+        assert_eq!(recv_exact(&a, 2).expect("recv"), b"hi");
     }
 
     /// Raw reads ignore send boundaries: they split one send and join two, as a socket's do.
@@ -447,14 +394,5 @@ mod tests {
         assert!(matches!(a.send_raw(b""), Err(RpcError::EndOfStream)));
         assert_eq!(b.recv_raw(&mut rest).expect("peer end of stream"), 0);
         assert!(matches!(b.send_raw(b"x"), Err(RpcError::EndOfStream)));
-    }
-
-    /// A frame read in the middle of a raw message is refused: no frame boundary is there.
-    #[test]
-    fn mem_frame_read_after_a_partial_raw_read_is_refused() {
-        let (a, b) = MemTransport::pair();
-        a.send_raw(b"abcd").expect("send");
-        assert_eq!(b.recv_raw(&mut [0u8; 1]).expect("recv"), 1);
-        assert!(matches!(b.recv_frame(), Err(RpcError::Protocol(_))));
     }
 }

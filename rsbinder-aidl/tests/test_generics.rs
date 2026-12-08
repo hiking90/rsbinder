@@ -5,37 +5,13 @@
 //! (`Foo<byte, Bar>`), and the builtin `android.hardware.common` types the
 //! runtime crate provides (`MQDescriptor`, `NativeHandle`).
 
-use rsbinder_aidl::{parse_document, AidlError, Builder, Generator, SourceContext};
-use similar::{ChangeTag, TextDiff};
-use std::path::PathBuf;
+mod common;
 
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn generate(input: &str) -> Result<String, AidlError> {
-    let ctx = SourceContext::new("test.aidl", input);
-    let document = parse_document(&ctx)?;
-    Generator::new(false, false)
-        .document(&document)
-        .map(|res| res.1)
-}
+use common::{scratch_dir, try_generate as generate};
+use rsbinder_aidl::{parse_document, Builder, SourceContext};
 
 fn assert_generated(input: &str, expect: &str) {
-    let res = generate(input).unwrap();
-    let diff = TextDiff::from_lines(res.trim(), expect.trim());
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "- ",
-            ChangeTag::Insert => "+ ",
-            ChangeTag::Equal => "  ",
-        };
-        print!("{sign}{change}");
-    }
-    assert_eq!(res.trim(), expect.trim());
+    common::assert_same_text(&generate(input).unwrap(), expect);
 }
 
 fn error_message(input: &str) -> String {

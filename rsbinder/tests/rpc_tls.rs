@@ -77,8 +77,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rsbinder::entry::{WireProfile, WireVersion};
-use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rsbinder::rpc::transport::TlsTransport;
 use rsbinder::rpc::{AddressSpace, PeerIdentity, RpcError, RpcSession, RpcTransport};
@@ -87,43 +85,14 @@ use rsbinder::{
     StatusCode, TransactionCode, Uri, FIRST_CALL_TRANSACTION,
 };
 
+mod common;
+mod tls_fixtures;
+use tls_fixtures::{
+    certs, client_config_trusting, key, server_config, CA, ROGUE_CRT, ROGUE_KEY, SRV_CRT, SRV_KEY,
+};
+
 const DESC: &str = "rsbinder.test.IPing";
 const TX_PING: TransactionCode = FIRST_CALL_TRANSACTION;
-
-const CA: &str = include_str!("tls_fixtures/ca.crt");
-const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-const ROGUE_CRT: &str = include_str!("tls_fixtures/rogue.crt");
-const ROGUE_KEY: &str = include_str!("tls_fixtures/rogue.key");
-
-fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<std::result::Result<_, _>>()
-        .expect("parse certs")
-}
-fn key(pem: &str) -> PrivateKeyDer<'static> {
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).expect("parse key")
-}
-
-fn server_config(cert_pem: &str, key_pem: &str) -> Arc<ServerConfig> {
-    Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs(cert_pem), key(key_pem))
-            .expect("server config"),
-    )
-}
-fn client_config_trusting(ca_pem: &str) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for c in certs(ca_pem) {
-        roots.add(c).expect("add ca");
-    }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
-}
 
 // ---- minimal echo fixture (server stub reused unmodified) ----------
 
@@ -176,19 +145,13 @@ impl Remotable for BnPing {
 }
 
 fn ping_via(root: &SIBinder, msg: &str) -> Result<String> {
-    let rp = (**root)
-        .as_any()
-        .downcast_ref::<rsbinder::rpc::RpcProxy>()
-        .expect("RpcProxy");
+    let rp = common::rpc_of(root);
     let mut d = rp.prepare_request(DESC)?;
     d.write(&msg)?;
     let mut r = rp
         .submit_transact(TX_PING, &d, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = r.read()?;
-    if !st.is_ok() {
-        return Err(StatusCode::from(st));
-    }
+    common::read_status(&mut r)?;
     r.read::<String>()
 }
 
@@ -352,7 +315,7 @@ fn tls_eof_without_close_notify_is_unclean() {
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
     server.join().unwrap();
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::UncleanEndOfStream) => {}
         other => panic!("expected UncleanEndOfStream at a frame boundary, got {other:?}"),
     }
@@ -371,7 +334,7 @@ fn tls_shutdown_is_a_clean_close_for_the_peer() {
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
     server.join().unwrap();
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::EndOfStream) => {}
         other => panic!("expected the clean EndOfStream after close_notify, got {other:?}"),
     }
@@ -386,7 +349,7 @@ fn tls_local_shutdown_is_a_clean_end_for_our_own_reader() {
     let server = thread::spawn(move || {
         let t = TlsTransport::accept_stream(Box::new(s_srv), srv_cfg).expect("server handshake");
         // Ends handshake I/O before the client's `SHUT_RD`, which would `EPIPE` a pending write.
-        t.send_frame(b"hello").expect("send after handshake");
+        t.send_raw(b"hello").expect("send after handshake");
         // Hold our end until the client has looked: the only end it sees is its own.
         let _ = done_rx.recv();
         drop(t);
@@ -394,10 +357,11 @@ fn tls_local_shutdown_is_a_clean_end_for_our_own_reader() {
     let client =
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
-    assert_eq!(client.recv_frame().expect("server's frame"), b"hello");
+    let hello = common::recv_exact(&client, 5).expect("server's frame");
+    assert_eq!(hello, b"hello");
     client.shutdown().expect("shutdown");
     client.shutdown().expect("a second shutdown is Ok");
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::EndOfStream) => {}
         other => panic!("our own shutdown must read as a clean end, got {other:?}"),
     }
@@ -419,7 +383,7 @@ fn tls_shutdown_racing_a_send_is_still_a_clean_close_for_the_peer() {
             t_tx.send(Arc::clone(&t)).expect("hand the transport over");
             // Small frames: no send parks, and the frame boundary the shutdown must hit recurs.
             let mut sent_ok = 0usize;
-            while t.send_frame(b"tick").is_ok() {
+            while t.send_raw(b"tick").is_ok() {
                 sent_ok += 1;
             }
             sent_ok
@@ -435,7 +399,7 @@ fn tls_shutdown_racing_a_send_is_still_a_clean_close_for_the_peer() {
         });
         let mut received = 0usize;
         let end = loop {
-            match client.recv_frame() {
+            match common::recv_exact(&client, 4) {
                 Ok(f) => {
                     assert_eq!(f, b"tick", "frames must arrive intact until the end");
                     received += 1;
@@ -573,7 +537,7 @@ fn tls_concurrent_bidirectional_duplex() {
     let srv_send = thread::spawn(move || {
         for i in 0..n {
             srv_s
-                .send_frame(format!("s{i}").as_bytes())
+                .send_raw(format!("s{i:03}").as_bytes())
                 .expect("srv send");
         }
     });
@@ -581,8 +545,8 @@ fn tls_concurrent_bidirectional_duplex() {
     let srv_recv = thread::spawn(move || {
         for i in 0..n {
             assert_eq!(
-                srv_r.recv_frame().expect("srv recv"),
-                format!("c{i}").into_bytes()
+                common::recv_exact(&*srv_r, 4).expect("srv recv"),
+                format!("c{i:03}").into_bytes()
             );
         }
     });
@@ -590,15 +554,15 @@ fn tls_concurrent_bidirectional_duplex() {
     let cli_send = thread::spawn(move || {
         for i in 0..n {
             cli_s
-                .send_frame(format!("c{i}").as_bytes())
+                .send_raw(format!("c{i:03}").as_bytes())
                 .expect("cli send");
         }
     });
     let cli_r = Arc::clone(&cli);
     for i in 0..n {
         assert_eq!(
-            cli_r.recv_frame().expect("cli recv"),
-            format!("s{i}").into_bytes()
+            common::recv_exact(&*cli_r, 4).expect("cli recv"),
+            format!("s{i:03}").into_bytes()
         );
     }
     srv_send.join().unwrap();
@@ -625,9 +589,9 @@ fn tls_large_frame_over_64kib_roundtrips() {
     let srv_s = Arc::clone(&srv);
     let sent = payload.clone();
     let sender = thread::spawn(move || {
-        srv_s.send_frame(&sent).expect("srv send large frame");
+        srv_s.send_raw(&sent).expect("srv send large frame");
     });
-    let got = cli.recv_frame().expect("cli recv large frame");
+    let got = common::recv_exact(&*cli, payload.len()).expect("cli recv large frame");
     sender.join().unwrap();
     assert_eq!(got, payload, "1 MiB frame must round-trip over TLS");
 }
@@ -655,15 +619,13 @@ fn tls_queued_frames_past_the_plaintext_limit_all_arrive() {
     let sent = frames.clone();
     let sender = thread::spawn(move || {
         for f in &sent {
-            srv.send_frame(f).expect("send");
+            srv.send_raw(f).expect("send");
         }
         srv
     });
     thread::sleep(Duration::from_millis(100));
     for (i, f) in frames.iter().enumerate() {
-        let got = cli
-            .recv_frame()
-            .unwrap_or_else(|e| panic!("frame {i}: {e:?}"));
+        let got = common::recv_exact(&cli, f.len()).unwrap_or_else(|e| panic!("frame {i}: {e:?}"));
         assert_eq!(&got, f, "frame {i}");
     }
     drop(sender.join().unwrap());
@@ -685,13 +647,6 @@ fn tls_rejects_fd_passing_by_type() {
 
     let stdin = std::io::stdin();
     let fd = stdin.as_fd();
-    assert!(
-        matches!(
-            t.send_frame_with_fds(b"x", &[fd]),
-            Err(RpcError::Protocol(_))
-        ),
-        "TLS must reject framed fd-passing by type"
-    );
     assert!(
         matches!(t.send_raw_with_fds(b"x", &[fd]), Err(RpcError::Protocol(_))),
         "TLS must reject raw fd-passing by type"
@@ -814,18 +769,7 @@ fn vsock_tls_loopback_e2e() {
 fn setup_unix_server_tls_e2e() {
     use rsbinder::rpc::RpcServer;
 
-    let path = {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rsb_rpc_unix_tls_{}_{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        p
-    };
+    let path = common::sock_path("rsb_rpc_unix_tls");
     let srv_cfg = server_config(SRV_CRT, SRV_KEY);
     let server = RpcServer::setup_unix_server_tls(&path, srv_cfg).expect("setup_unix_server_tls");
     server
@@ -839,13 +783,6 @@ fn setup_unix_server_tls_e2e() {
         "UDS+TLS server still exposes its fs path"
     );
     let bg = server.run_background().expect("run_background");
-    // Wait for the socket file to appear (bounded).
-    for _ in 0..400 {
-        if path.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
     assert!(path.exists(), "UDS server socket must appear");
 
     // Client: TLS over a hand-opened UDS via the socket-kind-orthogonal `connect_stream`.
@@ -893,21 +830,13 @@ impl Remotable for Holder {
 }
 
 fn hold_via(holder: &SIBinder, cb: &SIBinder) -> Result<()> {
-    let rp = (**holder)
-        .as_any()
-        .downcast_ref::<rsbinder::rpc::RpcProxy>()
-        .expect("RpcProxy");
+    let rp = common::rpc_of(holder);
     let mut d = rp.prepare_request(HOLDER_DESC)?;
     d.write(cb)?;
     let mut r = rp
         .submit_transact(TX_HOLD, &d, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = r.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
+    common::read_status(&mut r)
 }
 
 /// Counts its calls, so a oneway one can be seen landing.
@@ -934,10 +863,7 @@ fn call_back_from_outside(held: &Mutex<Option<SIBinder>>) -> (Result<String>, Re
     thread::spawn(move || {
         let twoway = ping_via(&cb, "outside");
         let oneway = (|| {
-            let rp = (*cb)
-                .as_any()
-                .downcast_ref::<rsbinder::rpc::RpcProxy>()
-                .expect("RpcProxy");
+            let rp = common::rpc_of(&cb);
             let mut d = rp.prepare_request(DESC)?;
             d.write(&"oneway")?;
             rp.submit_transact(TX_PING, &d, rsbinder::FLAG_ONEWAY)
@@ -949,15 +875,8 @@ fn call_back_from_outside(held: &Mutex<Option<SIBinder>>) -> (Result<String>, Re
     .expect("caller thread")
 }
 
-fn poll_until(mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    f()
+fn poll_until(f: impl FnMut() -> bool) -> bool {
+    common::poll_until(Duration::from_secs(5), f)
 }
 
 /// Off-thread under a deadline: an incoming thread `close_session` fails to wake would hang.
@@ -1292,7 +1211,7 @@ fn tls_stream_with_leaves_no_deadline_after_the_handshake() {
             srv_sock.write_timeout().unwrap(),
         );
         // Blocks across the client's idle gap; a leftover `HS` read timeout would cut it.
-        (left, t.recv_frame())
+        (left, common::recv_exact(&t, 10))
     });
     let client = TlsTransport::connect_stream_with(
         Box::new(s_cli),
@@ -1308,7 +1227,7 @@ fn tls_stream_with_leaves_no_deadline_after_the_handshake() {
         "client SO_SNDTIMEO"
     );
     thread::sleep(HS * 3);
-    client.send_frame(b"after-idle").expect("send after idle");
+    client.send_raw(b"after-idle").expect("send after idle");
     let (left, got) = server.join().unwrap();
     assert_eq!(left, (None, None), "server SO_RCVTIMEO / SO_SNDTIMEO");
     assert_eq!(got.expect("server read across the idle gap"), b"after-idle");
@@ -1595,15 +1514,8 @@ mod refusals {
         .build()
     }
 
-    fn eventually(mut f: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until {
-            if f() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        false
+    fn eventually(f: impl FnMut() -> bool) -> bool {
+        common::poll_until(Duration::from_secs(10), f)
     }
 
     /// `build` stops on an untrusted certificate: no retry can make the issuer known.

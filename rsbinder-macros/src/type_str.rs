@@ -33,7 +33,7 @@ pub enum Place {
 }
 
 impl Place {
-    /// The word the diagnostics use; also `check_array_elements`'s axis.
+    /// The word the diagnostics use.
     fn word(self) -> &'static str {
         match self {
             Place::In => "in",
@@ -102,47 +102,57 @@ fn render(ty: &Type, ctx: Ctx, lifetime: Option<&str>) -> syn::Result<String> {
                 quote::quote!(#bounds).to_string().replace(' ', "")
             )
         }
-        Type::Path(p) => {
-            if p.qself.is_some() {
-                return Err(syn::Error::new_spanned(
-                    ty,
-                    "qualified paths are not supported",
-                ));
-            }
-            // A derive's codec lands in the user's own scope, where `self::` is theirs.
-            if matches!(ctx, Ctx::Interface) {
-                reject_self_path(p)?;
-            }
-            let mut out = String::new();
-            for (i, seg) in p.path.segments.iter().enumerate() {
-                if i > 0 || p.path.leading_colon.is_some() {
-                    out.push_str("::");
-                }
-                out.push_str(&segment_name(&p.path, seg));
-                reject_parenthesized(&seg.arguments)?;
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    let mut rendered = Vec::new();
-                    for arg in &args.args {
-                        match arg {
-                            GenericArgument::Type(t) => rendered.push(as_written_in(t, ctx)?),
-                            GenericArgument::Lifetime(l) => rendered.push(format!("'{}", l.ident)),
-                            other => {
-                                return Err(syn::Error::new_spanned(
-                                    other,
-                                    "only type and lifetime generic arguments are supported",
-                                ))
-                            }
-                        }
-                    }
-                    out.push('<');
-                    out.push_str(&rendered.join(", "));
-                    out.push('>');
-                }
-            }
-            out
-        }
+        // A derive's codec lands in the user's own scope, where `self::` is theirs.
+        Type::Path(p) => render_path(ty, p, matches!(ctx, Ctx::Interface), |t| {
+            as_written_in(t, ctx)
+        })?,
         other => return Err(syn::Error::new_spanned(other, ctx.unsupported())),
     })
+}
+
+/// A path as printed, each type argument through `arg`; `ty` is `p` itself, for the span.
+fn render_path(
+    ty: &Type,
+    p: &syn::TypePath,
+    reject_self: bool,
+    mut arg: impl FnMut(&Type) -> syn::Result<String>,
+) -> syn::Result<String> {
+    if p.qself.is_some() {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "qualified paths are not supported",
+        ));
+    }
+    if reject_self {
+        reject_self_path(p)?;
+    }
+    let mut out = String::new();
+    for (i, seg) in p.path.segments.iter().enumerate() {
+        if i > 0 || p.path.leading_colon.is_some() {
+            out.push_str("::");
+        }
+        out.push_str(&segment_name(&p.path, seg));
+        reject_parenthesized(&seg.arguments)?;
+        if let PathArguments::AngleBracketed(args) = &seg.arguments {
+            let mut rendered = Vec::new();
+            for generic in &args.args {
+                match generic {
+                    GenericArgument::Type(t) => rendered.push(arg(t)?),
+                    GenericArgument::Lifetime(l) => rendered.push(format!("'{}", l.ident)),
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            other,
+                            "only type and lifetime generic arguments are supported",
+                        ))
+                    }
+                }
+            }
+            out.push('<');
+            out.push_str(&rendered.join(", "));
+            out.push('>');
+        }
+    }
+    Ok(out)
 }
 
 /// A segment as printed; bare `Option`/`Vec`/`Box`/`String` take `rsbinder-aidl`'s path.
@@ -192,15 +202,7 @@ fn reject_reserved_path(path: &syn::Path) -> syn::Result<()> {
     {
         reject_reserved_ident(&first.ident)?;
     }
-    path.segments
-        .iter()
-        .try_for_each(|seg| match &seg.arguments {
-            PathArguments::AngleBracketed(args) => args.args.iter().try_for_each(|arg| match arg {
-                GenericArgument::Type(t) => reject_reserved_names(t),
-                _ => Ok(()),
-            }),
-            _ => Ok(()),
-        })
+    path_type_args(path).try_for_each(reject_reserved_names)
 }
 
 /// The template's own names share the signatures' scope (`RESERVED_NAME_PREFIX`).
@@ -253,42 +255,7 @@ pub fn owned(ty: &Type) -> syn::Result<String> {
             Type::Slice(s) => format!("{VEC}<{}>", owned(&s.elem)?),
             inner => owned(inner)?,
         },
-        Type::Path(p) => {
-            if p.qself.is_some() {
-                return Err(syn::Error::new_spanned(
-                    ty,
-                    "qualified paths are not supported",
-                ));
-            }
-            reject_self_path(p)?;
-            let mut out = String::new();
-            for (i, seg) in p.path.segments.iter().enumerate() {
-                if i > 0 || p.path.leading_colon.is_some() {
-                    out.push_str("::");
-                }
-                out.push_str(&segment_name(&p.path, seg));
-                reject_parenthesized(&seg.arguments)?;
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    let mut rendered = Vec::new();
-                    for arg in &args.args {
-                        match arg {
-                            GenericArgument::Type(t) => rendered.push(owned(t)?),
-                            GenericArgument::Lifetime(l) => rendered.push(format!("'{}", l.ident)),
-                            other => {
-                                return Err(syn::Error::new_spanned(
-                                    other,
-                                    "only type and lifetime generic arguments are supported",
-                                ))
-                            }
-                        }
-                    }
-                    out.push('<');
-                    out.push_str(&rendered.join(", "));
-                    out.push('>');
-                }
-            }
-            out
-        }
+        Type::Path(p) => render_path(ty, p, true, owned)?,
         Type::Slice(s) => format!("{VEC}<{}>", owned(&s.elem)?),
         other => as_written(other)?,
     })
@@ -320,9 +287,9 @@ pub fn check_type_at(ty: &Type, place: Place) -> syn::Result<()> {
     reject_parcelable_holder(ty, place)?;
     reject_nested_arrays(ty)?;
     if matches!(place, Place::Out | Place::Inout) {
-        check_out_capable(ty, place.word())?;
+        check_out_capable(ty, place)?;
     }
-    check_array_elements(ty, place.word())?;
+    check_array_elements(ty, place)?;
     reject_nested_option(ty)?;
     reject_generic_arg_shape(ty)?;
     // A signature's `self::`/`Self` is refused anyway, so the advice below must not name one.
@@ -357,7 +324,7 @@ fn cycle_box(ty: &Type, place: Place) -> Option<&Type> {
     if !matches!(place, Place::Field) {
         return None;
     }
-    let inner = unwrap_group(named_generic(unwrap_group(ty), "Option").and_then(first_type_arg)?);
+    let inner = unwrap_group(generic_type_arg(ty, "Option")?);
     let boxed = unwrap_group(std_box_arg(inner)?);
     let user_path = matches!(boxed, Type::Path(p) if p.qself.is_none())
         && !is_primitive(boxed)
@@ -382,7 +349,7 @@ pub(crate) fn std_box_arg(ty: &Type) -> Option<&Type> {
     if !is_std {
         return None;
     }
-    named_generic(ty, "Box").and_then(first_type_arg)
+    generic_type_arg(ty, "Box")
 }
 
 fn reject_any_box(ty: &Type) -> syn::Result<()> {
@@ -402,18 +369,7 @@ fn reject_any_box(ty: &Type) -> syn::Result<()> {
         Type::Reference(r) => reject_any_box(&r.elem),
         Type::Slice(s) => reject_any_box(&s.elem),
         Type::Array(a) => reject_any_box(&a.elem),
-        Type::Path(p) => {
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            reject_any_box(t)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
+        Type::Path(p) => path_type_args(&p.path).try_for_each(reject_any_box),
         _ => Ok(()),
     }
 }
@@ -467,31 +423,23 @@ pub fn check_supported(ty: &Type) -> syn::Result<()> {
             }
             reject_inner_references(&r.elem)
         }
-        Type::Path(p) => {
-            let last = p.path.segments.last();
-            if let Some(seg) = last {
-                if seg.ident == "Option" {
-                    if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                        if let Some(Type::Reference(inner)) = first_type_arg(args).map(unwrap_group)
-                        {
-                            if inner.lifetime.is_some() || inner.mutability.is_some() {
-                                return Err(syn::Error::new_spanned(
-                                    ty,
-                                    "a nullable argument borrows immutably and without a named \
-                                     lifetime — use `Option<&str>`, or `Option<&[T]>` for an \
-                                     array (whose non-primitive elements each carry an \
-                                     `Option` of their own: `Option<&[Option<String>]>`)",
-                                ));
-                            }
-                            reject_borrowed_container(&inner.elem, true)?;
-                            return reject_inner_references(&inner.elem);
-                        }
-                    }
-                }
+        other => {
+            let Some(Type::Reference(inner)) = generic_type_arg(other, "Option").map(unwrap_group)
+            else {
+                return reject_inner_references(other);
+            };
+            if inner.lifetime.is_some() || inner.mutability.is_some() {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "a nullable argument borrows immutably and without a named \
+                     lifetime — use `Option<&str>`, or `Option<&[T]>` for an \
+                     array (whose non-primitive elements each carry an \
+                     `Option` of their own: `Option<&[Option<String>]>`)",
+                ));
             }
-            reject_inner_references(ty)
+            reject_borrowed_container(&inner.elem, true)?;
+            reject_inner_references(&inner.elem)
         }
-        other => reject_inner_references(other),
     }
 }
 
@@ -513,16 +461,7 @@ pub fn reject_non_argument(ty: &Type) -> syn::Result<()> {
         Type::Array(a) => reject_non_argument(&a.elem),
         // Never below `Strong<dyn IFoo>`: that `dyn` is the one legal trait object.
         Type::Path(p) if named_generic(ty, "Strong").is_none() => {
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            reject_non_argument(t)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
+            path_type_args(&p.path).try_for_each(reject_non_argument)
         }
         _ => Ok(()),
     }
@@ -539,28 +478,17 @@ fn check_scalar_names_at(ty: &Type, element: bool) -> syn::Result<()> {
         Type::Reference(r) => check_scalar_names_at(&r.elem, element),
         Type::Slice(s) => check_scalar_names_at(&s.elem, true),
         Type::Array(a) => check_scalar_names_at(&a.elem, true),
-        Type::Path(_) => {
-            if let Some(inner) = named_generic(ty, "Vec").and_then(first_type_arg) {
+        Type::Path(p) => {
+            if let Some(inner) = generic_type_arg(ty, "Vec") {
                 return check_scalar_names_at(inner, true);
             }
             // An `Option` wraps, so its argument sits in the same place it does.
-            if let Some(inner) = named_generic(ty, "Option").and_then(first_type_arg) {
+            if let Some(inner) = generic_type_arg(ty, "Option") {
                 return check_scalar_names_at(inner, element);
             }
             let Some(name) = plain_name(ty) else {
                 // `Box<u128>` or `Pair<u32>`: the argument is a scalar in its own right.
-                if let Type::Path(p) = ty {
-                    for seg in &p.path.segments {
-                        if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                            for arg in &args.args {
-                                if let GenericArgument::Type(t) = arg {
-                                    check_scalar_names_at(t, false)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(());
+                return path_type_args(&p.path).try_for_each(|t| check_scalar_names_at(t, false));
             };
             // `byte` is `i8` as a scalar, `u8` as an element (`array_type_name`), never swapped.
             if element && name == "i8" {
@@ -687,18 +615,7 @@ pub fn reject_inner_references(ty: &Type) -> syn::Result<()> {
         )),
         Type::Slice(s) => reject_inner_references(&s.elem),
         Type::Array(a) => reject_inner_references(&a.elem),
-        Type::Path(p) => {
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            reject_inner_references(t)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
+        Type::Path(p) => path_type_args(&p.path).try_for_each(reject_inner_references),
         _ => Ok(()),
     }
 }
@@ -771,15 +688,34 @@ fn first_type_arg(args: &syn::AngleBracketedGenericArguments) -> Option<&Type> {
     })
 }
 
+/// The `T` of a `name<T>` whose last path segment is `name`.
+pub(crate) fn generic_type_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
+    named_generic(ty, name).and_then(first_type_arg)
+}
+
+/// Every type argument of every segment, in source order.
+fn path_type_args(path: &syn::Path) -> impl Iterator<Item = &Type> {
+    path.segments
+        .iter()
+        .filter_map(|seg| match &seg.arguments {
+            PathArguments::AngleBracketed(args) => Some(args.args.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|arg| match arg {
+            GenericArgument::Type(t) => Some(t),
+            _ => None,
+        })
+}
+
 /// `Vec<T>` behind any references, matched structurally so `std::vec::Vec<T>` counts.
 pub fn vec_elem(ty: &Type) -> Option<&Type> {
-    named_generic(peel(ty), "Vec").and_then(first_type_arg)
+    generic_type_arg(peel(ty), "Vec")
 }
 
 /// `Option<Vec<T>>`, ignoring any leading references.
 pub fn option_vec_elem(ty: &Type) -> Option<&Type> {
-    let inner = named_generic(peel(ty), "Option").and_then(first_type_arg)?;
-    vec_elem(inner)
+    vec_elem(option_inner(ty)?)
 }
 
 /// A length-carrying out parameter: `Vec<T>` or `Option<Vec<T>>`.
@@ -789,12 +725,12 @@ pub fn is_variable_array(ty: &Type) -> bool {
 
 /// `Option<T>`, ignoring any leading references.
 pub(crate) fn option_inner(ty: &Type) -> Option<&Type> {
-    named_generic(peel(ty), "Option").and_then(first_type_arg)
+    generic_type_arg(peel(ty), "Option")
 }
 
 /// An `Option<ParcelFileDescriptor>` array element.
 fn is_option_pfd(ty: &Type) -> bool {
-    let Some(inner) = named_generic(unwrap_group(ty), "Option").and_then(first_type_arg) else {
+    let Some(inner) = generic_type_arg(ty, "Option") else {
         return false;
     };
     plain_name(inner).is_some_and(|n| n == "ParcelFileDescriptor")
@@ -806,27 +742,31 @@ pub fn out_pfd_null_guard(ty: &Type) -> Option<usize> {
     if let Some(elem) = vec_elem(ty) {
         return is_option_pfd(elem).then_some(0);
     }
+    let (dims, elem) = under_fixed_dims(ty);
+    (dims > 0 && is_option_pfd(elem)).then(|| dims - 1)
+}
+
+/// How many `[_; N]` layers `ty` opens with, and the element under them.
+fn under_fixed_dims(ty: &Type) -> (usize, &Type) {
     let mut dims = 0usize;
     let mut elem = ty;
     while let Type::Array(a) = unwrap_group(elem) {
         dims += 1;
         elem = &a.elem;
     }
-    (dims > 0 && is_option_pfd(elem)).then(|| dims - 1)
+    (dims, elem)
 }
 
 /// `ParcelableHolder` anywhere in `ty`, however wrapped.
 pub fn mentions_parcelable_holder(ty: &Type) -> bool {
     match unwrap_group(ty) {
-        Type::Path(p) => p.path.segments.iter().any(|seg| {
-            seg.ident == "ParcelableHolder"
-                || match &seg.arguments {
-                    PathArguments::AngleBracketed(args) => args.args.iter().any(
-                        |a| matches!(a, GenericArgument::Type(t) if mentions_parcelable_holder(t)),
-                    ),
-                    _ => false,
-                }
-        }),
+        Type::Path(p) => {
+            p.path
+                .segments
+                .iter()
+                .any(|s| s.ident == "ParcelableHolder")
+                || path_type_args(&p.path).any(mentions_parcelable_holder)
+        }
         Type::Reference(r) => mentions_parcelable_holder(&r.elem),
         Type::Slice(s) => mentions_parcelable_holder(&s.elem),
         Type::Array(a) => mentions_parcelable_holder(&a.elem),
@@ -876,19 +816,24 @@ fn lacks_default(ty: &Type) -> bool {
 
 /// The element an out array is sized or defaulted from, through every dimension.
 fn out_array_elem(ty: &Type) -> Option<&Type> {
-    let mut elem = option_vec_elem(ty).or_else(|| vec_elem(ty));
-    let mut t = elem.unwrap_or(ty);
-    while let Type::Array(a) = unwrap_group(t) {
-        t = &a.elem;
-        elem = Some(t);
+    let elem = option_vec_elem(ty).or_else(|| vec_elem(ty));
+    match under_fixed_dims(elem.unwrap_or(ty)) {
+        (0, _) => elem,
+        (_, leaf) => Some(leaf),
     }
-    elem
 }
 
-/// Reject an array nested in a way `TypeGenerator` refuses (`T[][]`, `T[N][]`, `T[][N]`).
-fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
+/// The type's own `Option` argument, if it has one, and the type an array would start at.
+fn array_start(ty: &Type) -> (Option<&Type>, &Type) {
     let outer = unwrap_group(peel(ty));
-    let mut elem = option_inner(outer).map_or(outer, |inner| unwrap_group(peel(inner)));
+    let nullable = option_inner(outer);
+    let start = nullable.map_or(outer, |inner| unwrap_group(peel(inner)));
+    (nullable, start)
+}
+
+/// Under every `Vec`, slice and array layer: the leaf, the layer count, whether one is variable.
+fn array_leaf(start: &Type) -> (&Type, usize, bool) {
+    let mut elem = unwrap_group(start);
     let mut dims = 0usize;
     let mut variable = false;
     loop {
@@ -907,6 +852,13 @@ fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
         }
         dims += 1;
     }
+    (elem, dims, variable)
+}
+
+/// Reject an array nested in a way `TypeGenerator` refuses (`T[][]`, `T[N][]`, `T[][N]`).
+fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
+    let (_, start) = array_start(ty);
+    let (elem, dims, variable) = array_leaf(start);
     if dims > 1 && variable {
         return Err(syn::Error::new_spanned(
             ty,
@@ -931,46 +883,25 @@ fn reject_nested_arrays(ty: &Type) -> syn::Result<()> {
 }
 
 /// Reject an array element spelling `.aidl` does not render for this direction.
-pub fn check_array_elements(ty: &Type, direction: &str) -> syn::Result<()> {
-    let outer = unwrap_group(peel(ty));
-    let nullable = option_inner(outer);
-    let start = nullable.map_or(outer, |inner| unwrap_group(peel(inner)));
+fn check_array_elements(ty: &Type, place: Place) -> syn::Result<()> {
+    let (nullable, start) = array_start(ty);
     let fixed = matches!(start, Type::Array(_));
 
-    let mut elem = start;
-    let mut is_array = false;
-    loop {
-        if let Some(inner) = vec_elem(elem) {
-            elem = unwrap_group(inner);
-            is_array = true;
-            continue;
-        }
-        match unwrap_group(elem) {
-            Type::Slice(s) => {
-                elem = unwrap_group(&s.elem);
-                is_array = true;
-            }
-            Type::Array(a) => {
-                elem = unwrap_group(&a.elem);
-                is_array = true;
-            }
-            _ => break,
-        }
-    }
-    if !is_array {
+    let (elem, dims, _) = array_leaf(start);
+    if dims == 0 {
         return Ok(());
     }
-    let field = direction == "field";
-    let (article, label) = match direction {
-        "return" => ("a", "returned".to_string()),
-        "field" => ("a", "parcelable field".to_string()),
-        d => ("an", format!("`{d}`")),
+    let field = matches!(place, Place::Field);
+    let (article, label) = match place {
+        Place::Return => ("a", "returned".to_string()),
+        Place::Field => ("a", "parcelable field".to_string()),
+        _ => ("an", format!("`{}`", place.word())),
     };
     // Whether `.aidl` wraps each element: `nullable_element`, or `make_fixed_array`'s slots.
     let wraps = if field {
         nullable.is_some() || (fixed && lacks_default(option_inner(elem).unwrap_or(elem)))
     } else {
-        nullable.is_some() || direction == "out"
+        nullable.is_some() || matches!(place, Place::Out)
     };
     let Some(under) = option_inner(elem) else {
         if wraps && (is_string(elem) || lacks_default(elem)) {
@@ -1013,7 +944,8 @@ pub fn check_array_elements(ty: &Type, direction: &str) -> syn::Result<()> {
 }
 
 /// Reject an `out`/`inout` parameter whose type `.aidl` passes `in` only.
-pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
+fn check_out_capable(ty: &Type, place: Place) -> syn::Result<()> {
+    let direction = place.word();
     let inner = peel(ty);
     // An out parameter's own `Option` can hide a `String`.
     let named = option_inner(inner).unwrap_or(inner);
@@ -1024,7 +956,7 @@ pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
     } else if lacks_default(named) {
         // AOSP `GetArgumentAspect`: `IBinder` and an interface `in` only, a fd `in` or `inout`.
         let is_pfd = plain_name(named).is_some_and(|n| n == "ParcelFileDescriptor");
-        if is_pfd && direction == "inout" {
+        if is_pfd && matches!(place, Place::Inout) {
             return Ok(());
         }
         let (what, allowed, instead) = if is_pfd {
@@ -1049,7 +981,7 @@ pub fn check_out_capable(ty: &Type, direction: &str) -> syn::Result<()> {
         ));
     } else {
         // Only `out` starts slots empty; `inout` reads them in, fixed-size or not.
-        if direction == "out" && out_array_elem(inner).is_some_and(lacks_default) {
+        if matches!(place, Place::Out) && out_array_elem(inner).is_some_and(lacks_default) {
             return Err(syn::Error::new_spanned(
                 ty,
                 format!(
@@ -1080,18 +1012,7 @@ fn reject_nested_option(ty: &Type) -> syn::Result<()> {
         ));
     }
     match ty {
-        Type::Path(p) => {
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            reject_nested_option(t)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
+        Type::Path(p) => path_type_args(&p.path).try_for_each(reject_nested_option),
         Type::Slice(s) => reject_nested_option(&s.elem),
         Type::Array(a) => reject_nested_option(&a.elem),
         _ => Ok(()),
@@ -1107,26 +1028,20 @@ fn reject_generic_arg_shape(ty: &Type) -> syn::Result<()> {
                 .iter()
                 .all(|n| named_generic(ty, n).is_none())
                 && std_box_arg(ty).is_none();
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            let arg_ty = unwrap_group(t);
-                            let shaped = matches!(arg_ty, Type::Slice(_) | Type::Array(_))
-                                || named_generic(arg_ty, "Vec").is_some()
-                                || named_generic(arg_ty, "Option").is_some();
-                            if user && shaped {
-                                return Err(syn::Error::new_spanned(
-                                    t,
-                                    "`.aidl` names a type argument bare — it refuses an array, \
-                                     a `List` or `@nullable` there, so this has no `.aidl` \
-                                     form; wrap it in a parcelable of its own",
-                                ));
-                            }
-                            reject_generic_arg_shape(t)?;
-                        }
-                    }
+            for t in path_type_args(&p.path) {
+                let arg_ty = unwrap_group(t);
+                let shaped = matches!(arg_ty, Type::Slice(_) | Type::Array(_))
+                    || named_generic(arg_ty, "Vec").is_some()
+                    || named_generic(arg_ty, "Option").is_some();
+                if user && shaped {
+                    return Err(syn::Error::new_spanned(
+                        t,
+                        "`.aidl` names a type argument bare — it refuses an array, a `List` or \
+                         `@nullable` there, so this has no `.aidl` form; wrap it in a parcelable \
+                         of its own",
+                    ));
                 }
+                reject_generic_arg_shape(t)?;
             }
             Ok(())
         }
@@ -1150,17 +1065,7 @@ pub fn reject_nullable_primitive(ty: &Type) -> syn::Result<()> {
     }
     // `&[Option<i32>]` is the `Vec<Option<i32>>` shape, so slices and arrays recurse too.
     match ty {
-        Type::Path(p) => {
-            for seg in &p.path.segments {
-                if let PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let GenericArgument::Type(t) = arg {
-                            reject_nullable_primitive(t)?;
-                        }
-                    }
-                }
-            }
-        }
+        Type::Path(p) => path_type_args(&p.path).try_for_each(reject_nullable_primitive)?,
         Type::Slice(s) => reject_nullable_primitive(&s.elem)?,
         Type::Array(a) => reject_nullable_primitive(&a.elem)?,
         _ => {}

@@ -2426,50 +2426,6 @@ fn scripted_faults() {
     usage.report(&mut fleet, "scripted faults");
 }
 
-/// An `rsb_hub` of the test's own, killed when dropped (X10). `RSB_HUB_BIN` replaces the binary,
-/// `target/debug/rsb_hub` by default, as for `tests/reconnect_hub_restart.rs`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-struct OwnHub(Child);
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl OwnHub {
-    fn start() -> Self {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let bin = std::env::var_os("RSB_HUB_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| manifest.join("../target/debug/rsb_hub"));
-        let child = Command::new(&bin)
-            .arg("--config")
-            .arg(manifest.join("policy/permissive.toml"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|err| panic!("spawn {}: {err}", bin.display()));
-        let deadline = Instant::now() + READY;
-        // Up once it answers a lookup as the context manager.
-        while rsbinder::hub::default()
-            .and_then(|sm| sm.try_get_service("none").map_err(StatusCode::from))
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "rsb_hub did not come up");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Self(child)
-    }
-
-    fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl Drop for OwnHub {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
 /// Plan 15 fleet test X10 (F-D4, F-D9): the service manager killed and started again under the
 /// fleet. Connections go on without it; the new one tells nothing to the watches made on the old
 /// one (plan 15 D8, §12.5). Then each node does what an application does: the T1–T4 producers
@@ -2489,7 +2445,8 @@ fn hub_restarts() {
         "another rsb_hub is running; stop it first (this test owns the context manager)"
     );
     init();
-    let mut own = OwnHub::start();
+    // An `rsb_hub` of the test's own, killed when dropped (X10).
+    let mut own = tests::harness::spawn_hub(READY);
     let usage = Usage::start();
     let (mut fleet, topology) = start_fleet("hub");
     let none = HashMap::new();
@@ -2500,7 +2457,7 @@ fn hub_restarts() {
     let before = last_seqs(&fleet, &topology, all);
     let killed = now_ns();
     own.kill();
-    own = OwnHub::start();
+    own = tests::harness::spawn_hub(READY);
     let restarted = now_ns();
     fleet.watch("X10 new hub", Duration::from_secs(2)).unwrap();
     advanced(&mut fleet, "X10 records without the hub", &before).unwrap();

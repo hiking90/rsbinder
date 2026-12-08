@@ -21,58 +21,19 @@ use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
-use std::time::Duration;
 
+use common::{expected_sum, policy, read_all, write_all, COUNT, WAIT};
 use rsbinder_fmq::{
     AttachPolicy, Error, Flavor, Grantor, MessageQueue, UnsyncCreate, UnsyncRead, UnsyncReader,
     UnsyncStart, UnsyncWriter,
 };
 
-const COUNT: u32 = 5000;
 const CAPACITY: usize = 64;
-const WAIT: Option<Duration> = Some(Duration::from_secs(10));
 
 fn peer() -> Command {
     let path = std::env::var_os("RSBINDER_FMQ_LIBFMQ_PEER")
         .expect("RSBINDER_FMQ_LIBFMQ_PEER: build it with tests/cpp/build_host_peer.sh");
     Command::new(path)
-}
-
-fn policy() -> AttachPolicy {
-    AttachPolicy::new(1 << 16).require_event_flag(true)
-}
-
-fn expected_sum() -> u64 {
-    (0..COUNT).map(u64::from).sum()
-}
-
-fn write_all(q: &mut MessageQueue<u32>) {
-    let mut next = 0u32;
-    let mut batch = [0u32; 5];
-    while next < COUNT {
-        let n = batch.len().min((COUNT - next) as usize);
-        for slot in &mut batch[..n] {
-            *slot = next;
-            next += 1;
-        }
-        q.write_blocking(&batch[..n], WAIT).expect("write_blocking");
-    }
-}
-
-fn read_all(q: &mut MessageQueue<u32>) {
-    let mut next = 0u32;
-    let mut buf = [0u32; 7];
-    let mut sum = 0u64;
-    while next < COUNT {
-        let n = buf.len().min((COUNT - next) as usize);
-        q.read_blocking(&mut buf[..n], WAIT).expect("read_blocking");
-        for &v in &buf[..n] {
-            assert_eq!(v, next);
-            sum += u64::from(v);
-            next += 1;
-        }
-    }
-    assert_eq!(sum, expected_sum());
 }
 
 /// S1: rsbinder creates; libfmq reads. Its attach resets the counters, so writes wait for it.

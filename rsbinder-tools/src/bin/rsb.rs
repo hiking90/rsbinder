@@ -290,17 +290,10 @@ fn cmd_connection(name: &str) -> ExitCode {
 /// The names under `prefix` of the topic registry `rsb_hub` serves with its `topic` feature.
 #[cfg(feature = "topic")]
 fn cmd_topics(prefix: &str) -> ExitCode {
-    let resolver = match rsbinder_topic::registry::RegistryResolver::find() {
-        Ok(resolver) => resolver,
-        Err(status) => {
-            eprintln!(
-                "rsb: no topic registry: {status} (rsb_hub serves one with its `topic` \
-                 feature, to callers its policy lets find it)"
-            );
-            return ExitCode::from(exit::ERR);
-        }
-    };
-    print_topics(resolver.list(prefix))
+    match rsbinder_tools::topic_cmd::registry() {
+        Ok(resolver) => print_topics(resolver.list(prefix)),
+        Err(code) => ExitCode::from(code),
+    }
 }
 
 #[cfg(feature = "topic")]
@@ -712,13 +705,7 @@ fn commands() -> clap::Command {
                         .value_parser(["add", "find", "list"])
                         .help("The permission"),
                 )
-                .arg(
-                    clap::Arg::new("name")
-                        .value_name("NAME")
-                        .required(true)
-                        .index(3)
-                        .help("The service name"),
-                ),
+                .arg(name_arg("The service name").index(3)),
         )
         .subcommand(
             clap::Command::new("dump")

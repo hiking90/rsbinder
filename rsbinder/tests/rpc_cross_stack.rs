@@ -242,8 +242,8 @@ fn registration_refuses_a_remote_binder() {
     let proxy = pair.remote_root();
 
     // Bound but never run: registration guards need no accept loop.
-    let path = SockPath::new("reg");
-    let server = RpcServer::setup_unix_server(&path.0).expect("bind");
+    let path = SockPath::new("rsb_xstack_reg");
+    let server = RpcServer::setup_unix_server(path.path()).expect("bind");
     assert_eq!(
         server.set_root(proxy.clone()).unwrap_err(),
         StatusCode::InvalidOperation,
@@ -256,8 +256,8 @@ fn registration_refuses_a_remote_binder() {
     );
     // A local binder still registers; a root and a directory need a server each.
     server.set_root(local_root()).expect("local root accepted");
-    let dir_path = SockPath::new("reg_dir");
-    let dir = RpcServer::setup_unix_server(&dir_path.0).expect("bind");
+    let dir_path = SockPath::new("rsb_xstack_reg_dir");
+    let dir = RpcServer::setup_unix_server(dir_path.path()).expect("bind");
     dir.add_service("gw", local_root())
         .expect("local service accepted");
 
@@ -278,30 +278,9 @@ fn registration_refuses_a_remote_binder() {
     session.set_root(local_root()).expect("local root accepted");
 }
 
-/// Socket path that unlinks itself on drop, even after a failed assertion.
-struct SockPath(std::path::PathBuf);
+mod common;
 
-impl SockPath {
-    fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "rsb_xstack_{}_{}_{}.sock",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        SockPath(p)
-    }
-}
-
-impl Drop for SockPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+use common::SockPath;
 
 /// AC-22.5: the fixture root is local, so the refusals above are not vacuous.
 #[test]

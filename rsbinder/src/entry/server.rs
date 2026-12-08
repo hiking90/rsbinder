@@ -385,11 +385,7 @@ impl Server {
     }
 
     fn reject(&self, what: &str) -> StatusCode {
-        log::error!(
-            "rsbinder::serve: option `{what}` does not apply to {:?}",
-            self.uri.endpoint
-        );
-        StatusCode::BadValue
+        super::not_applicable("rsbinder::serve", what, &self.uri.endpoint)
     }
 
     /// Pool before names: a registered name always has a looper, even when a later one fails.

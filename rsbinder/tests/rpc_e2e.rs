@@ -44,6 +44,12 @@ use rsbinder::{
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
 
+mod common;
+#[cfg(feature = "rpc-tls")]
+mod tls_fixtures;
+
+use common::{read_status, rpc_of};
+
 // ---- interface definitions (hand-written minimal fixture) -----------
 
 const ISMOKE_DESC: &str = "rsbinder.test.ISmoke";
@@ -206,22 +212,6 @@ impl Remotable for BnChild {
 }
 
 // ---- hand-written client proxies (drive RpcProxy directly) ----------
-
-fn rpc_of(b: &SIBinder) -> &RpcProxy {
-    (**b)
-        .as_any()
-        .downcast_ref::<RpcProxy>()
-        .expect("client binder must be an RpcProxy")
-}
-
-fn read_status(reply: &mut Parcel) -> Result<()> {
-    let st: Status = reply.read()?;
-    if st.is_ok() {
-        Ok(())
-    } else {
-        Err(StatusCode::from(st))
-    }
-}
 
 struct SmokeProxy(SIBinder);
 impl SmokeProxy {
@@ -431,14 +421,8 @@ fn binder_read_after_session_close_is_dead_object() {
 }
 
 /// Up to two seconds for `f`; the last evaluation is the verdict.
-fn poll_until(mut f: impl FnMut() -> bool) -> bool {
-    for _ in 0..400 {
-        if f() {
-            return true;
-        }
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    f()
+fn poll_until(f: impl FnMut() -> bool) -> bool {
+    common::poll_until(std::time::Duration::from_secs(2), f)
 }
 
 /// A served `mem` pair: the server (with its serve thread) and a client session holding the root.
@@ -1297,47 +1281,17 @@ fn a_oneway_only_client_drains_past_the_hold_android13plus_tcp_debug() {
 #[cfg(feature = "rpc-tls")]
 mod tls_flood {
     use super::*;
-    use rsbinder::rpc::rustls::pki_types::pem::PemObject;
-    use rsbinder::rpc::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use rsbinder::rpc::transport::TlsTransport;
-    use std::sync::Arc;
-
-    const CA: &str = include_str!("tls_fixtures/ca.crt");
-    const SRV_CRT: &str = include_str!("tls_fixtures/srv.crt");
-    const SRV_KEY: &str = include_str!("tls_fixtures/srv.key");
-
-    fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
-        CertificateDer::pem_slice_iter(pem.as_bytes())
-            .collect::<std::result::Result<_, _>>()
-            .expect("parse certs")
-    }
 
     /// TLS over a small-buffered unix socketpair, both handshakes done.
     fn small_tls_ends() -> Ends {
         let (s_srv, s_cli) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let (s_srv, s_cli) = (small_buffers(s_srv), small_buffers(s_cli));
-        let srv_cfg = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    certs(SRV_CRT),
-                    PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).expect("key"),
-                )
-                .expect("server config"),
-        );
+        let srv_cfg = tls_fixtures::server_config(tls_fixtures::SRV_CRT, tls_fixtures::SRV_KEY);
         let server = thread::spawn(move || {
             TlsTransport::accept_stream(Box::new(s_srv), srv_cfg).expect("server handshake")
         });
-        let mut roots = RootCertStore::empty();
-        for c in certs(CA) {
-            roots.add(c).expect("add ca");
-        }
-        let cli_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let cli_cfg = tls_fixtures::client_config_trusting(tls_fixtures::CA);
         let client = TlsTransport::connect_stream(Box::new(s_cli), "localhost", cli_cfg)
             .expect("client handshake");
         (

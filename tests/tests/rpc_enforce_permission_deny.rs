@@ -30,10 +30,8 @@
 
 #![cfg(feature = "rpc")]
 
-use std::thread;
-
 use rsbinder::rpc::transport::{MemTransport, UnixTransport};
-use rsbinder::rpc::{AddressSpace, RpcSession, RpcTransport};
+use rsbinder::rpc::RpcTransport;
 use rsbinder::{ExceptionCode, Interface, SIBinder};
 
 include!(concat!(env!("OUT_DIR"), "/rpc_perm_guard.rs"));
@@ -69,15 +67,7 @@ fn root() -> SIBinder {
 }
 
 fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
-    let server = RpcSession::new(server_t, AddressSpace::Acceptor).expect("RpcSession::new");
-    server.set_root(root()).expect("set_root");
-    let server_for_thread = server.clone();
-    let handle = thread::spawn(move || {
-        let _ = server_for_thread.serve_blocking();
-    });
-
-    {
-        let client = RpcSession::new(client_t, AddressSpace::Initiator).expect("RpcSession::new");
+    tests::harness::with_served_pair(root(), server_t, client_t, |client| {
         let sib = client.get_root().expect("get_root");
         let guard = <dyn IRpcPermGuard as rsbinder::FromIBinder>::try_from(sib)
             .expect("generated BpRpcPermGuard resolves from an RPC binder");
@@ -101,9 +91,7 @@ fn run(server_t: Box<dyn RpcTransport>, client_t: Box<dyn RpcTransport>) {
         // The un-annotated method is unaffected — deny is per-arm, not
         // per-interface.
         assert_eq!(guard.r#echo("hi").unwrap(), "hi");
-    }
-
-    handle.join().expect("server thread");
+    });
 }
 
 #[test]

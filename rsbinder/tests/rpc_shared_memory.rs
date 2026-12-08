@@ -19,9 +19,7 @@
 
 use std::sync::Arc;
 
-use rsbinder::rpc::{
-    FileDescriptorTransportMode as FdMode, RpcServer, RpcServerHandle, RpcSession,
-};
+use rsbinder::rpc::FileDescriptorTransportMode as FdMode;
 use rsbinder::shared_memory::{
     export_heap, BpMemory, BpMemoryHeap, HeapCache, IMemory, IMemoryHeap, MemoryBase, MemoryDealer,
     MemoryHeapBase, FLAG_READ_ONLY,
@@ -35,85 +33,13 @@ fn page() -> usize {
     rustix::param::page_size()
 }
 
-/// Server + connector; Android binds an abstract name (`shell` can't bind in /data/local/tmp).
-struct Bound {
-    server: Arc<RpcServer>,
-    #[cfg(not(target_os = "android"))]
-    path: std::path::PathBuf,
-    #[cfg(target_os = "android")]
-    name: Vec<u8>,
-}
+mod bound;
+mod common;
 
-impl Bound {
-    fn new(tag: &str) -> Self {
-        let uniq = format!(
-            "rsb_shm_{}_{}_{}",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        #[cfg(not(target_os = "android"))]
-        {
-            let mut path = std::env::temp_dir();
-            path.push(format!("{uniq}.sock"));
-            let server = RpcServer::setup_unix_server(&path).expect("bind");
-            Self { server, path }
-        }
-        #[cfg(target_os = "android")]
-        {
-            let name = uniq.into_bytes();
-            let server = RpcServer::setup_unix_server_abstract(&name).expect("bind abstract");
-            // The android13plus client below speaks the versioned wire.
-            server.set_android13plus(1);
-            Self { server, name }
-        }
-    }
+use bound::Bound;
 
-    /// Start serving; returns the handle that ends the server.
-    fn run(&self) -> RpcServerHandle {
-        let bg = self.server.run_background().expect("run_background");
-        #[cfg(not(target_os = "android"))]
-        for _ in 0..400 {
-            if self.path.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        bg
-    }
-
-    /// Connect a client, negotiating `Unix` fd mode when `fd_mode`.
-    fn connect(&self, fd_mode: bool) -> RpcSession {
-        #[cfg(not(target_os = "android"))]
-        {
-            let client = RpcSession::setup_unix_client(&self.path).expect("connect");
-            if fd_mode {
-                assert_eq!(
-                    client.negotiate_fd_transport(FdMode::Unix).unwrap(),
-                    FdMode::Unix
-                );
-            }
-            client
-        }
-        #[cfg(target_os = "android")]
-        {
-            use rsbinder::rpc::RpcClientConfig;
-            let mut cfg = RpcClientConfig::unix_abstract(&self.name, 1);
-            if fd_mode {
-                cfg = cfg.fd_mode(FdMode::Unix);
-            }
-            RpcSession::setup_client_android13plus_with_config(cfg).expect("connect abstract")
-        }
-    }
-
-    fn finish(self, bg: RpcServerHandle) {
-        let _ = bg.stop_and_join();
-        #[cfg(not(target_os = "android"))]
-        let _ = std::fs::remove_file(&self.path);
-    }
+fn bound(tag: &str) -> Bound {
+    Bound::new(format!("rsb_shm_{tag}_{}", common::unique()))
 }
 
 /// Server state: the owner heap plus the exported `IMemory` root.
@@ -141,7 +67,7 @@ fn serve(flags: u32) -> Served {
 
 #[test]
 fn imemory_window_roundtrips_over_uds_with_fd_mode() {
-    let bound = Bound::new("ok");
+    let bound = bound("ok");
     bound.server.set_supported_fd_modes(&[FdMode::Unix]);
     let served = serve(0);
     bound
@@ -198,7 +124,7 @@ fn imemory_window_roundtrips_over_uds_with_fd_mode() {
 
 #[test]
 fn read_only_heap_is_read_only_at_the_client() {
-    let bound = Bound::new("ro");
+    let bound = bound("ro");
     bound.server.set_supported_fd_modes(&[FdMode::Unix]);
     let served = serve(FLAG_READ_ONLY);
     // The owner may still write.
@@ -232,7 +158,7 @@ fn read_only_heap_is_read_only_at_the_client() {
 /// A bare `IMemoryHeap` root (no `IMemory`) maps, and its proxy works through the trait.
 #[test]
 fn bare_imemoryheap_root_maps() {
-    let bound = Bound::new("heap");
+    let bound = bound("heap");
     bound.server.set_supported_fd_modes(&[FdMode::Unix]);
     let heap = Arc::new(MemoryHeapBase::new(page(), 0).unwrap());
     bound
@@ -262,7 +188,7 @@ fn bare_imemoryheap_root_maps() {
 /// No mutual fd mode: `HEAP_ID`'s reply fails to serialize; the client errors (no panic, no map).
 #[test]
 fn heap_fd_rejected_without_fd_mode() {
-    let bound = Bound::new("nofd");
+    let bound = bound("nofd");
     let served = serve(0);
     bound
         .server
@@ -316,7 +242,7 @@ impl Remotable for BnAllocs {
 /// Plan 4-7a Phase D: three `IMemory` allocations, one `HeapCache` mapping, each at its offset.
 #[test]
 fn dealer_allocations_share_one_mapping_through_heap_cache() {
-    let bound = Bound::new("dealer");
+    let bound = bound("dealer");
     bound.server.set_supported_fd_modes(&[FdMode::Unix]);
     let dealer = MemoryDealer::new(page() * 4, 0).unwrap();
     let allocs: Vec<_> = (0..3)
@@ -335,10 +261,7 @@ fn dealer_allocations_share_one_mapping_through_heap_cache() {
 
     let client = bound.connect(true);
     let root = client.get_root().unwrap();
-    let rp = (*root)
-        .as_any()
-        .downcast_ref::<rsbinder::rpc::RpcProxy>()
-        .expect("RpcProxy");
+    let rp = common::rpc_of(&root);
     let cache = HeapCache::new();
     let mut heaps = Vec::new();
     for i in 0..3i32 {

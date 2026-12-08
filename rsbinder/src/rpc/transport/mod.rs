@@ -12,23 +12,11 @@
 //! hypervisor VM isolation; `tls` trusts a certificate; the gated
 //! `tcp_debug` backend trusts **nothing** and is debug/interop only.
 //!
-//! The separate frame API ([`send_frame`](RpcTransport::send_frame) /
-//! [`recv_frame`](RpcTransport::recv_frame)), which no session calls,
-//! frames on the transport side. Every stream backend (`unix`,
-//! `tcp_debug`, `vsock`, `tls`) keeps the trait's defaults, which frame on
-//! top of its raw calls, so the frame API has that backend's raw send and
-//! read rules (deadlines, a slow peer); the in-process `mem` backend frames
-//! implicitly (one channel message == one frame).
-//!
-//! The shared stream frame is `u32 little-endian length | <length> body
-//! bytes`, with no magic and no self-sync: the length alone delimits the
-//! frame and is bounded by `MAX_FRAME_LEN` before allocation. Frames do not
-//! interleave because a connection has one writer at a time: every send,
-//! a `DEC_STRONG` from `RpcProxy::drop` included, goes out on a slot its
-//! thread holds (`session.rs` `ConnGuard`, `exclusive_tid`), so a frame
-//! written in more than one call stays whole. The default `send_frame` builds
-//! the length and the body into one buffer for one `send_raw`: over `tls`
-//! two sends would let a `close_notify` from `shutdown` land between them.
+//! A message's body is bounded by `MAX_FRAME_LEN` before allocation. Messages
+//! do not interleave because a connection has one writer at a time: every
+//! send, a `DEC_STRONG` from `RpcProxy::drop` included, goes out on a slot its
+//! thread holds (`session.rs` `ConnGuard`, `exclusive_tid`), so a message
+//! written in more than one call stays whole.
 //!
 //! The trait is **synchronous / blocking** (matches android-12 r34's
 //! blocking-thread model). An `async` adapter can be layered *on top*
@@ -36,12 +24,11 @@
 //!
 //! # Short reads and writes
 //!
-//! A frame header read that sees EOF before any byte is a clean
+//! A message header read that sees EOF before any byte is a clean
 //! [`RpcError::EndOfStream`]; a partial header then EOF is
 //! [`RpcError::Truncated`]. A transport that can tell an unclean end apart
 //! ([`RpcError::UncleanEndOfStream`], TLS with no `close_notify`) reports it
-//! as itself before any progress and as `Truncated` after: mid-frame, the
-//! stream position is what is lost. Once the header is committed, any short
+//! as itself at any position. Once the header is committed, any short
 //! body read has lost the position too: `Truncated` if the stream ended,
 //! [`RpcError::DeadlineMidFrame`] if a read deadline cut it.
 //!
@@ -187,41 +174,7 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 /// ones every session calls: `send_raw`, `recv_raw`, [`shutdown`](Self::shutdown)
 /// (the session's end runs it on every connection), `peer_identity` and
 /// `describe`. A transport that implements only those opens a session.
-///
-/// [`send_frame`](Self::send_frame) / [`recv_frame`](Self::recv_frame) are a
-/// separate length-prefixed message API that no session calls. Their
-/// defaults frame on top of the raw calls (`u32` little-endian length, then
-/// the body; see the module doc); a transport with its own message
-/// boundary, such as a channel, overrides them.
 pub trait RpcTransport: Send + Sync {
-    /// Send exactly one logical frame: a `u32` little-endian length and
-    /// the body.
-    ///
-    /// The default builds both into one buffer and hands it to one
-    /// [`send_raw`](Self::send_raw), so a frame stays whole under the
-    /// one-writer-per-connection rule (module doc). A body longer than
-    /// [`MAX_FRAME_LEN`] is [`RpcError::FrameTooLarge`] before anything
-    /// is sent.
-    fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-        self.send_raw(&encode_frame(buf)?)
-    }
-
-    /// Receive exactly one logical frame.
-    ///
-    /// A clean peer close with nothing pending is
-    /// [`RpcError::EndOfStream`]; a header received but body short is
-    /// [`RpcError::Truncated`]. Never panics or loops forever on a
-    /// hostile peer.
-    ///
-    /// The default reads the frame [`send_frame`](Self::send_frame)'s
-    /// default writes through [`recv_raw`](Self::recv_raw), classifying
-    /// short reads as the module doc's "Short reads and writes" says, and
-    /// refuses a declared length above [`MAX_FRAME_LEN`] before
-    /// allocating.
-    fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-        read_frame_with(|buf| self.recv_raw(buf))
-    }
-
     /// The other end's identity, as established by this transport.
     ///
     /// This is the RPC equivalent of kernel binder's
@@ -424,8 +377,7 @@ pub trait RpcTransport: Send + Sync {
     }
 
     /// Shut the connection down in both directions: wake a reader blocked
-    /// in [`recv_frame`](Self::recv_frame) / [`recv_raw`](Self::recv_raw)
-    /// and make this end's later sends fail. (The *peer's* sends are the
+    /// in [`recv_raw`](Self::recv_raw) and make this end's later sends fail. (The *peer's* sends are the
     /// platform's business — a Linux `AF_UNIX` peer gets `EPIPE` at once,
     /// a macOS one has its writes accepted and discarded, a TCP peer on
     /// either sees the reset on a later write; it reads the end of stream
@@ -475,10 +427,9 @@ pub trait RpcTransport: Send + Sync {
 
     /// Whether this transport can actually carry file descriptors.
     ///
-    /// Default `false`, matching the fd-rejecting defaults of
-    /// [`send_frame_with_fds`](Self::send_frame_with_fds) /
+    /// Default `false`, matching the fd-rejecting default of
     /// [`send_raw_with_fds`](Self::send_raw_with_fds): a backend that
-    /// does not override those cannot pass an fd whatever fd mode the
+    /// does not override it cannot pass an fd whatever fd mode the
     /// session negotiated, and `SCM_RIGHTS` is `unix` only.
     ///
     /// **An implementor that overrides the fd send/recv methods must
@@ -493,38 +444,6 @@ pub trait RpcTransport: Send + Sync {
     /// later connection that answers differently.
     fn supports_fd_passing(&self) -> bool {
         false
-    }
-
-    /// Send one frame plus passed file descriptors out-of-band (opt-in
-    /// `FileDescriptorTransportMode::Unix`).
-    ///
-    /// The **default rejects any fd** — so `mem`/`vsock`/`tls` are
-    /// fd-incapable *by type*, with no extra code. Only `unix` overrides
-    /// this with `SCM_RIGHTS`. An empty `fds` slice falls back to the
-    /// plain framed send.
-    fn send_frame_with_fds(
-        &self,
-        buf: &[u8],
-        fds: &[std::os::fd::BorrowedFd<'_>],
-    ) -> RpcResult<()> {
-        if fds.is_empty() {
-            self.send_frame(buf)
-        } else {
-            // A `true` predicate here would advertise FD_PASSING for a send that always fails.
-            debug_assert!(!self.supports_fd_passing());
-            Err(cannot_pass_fds())
-        }
-    }
-
-    /// Receive one frame plus any out-of-band file descriptors.
-    /// Default: never yields fds (the plain framed recv); only `unix`
-    /// overrides with `SCM_RIGHTS`.
-    ///
-    /// A process that cannot take all of a frame's fds (`MSG_CTRUNC`) gets
-    /// `Ok` with those that came, as in
-    /// [`recv_raw_with_fds`](RpcTransport::recv_raw_with_fds).
-    fn recv_frame_with_fds(&self) -> RpcResult<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
-        Ok((self.recv_frame()?, Vec::new()))
     }
 
     /// Send all of `buf` as raw bytes, with **no framing**. The real
@@ -548,9 +467,8 @@ pub trait RpcTransport: Send + Sync {
 
     /// Send raw bytes with **no framing**, passing `fds` out-of-band via
     /// `SCM_RIGHTS` (the android-13+ v1+ `Unix` FD-over-RPC path). This
-    /// is [`RpcTransport::send_raw`] + the ancillary channel of
-    /// [`RpcTransport::send_frame_with_fds`],
-    /// minus the length prefix: the real android RPC wire has none
+    /// is [`RpcTransport::send_raw`] + the ancillary channel: the android
+    /// RPC wire has no length prefix
     /// (`RpcWireHeader.bodySize` is authoritative) and AOSP rides the
     /// fds on the **first** `sendmsg` of the message
     /// (`RpcTransportRaw::interruptableWriteFully`, `sentFds`). An empty
@@ -850,36 +768,12 @@ impl fmt::Display for PeerIdentity {
     }
 }
 
-// --- Length-prefix framing shared by stream backends (module doc) ---
-
-/// The `u32` little-endian length in front of `buf`; `FrameTooLarge` past [`MAX_FRAME_LEN`].
-pub(crate) fn frame_header(buf: &[u8]) -> RpcResult<[u8; 4]> {
-    if buf.len() > MAX_FRAME_LEN {
-        return Err(RpcError::FrameTooLarge {
-            declared: buf.len(),
-            max: MAX_FRAME_LEN,
-        });
-    }
-    Ok((buf.len() as u32).to_le_bytes())
-}
-
-/// `buf` behind its [`frame_header`], in one buffer.
-fn encode_frame(buf: &[u8]) -> RpcResult<Vec<u8>> {
-    let header = frame_header(buf)?;
-    let mut framed = Vec::with_capacity(header.len() + buf.len());
-    framed.extend_from_slice(&header);
-    framed.extend_from_slice(buf);
-    Ok(framed)
-}
-
-/// Write one length-prefixed frame to a blocking stream: what `send_frame` sends, for tests.
+/// `n` bytes of `t`, as many reads as they take: `EndOfStream` before the first, `Truncated` after.
 #[cfg(test)]
-pub(crate) fn write_frame<W: std::io::Write>(w: &mut W, buf: &[u8]) -> RpcResult<()> {
-    // One buffer, one `write_all`; the slot's single writer keeps the frame whole (module doc).
-    let framed = encode_frame(buf)?;
-    w.write_all(&framed)?;
-    w.flush()?;
-    Ok(())
+pub(crate) fn recv_exact(t: &dyn RpcTransport, n: usize) -> RpcResult<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    fill_exact(&mut buf, false, |b| t.recv_raw(b)).map_err(|(e, _)| e)?;
+    Ok(buf)
 }
 
 /// Stream-backend `recv_raw`: one `read` (`Ok(0)` = EOF), `EINTR` retried, deadline → `Timeout`.
@@ -930,7 +824,7 @@ pub(crate) fn poll_one(
 pub(crate) fn set_nosigpipe(fd: std::os::fd::BorrowedFd<'_>) -> RpcResult<()> {
     rustix::net::sockopt::set_socket_nosigpipe(fd, true).map_err(|e| match e {
         rustix::io::Errno::INVAL => RpcError::EndOfStream,
-        e => std::io::Error::from(e).into(),
+        e => RpcError::os(e),
     })
 }
 
@@ -1014,16 +908,14 @@ pub(crate) fn look_every(d: std::time::Duration) -> std::time::Duration {
 /// A socket transport's read deadline, which the peer taking our bytes extends ("A slow peer").
 #[derive(Debug, Default)]
 pub(crate) struct ReadDeadline {
-    /// The `SO_RCVTIMEO` the transport last set, in nanoseconds; 0 for none.
-    limit_ns: std::sync::atomic::AtomicU64,
+    /// The `SO_RCVTIMEO` the transport last set.
+    limit: crate::rpc::deadline::AtomicDeadline,
 }
 
 impl ReadDeadline {
     /// What the transport just set as `SO_RCVTIMEO`: the read path looks only when one is armed.
     pub(crate) fn note(&self, timeout: Option<std::time::Duration>) {
-        let ns = timeout.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        self.limit_ns
-            .store(ns, std::sync::atomic::Ordering::Relaxed);
+        self.limit.store(timeout);
     }
 
     /// `read` (one blocking socket read), after waiting while the peer takes this end's bytes.
@@ -1033,14 +925,12 @@ impl ReadDeadline {
         queue: &OutQueue,
         read: impl FnOnce() -> RpcResult<T>,
     ) -> RpcResult<T> {
-        let ns = self.limit_ns.load(std::sync::atomic::Ordering::Relaxed);
-        let (Some(sock), true) = (sock, ns != 0) else {
+        let (Some(sock), Some(limit)) = (sock, self.limit.load()) else {
             return read();
         };
         let Some(mut queued) = queue.bytes(sock).filter(|q| *q > 0) else {
             return read();
         };
-        let limit = std::time::Duration::from_nanos(ns);
         let mut since = std::time::Instant::now();
         loop {
             let left = match limit.checked_sub(since.elapsed()) {
@@ -1066,19 +956,10 @@ impl ReadDeadline {
                     }
                 }
                 Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(std::io::Error::from(e).into()),
+                Err(e) => return Err(RpcError::os(e)),
             }
         }
     }
-}
-
-/// What a frame reader makes of [`RpcError::UncleanEndOfStream`] once its frame has begun.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UncleanEnd {
-    /// It stays itself: the AOSP-framing readers (`rpc` module doc "Frame-boundary reads").
-    Keep,
-    /// It becomes `Truncated`: the length-prefix readers (module doc "Short reads and writes").
-    Truncate,
 }
 
 /// Fill `buf` through `read_one`, one read a call with `Ok(0)` for the end of the stream.
@@ -1086,14 +967,13 @@ pub(crate) enum UncleanEnd {
 /// The one classification of a short read (module doc "Short reads and writes"). Before the
 /// frame has begun (`started` is false and no byte of `buf` has come), a failure stands as it
 /// is and `Ok(0)` is `EndOfStream`. After, the two that leave a frame boundary are the cut
-/// they now are: `EndOfStream` (and `Ok(0)`) is `Truncated`, `Timeout` is `DeadlineMidFrame`,
-/// and `UncleanEndOfStream` is what `unclean` says. An `Io` error is first read as [`read_raw`]
+/// they now are: `EndOfStream` (and `Ok(0)`) is `Truncated`, `Timeout` is `DeadlineMidFrame`;
+/// `UncleanEndOfStream` stays itself. An `Io` error is first read as [`read_raw`]
 /// reads an `io::Error`: `Interrupted` is read again, an armed deadline is `Timeout`, and a
 /// disconnect kind is `EndOfStream`. The `Err` carries the bytes of `buf` that came before it.
 pub(crate) fn fill_exact(
     buf: &mut [u8],
     started: bool,
-    unclean: UncleanEnd,
     mut read_one: impl FnMut(&mut [u8]) -> RpcResult<usize>,
 ) -> Result<(), (RpcError, usize)> {
     let mut got = 0;
@@ -1113,7 +993,6 @@ pub(crate) fn fill_exact(
             e if !started && got == 0 => e,
             RpcError::EndOfStream => RpcError::Truncated,
             RpcError::Timeout => RpcError::DeadlineMidFrame,
-            RpcError::UncleanEndOfStream if unclean == UncleanEnd::Truncate => RpcError::Truncated,
             e => e,
         };
         return Err((cut, got));
@@ -1249,46 +1128,9 @@ pub(crate) fn absorb_already_shut(r: std::io::Result<()>) -> RpcResult<()> {
     }
 }
 
-/// One length-prefixed frame through `read_one` (as [`fill_exact`] takes it): the header, the
-/// cap on its length before any allocation, then the body.
-pub(crate) fn read_frame_with(
-    mut read_one: impl FnMut(&mut [u8]) -> RpcResult<usize>,
-) -> RpcResult<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    fill_exact(&mut len_buf, false, UncleanEnd::Truncate, &mut read_one).map_err(|(e, _)| e)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_LEN {
-        return Err(RpcError::FrameTooLarge {
-            declared: len,
-            max: MAX_FRAME_LEN,
-        });
-    }
-    let mut body = vec![0u8; len];
-    fill_exact(&mut body, true, UncleanEnd::Truncate, &mut read_one).map_err(|(e, _)| e)?;
-    Ok(body)
-}
-
-/// Read one length-prefixed frame from a blocking stream: the fuzz entry's and the tests'.
-#[cfg(any(test, feature = "fuzzing"))]
-pub(crate) fn read_frame<R: Read>(r: &mut R) -> RpcResult<Vec<u8>> {
-    read_frame_with(|buf| read_raw(r, buf))
-}
-
-/// Decode-only entrypoint for the `rpc_frame_decode` fuzz target and
-/// the deterministic adversarial-input regression tests. Feeds
-/// arbitrary bytes through the same deframing path
-/// `recv_frame` uses. `#[doc(hidden)]`: not part of the supported API
-/// surface (and absent entirely without the `rpc` feature).
-#[cfg(any(test, feature = "fuzzing"))]
-#[doc(hidden)]
-pub fn __fuzz_decode_frame(input: &[u8]) -> RpcResult<Vec<u8>> {
-    read_frame(&mut std::io::Cursor::new(input))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     /// One read's outcome, scripted: bytes delivered, or an error.
     enum Step {
@@ -1300,10 +1142,10 @@ mod tests {
     type Classified = Result<(), (String, usize)>;
 
     /// `fill_exact` of a 4-byte buffer over `steps`.
-    fn classify(steps: &[Step], started: bool, unclean: UncleanEnd) -> Classified {
+    fn classify(steps: &[Step], started: bool) -> Classified {
         let mut steps = steps.iter();
         let mut buf = [0u8; 4];
-        fill_exact(&mut buf, started, unclean, |b| match steps.next() {
+        fill_exact(&mut buf, started, |b| match steps.next() {
             Some(Step::Bytes(n)) => Ok((*n).min(b.len())),
             Some(Step::Fail(e)) => Err(e()),
             None => panic!("read past the script"),
@@ -1319,7 +1161,6 @@ mod tests {
     fn a_short_read_is_classified_by_whether_the_frame_had_begun() {
         use std::io::ErrorKind::*;
         use Step::*;
-        use UncleanEnd::{Keep, Truncate};
         let end: fn() -> RpcError = || RpcError::EndOfStream;
         let timeout: fn() -> RpcError = || RpcError::Timeout;
         let unclean: fn() -> RpcError = || RpcError::UncleanEndOfStream;
@@ -1329,57 +1170,41 @@ mod tests {
         let timed_out: fn() -> RpcError = || RpcError::Io(TimedOut.into());
         let interrupted: fn() -> RpcError = || RpcError::Io(Interrupted.into());
         let err = |name: &str, got| Err((name.to_owned(), got));
-        let table: &[(&[Step], bool, UncleanEnd, Classified)] = &[
-            (&[Bytes(0)], false, Keep, err("EndOfStream", 0)),
-            (&[Bytes(0)], true, Keep, err("Truncated", 0)),
-            (&[Bytes(2), Bytes(0)], false, Keep, err("Truncated", 2)),
-            (&[Fail(end)], false, Keep, err("EndOfStream", 0)),
-            (&[Bytes(1), Fail(end)], false, Keep, err("Truncated", 1)),
-            (&[Fail(timeout)], false, Keep, err("Timeout", 0)),
-            (&[Fail(timeout)], true, Keep, err("DeadlineMidFrame", 0)),
+        let table: &[(&[Step], bool, Classified)] = &[
+            (&[Bytes(0)], false, err("EndOfStream", 0)),
+            (&[Bytes(0)], true, err("Truncated", 0)),
+            (&[Bytes(2), Bytes(0)], false, err("Truncated", 2)),
+            (&[Fail(end)], false, err("EndOfStream", 0)),
+            (&[Bytes(1), Fail(end)], false, err("Truncated", 1)),
+            (&[Fail(timeout)], false, err("Timeout", 0)),
+            (&[Fail(timeout)], true, err("DeadlineMidFrame", 0)),
             (
                 &[Bytes(3), Fail(timeout)],
                 false,
-                Keep,
                 err("DeadlineMidFrame", 3),
             ),
-            (&[Fail(would_block)], false, Keep, err("Timeout", 0)),
-            (&[Fail(would_block)], true, Keep, err("DeadlineMidFrame", 0)),
-            (&[Fail(broken_pipe)], false, Keep, err("EndOfStream", 0)),
-            (&[Fail(broken_pipe)], true, Keep, err("Truncated", 0)),
-            (&[Fail(timed_out)], false, Keep, err("Io", 0)),
-            (&[Bytes(1), Fail(timed_out)], false, Keep, err("Io", 1)),
-            (
-                &[Fail(unclean)],
-                false,
-                Truncate,
-                err("UncleanEndOfStream", 0),
-            ),
-            (&[Fail(unclean)], true, Keep, err("UncleanEndOfStream", 0)),
-            (&[Fail(unclean)], true, Truncate, err("Truncated", 0)),
+            (&[Fail(would_block)], false, err("Timeout", 0)),
+            (&[Fail(would_block)], true, err("DeadlineMidFrame", 0)),
+            (&[Fail(broken_pipe)], false, err("EndOfStream", 0)),
+            (&[Fail(broken_pipe)], true, err("Truncated", 0)),
+            (&[Fail(timed_out)], false, err("Io", 0)),
+            (&[Bytes(1), Fail(timed_out)], false, err("Io", 1)),
+            (&[Fail(unclean)], false, err("UncleanEndOfStream", 0)),
+            (&[Fail(unclean)], true, err("UncleanEndOfStream", 0)),
             (
                 &[Bytes(2), Fail(unclean)],
                 false,
-                Truncate,
-                err("Truncated", 2),
+                err("UncleanEndOfStream", 2),
             ),
-            (
-                &[Bytes(2), Fail(protocol)],
-                false,
-                Truncate,
-                err("Protocol", 2),
-            ),
-            (&[Fail(interrupted), Bytes(4)], false, Keep, Ok(())),
-            (&[Bytes(1), Bytes(1), Bytes(2)], true, Keep, Ok(())),
+            (&[Bytes(2), Fail(protocol)], false, err("Protocol", 2)),
+            (&[Fail(interrupted), Bytes(4)], false, Ok(())),
+            (&[Bytes(1), Bytes(1), Bytes(2)], true, Ok(())),
         ];
-        for (i, (steps, started, unclean, expected)) in table.iter().enumerate() {
-            assert_eq!(&classify(steps, *started, *unclean), expected, "row {i}");
+        for (i, (steps, started, expected)) in table.iter().enumerate() {
+            assert_eq!(&classify(steps, *started), expected, "row {i}");
         }
         // An empty buffer reads nothing, whatever the stream would say.
-        assert!(fill_exact(&mut [], true, Keep, |_| -> RpcResult<usize> {
-            panic!("no read")
-        })
-        .is_ok());
+        assert!(fill_exact(&mut [], true, |_| -> RpcResult<usize> { panic!("no read") }).is_ok());
     }
 
     /// Fds with no byte are a cut frame; the cap counts every read's fds together.
@@ -1398,91 +1223,6 @@ mod tests {
         );
         assert!(matches!(read(&mut [0; 1]), Ok(1)));
         assert!(matches!(read(&mut [0; 1]), Err(RpcError::Protocol(_))));
-    }
-
-    #[test]
-    fn frame_roundtrip_over_cursor() {
-        for size in [0usize, 1, 4, 64, 4096, 1 << 20] {
-            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let mut buf = Vec::new();
-            write_frame(&mut buf, &payload).expect("write");
-            let got = read_frame(&mut std::io::Cursor::new(&buf)).expect("read");
-            assert_eq!(got, payload, "roundtrip mismatch at size {size}");
-        }
-    }
-
-    #[test]
-    fn two_frames_back_to_back_preserve_order() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, b"first").unwrap();
-        write_frame(&mut buf, b"second").unwrap();
-        let mut cur = std::io::Cursor::new(&buf);
-        assert_eq!(read_frame(&mut cur).unwrap(), b"first");
-        assert_eq!(read_frame(&mut cur).unwrap(), b"second");
-    }
-
-    /// Adversarial headers are rejected without allocating, panicking or looping (as the fuzzer).
-    #[test]
-    fn hostile_frame_headers_are_rejected_safely() {
-        // Declared u32::MAX, no body: rejected pre-allocation.
-        let huge = u32::MAX.to_le_bytes();
-        assert!(matches!(
-            __fuzz_decode_frame(&huge),
-            Err(RpcError::FrameTooLarge { .. })
-        ));
-
-        // Declared MAX_FRAME_LEN + 1.
-        let over = ((MAX_FRAME_LEN + 1) as u32).to_le_bytes();
-        assert!(matches!(
-            __fuzz_decode_frame(&over),
-            Err(RpcError::FrameTooLarge { .. })
-        ));
-
-        // Empty input: clean peer-closed, no header at all.
-        assert!(matches!(
-            __fuzz_decode_frame(&[]),
-            Err(RpcError::EndOfStream)
-        ));
-
-        // Partial header (2 of 4 bytes): truncated, not a panic.
-        assert!(matches!(
-            __fuzz_decode_frame(&[1, 0]),
-            Err(RpcError::Truncated)
-        ));
-
-        // Header says 8 bytes, only 3 present: truncated body.
-        let mut framed = 8u32.to_le_bytes().to_vec();
-        framed.extend_from_slice(&[1, 2, 3]);
-        assert!(matches!(
-            __fuzz_decode_frame(&framed),
-            Err(RpcError::Truncated)
-        ));
-
-        // A run of zero-length frames must not spin or panic.
-        let zeros = vec![0u8; 4 * 1000];
-        let mut cur = std::io::Cursor::new(&zeros[..]);
-        for _ in 0..1000 {
-            assert_eq!(read_frame(&mut cur).unwrap(), Vec::<u8>::new());
-        }
-    }
-
-    #[test]
-    fn write_frame_rejects_oversize_payload() {
-        // `Trap` panics on any write: reaching it means the length guard did not fire.
-        struct Trap;
-        impl Write for Trap {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                panic!("oversize payload must be rejected before any write");
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let big = vec![0u8; MAX_FRAME_LEN + 1];
-        assert!(matches!(
-            write_frame(&mut Trap, &big),
-            Err(RpcError::FrameTooLarge { .. })
-        ));
     }
 
     /// `tcp_liveness`'s socket options, read back with `getsockopt`.
@@ -1556,9 +1296,9 @@ mod tests {
             |r: RpcResult<_>| matches!(r, Err(RpcError::Io(e)) if e.kind() == ErrorKind::TimedOut);
 
         let mut dead = Fails(ErrorKind::TimedOut);
-        assert!(lost(read_frame(&mut dead).map(drop)));
+        assert!(lost(read_raw(&mut dead, &mut [0; 4])));
         assert!(matches!(
-            read_frame(&mut Fails(ErrorKind::WouldBlock)),
+            read_raw(&mut Fails(ErrorKind::WouldBlock), &mut [0; 4]),
             Err(RpcError::Timeout)
         ));
     }

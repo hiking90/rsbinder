@@ -221,10 +221,7 @@ pub enum RpcError {
     /// The stream ended without the transport's own close signal — a TLS
     /// session whose TCP stream ended with no `close_notify`. It arrives at
     /// a frame boundary or part-way through one, and the position is not
-    /// assumed intact either way (the length-prefix readers behind
-    /// `send_frame` / `recv_frame` promote it to
-    /// [`Truncated`](Self::Truncated) mid-frame; the AOSP-framing ones every
-    /// session uses leave it as itself). Kept apart from [`EndOfStream`](Self::EndOfStream)
+    /// assumed intact either way. Kept apart from [`EndOfStream`](Self::EndOfStream)
     /// because on the one backend built for untrusted networks this is
     /// exactly what a truncation attack looks like; a plain socket has no
     /// close signal to miss and never reports it. The transport's own
@@ -324,6 +321,13 @@ impl std::error::Error for RpcError {
             RpcError::Io(e) => Some(e),
             _ => None,
         }
+    }
+}
+
+impl RpcError {
+    /// A raw OS error, folded as `From<std::io::Error>` folds it.
+    pub(crate) fn os(e: rustix::io::Errno) -> Self {
+        std::io::Error::from(e).into()
     }
 }
 

@@ -172,28 +172,11 @@ fn make_mock_accessor(mock: MockAccessor) -> SIBinder {
 
 // ---- harness helpers ------------------------------------------------
 
-fn tmp_sock(tag: &str) -> PathBuf {
-    // Unique per test, PID and time; short prefix for macOS's 104-byte `sun_path`.
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "rsb_acc_{tag}_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    p
-}
+mod common;
 
-fn wait_for_sock(path: &PathBuf) {
-    for _ in 0..200 {
-        if path.exists() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("server socket {path:?} did not appear in time");
+fn tmp_sock(tag: &str) -> PathBuf {
+    // A short prefix, for macOS's 104-byte `sun_path`.
+    common::sock_path(&format!("rsb_acc_{tag}"))
 }
 
 /// `RpcServer` (android-13+ wire, max=2 ⇒ android-16 v2) serving `EchoSvc`; drop stops it.
@@ -213,7 +196,6 @@ impl EchoServerGuard {
         server.set_max_threads(2).expect("set_max_threads");
         server.set_root(make_echo(calls.clone())).expect("set_root");
         let bg = server.run_background().expect("run_background");
-        wait_for_sock(&path);
         EchoServerGuard {
             path,
             calls,
@@ -243,10 +225,7 @@ fn rpc_echo(root: &SIBinder, s: &str) -> Result<String> {
     let mut reply = rp
         .submit_transact(TX_ECHO, &data, 0)?
         .ok_or(StatusCode::UnexpectedNull)?;
-    let st: Status = reply.read()?;
-    if !st.is_ok() {
-        return Err(StatusCode::from(st));
-    }
+    common::read_status(&mut reply)?;
     reply.read::<String>()
 }
 

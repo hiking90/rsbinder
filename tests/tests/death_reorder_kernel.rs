@@ -22,13 +22,12 @@
 
 #![cfg(any(target_os = "linux", target_os = "android", feature = "broker"))]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rsbinder::*;
+use tests::harness::{reconnect_service_bin, spawn_reconnect_service, KillOnDrop};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -36,36 +35,9 @@ fn service_name(tag: &str) -> String {
     format!("rsb.test.deathorder.{tag}.{}", std::process::id())
 }
 
-fn service_bin() -> std::ffi::OsString {
-    std::env::var_os("RSB_RECONNECT_SERVICE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_reconnect_service").into())
-}
-
-struct Service(Child);
-impl Service {
-    fn start(name: &str) -> Self {
-        let mut child = Command::new(service_bin())
-            .args([name, "death"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn reconnect_service");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("read ready");
-        assert_eq!(line.trim(), "ready");
-        Service(child)
-    }
-
-    fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        self.kill();
-    }
+fn start_service(name: &str) -> KillOnDrop {
+    let bin = reconnect_service_bin(env!("CARGO_BIN_EXE_reconnect_service"));
+    spawn_reconnect_service(bin, &[name, "death"])
 }
 
 /// Signals once on death.
@@ -104,8 +76,8 @@ fn new_link_hears_the_death(tag: &str, link_while_queued: bool) -> bool {
         service_name(&format!("{tag}.subject")),
         service_name(&format!("{tag}.hook")),
     );
-    let mut subject = Service::start(&b_name);
-    let mut hook_service = Service::start(&c_name);
+    let mut subject = start_service(&b_name);
+    let mut hook_service = start_service(&c_name);
 
     // The subject's first proxy, linked, so its drop queues a clear.
     let old = hub::check_service(&b_name).expect("subject registered");
@@ -126,6 +98,7 @@ fn new_link_hears_the_death(tag: &str, link_while_queued: bool) -> bool {
 
     // The hook's death runs `DropOnLooper` on a looper: the old proxy drops there.
     hook_service.kill();
+
     dropped_rx
         .recv_timeout(WAIT)
         .expect("the old proxy dropped on a looper");

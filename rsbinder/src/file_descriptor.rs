@@ -321,19 +321,12 @@ pub(crate) fn read_bare_fd(parcel: &mut Parcel) -> Result<OwnedFd> {
 impl Serialize for ParcelFileDescriptor {
     fn serialize(&self, parcel: &mut Parcel) -> Result<()> {
         // `[1][hasComm=0][fd]` (`AParcel_writeParcelFileDescriptor`); R34/v0 RPC: `[1][idx]`.
-        let dup = dup_for_parcel(parcel, self.0.as_fd())?;
-        #[cfg(feature = "rpc")]
-        if let Some(profile) = rpc_fd_profile(parcel)? {
-            parcel.write::<i32>(&1)?; // not-null marker / present
-            if profile == RpcFdProfile::V1Plus {
-                parcel.write::<i32>(&0)?; // hasComm = 0 (no comm fd)
-            }
-            return write_bare_owned_fd(parcel, dup);
+        let profile = rpc_fd_profile(parcel)?;
+        let dup = dup_cloexec(self.0.as_fd())?;
+        parcel.write::<i32>(&1)?; // not-null marker / present
+        if profile != Some(RpcFdProfile::V0) {
+            parcel.write::<i32>(&0)?; // hasComm = 0 (no comm fd)
         }
-
-        // Not null
-        parcel.write::<i32>(&1)?;
-        parcel.write::<i32>(&0)?;
         write_bare_owned_fd(parcel, dup)
     }
 }
@@ -396,10 +389,17 @@ fn send_detached(comm_fd: BorrowedFd<'_>) {
     const DETACHED: i32 = 2;
     let notice = DETACHED.to_be_bytes();
     // A sender that already closed its end must not fail the fd: AOSP only logs.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(not(target_vendor = "apple"))]
     let flags = rustix::net::SendFlags::NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = rustix::net::SendFlags::empty();
+    // No `MSG_NOSIGNAL` in rustix on Apple. XNU refuses `SO_NOSIGPIPE` once the peer closed: no send.
+    #[cfg(target_vendor = "apple")]
+    let flags = {
+        if let Err(e) = rustix::net::sockopt::set_socket_nosigpipe(comm_fd, true) {
+            log::error!("the comm fd takes no DETACHED status: {e}");
+            return;
+        }
+        rustix::net::SendFlags::empty()
+    };
     loop {
         match rustix::net::send(comm_fd, &notice, flags) {
             Ok(n) if n == notice.len() => break,
@@ -503,6 +503,25 @@ mod tests {
     use std::os::fd::FromRawFd;
 
     use super::*;
+
+    /// In a child with `SIGPIPE` at `SIG_DFL`: a sender that closed its comm socket ends nothing.
+    #[test]
+    // Not on s390x: CI runs it under qemu-user with no binfmt entry, so the child cannot start.
+    #[cfg(not(target_arch = "s390x"))]
+    fn a_detach_notice_to_a_closed_sender_raises_no_signal() {
+        const CHILD: &str = "RSB_PFD_SIGPIPE_CHILD";
+        const NAME: &str =
+            "file_descriptor::tests::a_detach_notice_to_a_closed_sender_raises_no_signal";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: restores the default disposition; this child runs no other test.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            let (ours, sender) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            drop(sender);
+            send_detached(ours.as_fd());
+            return;
+        }
+        crate::tests::rerun_alone(NAME, CHILD);
+    }
 
     /// Plan 10-3 AC-3.4: the adapters behave as `std::fs::File`'s do, which callers assume.
     #[test]

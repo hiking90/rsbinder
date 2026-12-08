@@ -114,10 +114,7 @@
 //! length) followed by the body, and the handshake structs are written as
 //! raw fixed-size structs (AOSP `RpcState::rpcSend`/`rpcRec` —
 //! `interruptableWriteFully`/`ReadFully` of iovecs, no framing). android-12
-//! frames its messages the same way. This is distinct from the
-//! `RpcTransport::send_frame` framing, which prepends a `u32` length
-//! (the trait's default) — that prefix is an rsbinder-ism a real
-//! android peer neither writes nor expects, and no `RpcSession` uses it.
+//! frames its messages the same way.
 //!
 //! The `*_aosp_message*` and handshake helpers operate directly on a byte
 //! stream (`Read + Write`), so they are wire-identical to a genuine
@@ -146,8 +143,8 @@
 //! deadline stands as itself; after, the stream position is lost —
 //! `Truncated` if the stream ended, `DeadlineMidFrame` if a read deadline
 //! of this end's cut it (the kernel's `ETIMEDOUT` is a lost connection, not
-//! a deadline; see `transport::is_timeout`). An unclean end stays itself
-//! here (`UncleanEnd::Keep`). Fds that arrive with no byte are a cut message.
+//! a deadline; see `transport::is_timeout`). An unclean end stays itself.
+//! Fds that arrive with no byte are a cut message.
 //!
 //! ## Address projection
 //!
@@ -221,7 +218,7 @@
 use std::io::{Read, Write};
 
 use super::address::RpcAddress;
-use super::transport::{fill_exact, gathering_fds, read_raw, UncleanEnd, MAX_FRAME_LEN};
+use super::transport::{fill_exact, gathering_fds, read_raw, MAX_FRAME_LEN};
 use super::wire::{
     encode_header, header_body_size, split_frame, WireCodec, WireMessage, WireReply, WireReplyRef,
     WireTransaction, WireTransactionRef, WIRE_HEADER_LEN,
@@ -795,7 +792,7 @@ fn read_exact_into<R: Read>(r: &mut R, buf: &mut [u8]) -> RpcResult<()> {
 
 /// `read_exact_into` whose failure also carries how many bytes arrived before it.
 fn read_exact_into_counted<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<(), (RpcError, usize)> {
-    fill_exact(buf, false, UncleanEnd::Keep, |b| read_raw(r, b))
+    fill_exact(buf, false, |b| read_raw(r, b))
 }
 
 /// Write one message **AOSP-faithfully**: `msg` is the codec output
@@ -845,20 +842,14 @@ fn read_aosp_message_with(
     gate: impl FnOnce(&[u8]) -> RpcResult<()>,
 ) -> RpcResult<Vec<u8>> {
     let mut header = [0u8; WIRE_HEADER_LEN];
-    fill_exact(&mut header, false, UncleanEnd::Keep, &mut read_one).map_err(|(e, _)| e)?;
+    fill_exact(&mut header, false, &mut read_one).map_err(|(e, _)| e)?;
     gate(&header)?;
     let body_size = header_body_size(&header)?;
     // One allocation for header + body (module doc "Raw framing").
     let mut out = vec![0u8; WIRE_HEADER_LEN + body_size];
     out[..WIRE_HEADER_LEN].copy_from_slice(&header);
     // The header counts as progress: an end or deadline here is mid-message.
-    fill_exact(
-        &mut out[WIRE_HEADER_LEN..],
-        true,
-        UncleanEnd::Keep,
-        read_one,
-    )
-    .map_err(|(e, _)| e)?;
+    fill_exact(&mut out[WIRE_HEADER_LEN..], true, read_one).map_err(|(e, _)| e)?;
     Ok(out)
 }
 
@@ -1757,41 +1748,6 @@ mod tests {
             }
             assert_eq!(srv.join().expect("server thread"), expect);
         }
-
-        // A transport with only the required raw calls frames through the trait defaults.
-        use crate::rpc::transport::{PeerIdentity, RpcTransport};
-        struct RawOnly(UnixTransport);
-        impl RpcTransport for RawOnly {
-            fn send_raw(&self, buf: &[u8]) -> RpcResult<()> {
-                self.0.send_raw(buf)
-            }
-            fn recv_raw(&self, buf: &mut [u8]) -> RpcResult<usize> {
-                self.0.recv_raw(buf)
-            }
-            fn peer_identity(&self) -> PeerIdentity {
-                PeerIdentity::Anonymous
-            }
-            fn describe(&self) -> &str {
-                "raw-only"
-            }
-            fn shutdown(&self) -> RpcResult<()> {
-                self.0.shutdown()
-            }
-        }
-        let (a, b) = UnixTransport::pair().expect("unix pair");
-        let (a, b) = (RawOnly(a), RawOnly(b));
-        a.send_frame(b"framed").expect("default send_frame");
-        assert_eq!(b.recv_frame().expect("default recv_frame"), b"framed");
-        // The defaults speak the bundled backends' frame: a `u32` LE length, then the body.
-        a.send_frame(b"xy").expect("default send_frame");
-        let mut raw = [0u8; 6];
-        let mut got = 0;
-        while got < raw.len() {
-            got += b.recv_raw(&mut raw[got..]).expect("raw read");
-        }
-        assert_eq!(raw, [2, 0, 0, 0, b'x', b'y']);
-        a.shutdown().expect("shutdown");
-        assert!(matches!(b.recv_frame(), Err(RpcError::EndOfStream)));
     }
 
     /// Attach handshake is byte-exact to AOSP; see module doc "Mutation gates".

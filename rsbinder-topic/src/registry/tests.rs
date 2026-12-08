@@ -75,6 +75,11 @@ fn key(id: u32) -> K {
     }
 }
 
+/// A binder of the table's own process: no handle, so no death link.
+fn local(id: u32) -> K {
+    K { id, handle: None }
+}
+
 #[derive(Default)]
 struct Fake {
     linked: Vec<u64>,
@@ -197,17 +202,7 @@ fn withdraw_takes_back_only_the_callers_own_topic() {
 fn each_map_is_bounded_apart() {
     let (mut table, mut links) = (T::new(), Fake::default());
     for i in 0..MAX_NAMES as u32 {
-        advertise(
-            &mut table,
-            &mut links,
-            1,
-            &format!("t{i}"),
-            K {
-                id: i,
-                handle: None,
-            },
-        )
-        .unwrap();
+        advertise(&mut table, &mut links, 1, &format!("t{i}"), local(i)).unwrap();
     }
     let full = advertise(&mut table, &mut links, 1, "more", key(1));
     assert_eq!(full, Err(Refused::Limit));
@@ -219,32 +214,11 @@ fn each_map_is_bounded_apart() {
         Err(Refused::Limit)
     );
     // Replacing a held name is no new one.
-    assert_eq!(
-        advertise(
-            &mut table,
-            &mut links,
-            1,
-            "t0",
-            K {
-                id: 99,
-                handle: None
-            }
-        ),
-        Ok(0)
-    );
+    assert_eq!(advertise(&mut table, &mut links, 1, "t0", local(99)), Ok(0));
 
     let (mut table, mut links) = (T::new(), Fake::default());
     for i in 0..MAX_NAMES as u32 {
-        watch(
-            &mut table,
-            &mut links,
-            &format!("w{i}"),
-            K {
-                id: i,
-                handle: None,
-            },
-        )
-        .unwrap();
+        watch(&mut table, &mut links, &format!("w{i}"), local(i)).unwrap();
     }
     assert_eq!(
         watch(&mut table, &mut links, "more", key(1)),
@@ -252,16 +226,7 @@ fn each_map_is_bounded_apart() {
     );
     assert_eq!(advertise(&mut table, &mut links, 1, "more", key(2)), Ok(0));
     for i in 1..MAX_WATCHERS as u32 {
-        watch(
-            &mut table,
-            &mut links,
-            "w0",
-            K {
-                id: 100_000 + i,
-                handle: None,
-            },
-        )
-        .unwrap();
+        watch(&mut table, &mut links, "w0", local(100_000 + i)).unwrap();
     }
     assert_eq!(
         watch(&mut table, &mut links, "w0", key(5)),
@@ -285,17 +250,7 @@ fn an_empty_watch_list_leaves_the_map() {
 fn a_list_is_in_order_under_its_prefix_and_of_names_with_a_topic() {
     let (mut table, mut links) = (T::new(), Fake::default());
     for name in ["s.b", "s.a", "t.a", "s"] {
-        advertise(
-            &mut table,
-            &mut links,
-            1,
-            name,
-            K {
-                id: 0,
-                handle: None,
-            },
-        )
-        .unwrap_or_else(|_| panic!("{name}"));
+        advertise(&mut table, &mut links, 1, name, local(0)).unwrap_or_else(|_| panic!("{name}"));
     }
     watch(&mut table, &mut links, "s.c", key(20)).unwrap();
     watch(&mut table, &mut links, "s.a", key(21)).unwrap();
@@ -328,17 +283,7 @@ fn a_death_link_is_one_per_handle_and_given_up_with_its_last_use() {
     table.unwatch("b", &[key(20)], &mut links);
     assert_eq!(links.unlinked, [10, 20]);
     // A binder of this process has no handle and no link.
-    advertise(
-        &mut table,
-        &mut links,
-        1,
-        "c",
-        K {
-            id: 30,
-            handle: None,
-        },
-    )
-    .unwrap();
+    advertise(&mut table, &mut links, 1, "c", local(30)).unwrap();
     assert_eq!(links.linked, [10, 20, 11]);
 }
 
@@ -451,7 +396,10 @@ fn a_busy_failure_owes_the_notice_and_another_does_not() {
         Some(now + Duration::from_secs(1))
     );
     let counts = table.counts();
-    assert_eq!((counts.sent, counts.failed, counts.owed), (1, 2, 1));
+    assert_eq!(
+        (counts.notices_sent, counts.notices_failed, counts.owed),
+        (1, 2, 1)
+    );
     // Owed already: a second failure keeps the one entry.
     assert!(!table.sent("a", &key(100), 2, Sent::Busy, now));
     assert_eq!(table.owed(), 1);
@@ -477,7 +425,7 @@ fn an_owed_notice_is_sent_again_ever_later_up_to_thirty_seconds() {
     assert_eq!(table.next_due(), Some(at));
     table.retried("a", &key(100), 1, Sent::Delivered, at);
     assert_eq!((table.owed(), table.next_due()), (0, None));
-    assert_eq!(table.counts().retried, 8);
+    assert_eq!(table.counts().notices_retried, 8);
 }
 
 #[test]
@@ -565,30 +513,21 @@ fn past_the_bound_a_failure_is_counted_and_not_owed() {
     let now = Instant::now();
     for name in 0..2 {
         for w in 0..MAX_WATCHERS as u32 {
-            let watcher = K {
-                id: name * 1000 + w,
-                handle: None,
-            };
+            let watcher = local(name * 1000 + w);
             watch(&mut table, &mut links, &format!("n{name}"), watcher).unwrap();
         }
-        let topic = K {
-            id: 9000 + name,
-            handle: None,
-        };
+        let topic = local(9000 + name);
         advertise(&mut table, &mut links, 1, &format!("n{name}"), topic).unwrap();
     }
     for name in 0..2 {
         for w in 0..MAX_WATCHERS as u32 {
-            let watcher = K {
-                id: name * 1000 + w,
-                handle: None,
-            };
+            let watcher = local(name * 1000 + w);
             table.sent(&format!("n{name}"), &watcher, 1, Sent::Busy, now);
         }
     }
     let counts = table.counts();
     assert_eq!(
-        (counts.owed, counts.dropped),
+        (counts.owed, counts.owed_dropped),
         (MAX_OWED, MAX_WATCHERS as u64 * 2 - MAX_OWED as u64)
     );
 }
@@ -634,7 +573,6 @@ impl Rng {
 #[test]
 fn every_sequence_of_changes_keeps_the_maps_in_step() {
     let names = ["a", "b", "c", "d", "e"];
-    let local = |id| K { id, handle: None };
     let topics = [key(10), key(11), key(12), key(13), local(1), local(2)];
     let mut watchers: Vec<K> = (20..28).map(key).collect();
     watchers.extend([local(3), local(4)]);
@@ -763,23 +701,11 @@ struct Recorder {
     failures: Mutex<VecDeque<StatusCode>>,
 }
 
-impl Interface for Recorder {}
-
-impl ITopicWatcher for Recorder {
-    fn r#onAdvertised(
-        &self,
-        name: &str,
-        _: &Strong<dyn ITopic>,
-        generation: i64,
-    ) -> BinderResult<()> {
-        if let Some(failure) = self.failures.lock().unwrap().pop_front() {
-            return Err(failure.into());
-        }
-        self.heard
-            .lock()
-            .unwrap()
-            .push((name.to_owned(), generation));
-        Ok(())
+impl Recorder {
+    /// Fail the next `times` sends.
+    fn fail(&self, times: usize) {
+        let failures = std::iter::repeat_n(StatusCode::FailedTransaction, times);
+        self.failures.lock().unwrap().extend(failures);
     }
 }
 
@@ -798,10 +724,15 @@ impl ITopicWatcher for Shared {
     fn r#onAdvertised(
         &self,
         name: &str,
-        topic: &Strong<dyn ITopic>,
+        _: &Strong<dyn ITopic>,
         generation: i64,
     ) -> BinderResult<()> {
-        self.0.r#onAdvertised(name, topic, generation)
+        if let Some(failure) = self.0.failures.lock().unwrap().pop_front() {
+            return Err(failure.into());
+        }
+        let mut heard = self.0.heard.lock().unwrap();
+        heard.push((name.to_owned(), generation));
+        Ok(())
     }
 }
 
@@ -1018,11 +949,7 @@ fn a_notice_that_found_no_room_is_sent_again_and_the_thread_ends() {
     registry.shared.hooks.lock().unwrap().alive = Some(alive.clone());
     let (watcher, heard) = recorder();
     registry.shared.watch_as(&caller(2), "a", &watcher).unwrap();
-    heard
-        .failures
-        .lock()
-        .unwrap()
-        .push_back(StatusCode::FailedTransaction);
+    heard.fail(1);
     let started = Instant::now();
     registry
         .shared
@@ -1057,11 +984,7 @@ fn an_owed_notice_the_retry_thread_finds_refused_is_not_sent_and_the_thread_ends
     drop(hooks);
     let (watcher, heard) = recorder();
     registry.shared.watch_as(&caller(2), "a", &watcher).unwrap();
-    heard
-        .failures
-        .lock()
-        .unwrap()
-        .push_back(StatusCode::FailedTransaction);
+    heard.fail(1);
     registry
         .shared
         .advertise_as(&caller(1), "a", &topic())
@@ -1113,11 +1036,7 @@ fn a_retry_thread_whose_judgement_panicked_leaves_the_next_send_to_start_another
     let (other, _) = recorder();
     shared.watch_as(&caller(2), "a", &stuck).unwrap();
     shared.watch_as(&caller(2), "b", &other).unwrap();
-    heard
-        .failures
-        .lock()
-        .unwrap()
-        .push_back(StatusCode::FailedTransaction);
+    heard.fail(1);
     let mut hooks = shared.hooks.lock().unwrap();
     hooks.alive = Some(alive.clone());
     // After the change's judgement: the retry thread's panics.
@@ -1194,11 +1113,7 @@ fn the_retry_judges_outside_the_locks_and_lets_the_order_lock_go_between_sends()
     let mut heard = Vec::new();
     for w in 0..2 {
         let (watcher, recorder) = recorder();
-        recorder
-            .failures
-            .lock()
-            .unwrap()
-            .push_back(StatusCode::FailedTransaction);
+        recorder.fail(1);
         registry.shared.watch_as(&caller(2), "a", &watcher).unwrap();
         heard.push((watcher, recorder, w));
     }
@@ -1229,11 +1144,7 @@ fn a_retry_thread_with_a_watcher_that_never_takes_its_notice_ends_with_the_regis
     registry.shared.hooks.lock().unwrap().alive = Some(alive.clone());
     let (watcher, heard) = recorder();
     registry.shared.watch_as(&caller(2), "a", &watcher).unwrap();
-    heard
-        .failures
-        .lock()
-        .unwrap()
-        .extend([StatusCode::FailedTransaction; 100]);
+    heard.fail(100);
     registry
         .shared
         .advertise_as(&caller(1), "a", &topic())

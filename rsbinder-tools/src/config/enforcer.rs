@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock};
 use rsbinder::Caller;
 
 use super::parse::Config;
-use super::policy::{Permission, Subject, TopicPermission};
+use super::policy::{Governed, Permission, TopicPermission};
 use crate::nss::{GroupCache, Origin, MAX_ID};
 
 /// Applies a [`Policy`](super::policy::Policy) to live callers.
@@ -107,17 +107,6 @@ impl Enforcer {
         self.groups.held()
     }
 
-    /// Resolve `uid` into the subject the evaluator matches against.
-    ///
-    /// This is the memoized view; [`check_uid`](Self::check_uid) is the
-    /// entry point that re-reads the groups on a deny.
-    pub fn subject_for(&self, uid: u32) -> Subject {
-        Subject {
-            uid,
-            gids: (*self.groups.gids_for(uid)).clone(),
-        }
-    }
-
     /// May `uid` exercise `permission` on `name`?
     ///
     /// A deny that a group rule could have turned into an allow is judged
@@ -125,39 +114,8 @@ impl Enforcer {
     /// may be incomplete (see [`GroupCache`]); that re-read happens at most
     /// once per [`GroupCache::MIN_REVALIDATE`] per uid.
     pub fn check_uid(&self, permission: Permission, name: &str, uid: u32) -> bool {
-        self.check_uid_in(&self.config(), permission, name, uid)
-    }
-
-    /// [`check_uid`](Self::check_uid) against `config`, a snapshot the
-    /// caller took with [`config`](Self::config): several judgements of one
-    /// transaction then see one configuration, a `SIGHUP` between them
-    /// notwithstanding.
-    pub fn check_uid_in(
-        &self,
-        config: &Config,
-        permission: Permission,
-        name: &str,
-        uid: u32,
-    ) -> bool {
-        self.check_uid_of(config, permission, name, uid, Origin::Caller)
-    }
-
-    /// [`check_uid_in`](Self::check_uid_in) for a uid of either [`Origin`].
-    fn check_uid_of(
-        &self,
-        config: &Config,
-        permission: Permission,
-        name: &str,
-        uid: u32,
-        origin: Origin,
-    ) -> bool {
-        let policy = &config.policy;
-        self.judge(
-            uid,
-            origin,
-            |gids| policy.check_parts(permission, name, uid, gids),
-            || policy.group_could_grant(permission, name, uid),
-        )
+        let config = self.config();
+        self.judge(&config.policy, permission, name, uid, Origin::Caller)
     }
 
     /// May `uid` exercise `permission` on the topic name `name`? Judged as
@@ -165,37 +123,34 @@ impl Enforcer {
     /// [`Config::topics`].
     ///
     /// Each call reads the configuration in force; there is no snapshot form
-    /// like [`check_uid_in`](Self::check_uid_in). The topic registry asks
+    /// like [`check_in`](Self::check_in). The topic registry asks
     /// once per judgement (`RegistryAccess::allows`), so the judgements of
     /// one of its calls, a list's gate and its per-name filter, can fall on
     /// both sides of a `SIGHUP`.
     pub fn check_topic_uid(&self, permission: TopicPermission, name: &str, uid: u32) -> bool {
-        let config = self.config();
-        let topics = &config.topics;
-        self.judge(
-            uid,
-            Origin::Caller,
-            |gids| topics.check_parts(permission, name, uid, gids),
-            || topics.group_could_grant(permission, name, uid),
-        )
+        self.judge(&self.config().topics, permission, name, uid, Origin::Caller)
     }
 
-    /// `allows` on the memoized groups, then on re-read ones if a group could lift the deny.
-    fn judge(
+    /// `rules` on the memoized groups, then on re-read ones if a group could lift the deny.
+    fn judge<G: Governed>(
         &self,
+        rules: &G,
+        permission: G::Permission,
+        name: &str,
         uid: u32,
         origin: Origin,
-        allows: impl Fn(&BTreeSet<u32>) -> bool,
-        group_could_grant: impl FnOnce() -> bool,
     ) -> bool {
         if self.allow_all {
             return true;
         }
-        // Judged against the memoized set in place; `subject_for` would copy it.
-        if allows(&self.groups.gids_of(uid, origin)) {
+        let allows = |gids: &BTreeSet<u32>| rules.check_parts(permission, name, uid, gids);
+        // The uid's groups are read only for a set that names a group and not the uid.
+        if allows(&BTreeSet::new()) {
             return true;
         }
-        group_could_grant() && allows(&self.groups.revalidate_of(uid, origin))
+        rules.group_could_grant(permission, name, uid)
+            && (allows(&self.groups.gids_of(uid, origin))
+                || allows(&self.groups.revalidate_of(uid, origin)))
     }
 
     /// May `caller` exercise `permission` on `name`?
@@ -214,40 +169,30 @@ impl Enforcer {
     /// check on `addService` could hold between them. Like the identities
     /// above, it is denied under `"any"` and `--insecure-allow-all` too.
     pub fn check_caller(&self, permission: Permission, name: &str, caller: &Caller) -> bool {
-        self.check_caller_in(&self.config(), permission, name, caller)
+        self.check_in(&self.config(), permission, name, caller, Origin::Caller)
     }
 
-    /// [`check_caller`](Self::check_caller) against a snapshot, as
-    /// [`check_uid_in`](Self::check_uid_in).
-    pub fn check_caller_in(
-        &self,
-        config: &Config,
-        permission: Permission,
-        name: &str,
-        caller: &Caller,
-    ) -> bool {
-        match uid_of(caller) {
-            Some(uid) => self.check_uid_in(config, permission, name, uid),
-            None => false,
-        }
-    }
-
-    /// [`check_caller_in`](Self::check_caller_in) for an identity that a
-    /// caller asked about and that did not call itself, as
-    /// `checkServiceAccess` judges one.
+    /// [`check_caller`](Self::check_caller) against `config`, a snapshot the
+    /// caller took with [`config`](Self::config): several judgements of one
+    /// transaction then see one configuration, a `SIGHUP` between them
+    /// notwithstanding.
     ///
-    /// The verdict is the one `check_caller_in` gives. The difference is in
-    /// what is kept: the one who asks chooses the uid, so its groups are held
-    /// under [`GroupCache::MAX_ASKED`] and never in place of a caller's.
-    pub fn check_asked_in(
+    /// `origin` says whether `identity` called ([`Origin::Caller`]) or is one
+    /// that a caller asked about and that did not call itself
+    /// ([`Origin::Asked`]), as `checkServiceAccess` judges one. The verdict
+    /// is the same for both. The difference is in what is kept: the one who
+    /// asks chooses the uid, so its groups are held under
+    /// [`GroupCache::MAX_ASKED`] and never in place of a caller's.
+    pub fn check_in(
         &self,
         config: &Config,
         permission: Permission,
         name: &str,
         identity: &Caller,
+        origin: Origin,
     ) -> bool {
         match uid_of(identity) {
-            Some(uid) => self.check_uid_of(config, permission, name, uid, Origin::Asked),
+            Some(uid) => self.judge(&config.policy, permission, name, uid, origin),
             None => false,
         }
     }
@@ -454,13 +399,13 @@ mod tests {
         for _ in 0..3 {
             assert!(!enforcer.check_uid(Permission::Find, "svc", 2));
         }
-        assert_eq!(calls(&counter), 1);
+        assert_eq!(calls(&counter), 0);
     }
 
     /// No group makes another uid's name the caller's: that deny costs no lookup, its own does.
     #[test]
     fn another_uids_name_never_revalidates() {
-        let (groups, counter) = GroupCache::scripted(vec![gids(&[]), gids(&[50])]);
+        let (groups, counter) = GroupCache::scripted(vec![gids(&[50])]);
         let policy = Policy {
             list: Subjects::None,
             rules: vec![Rule {
@@ -475,9 +420,9 @@ mod tests {
         for _ in 0..3 {
             assert!(!enforcer.check_uid(Permission::Add, "user/8/svc", 7));
         }
-        assert_eq!(calls(&counter), 1);
+        assert_eq!(calls(&counter), 0);
         assert!(enforcer.check_uid(Permission::Add, "user/7/svc", 7));
-        assert_eq!(calls(&counter), 2);
+        assert_eq!(calls(&counter), 1);
     }
 
     /// An allow never re-reads, however old the entry.
@@ -611,7 +556,8 @@ mod tests {
                 pid: 1,
                 sid: None,
             };
-            assert!(!enforcer.check_asked_in(&config, Permission::Find, "svc", &identity));
+            let asked = Origin::Asked;
+            assert!(!enforcer.check_in(&config, Permission::Find, "svc", &identity, asked));
         }
         let reads = calls(&counter);
         assert!(
@@ -625,7 +571,7 @@ mod tests {
             pid: 1,
             sid: None,
         };
-        assert!(enforcer.check_asked_in(&config, Permission::Find, "svc", &caller));
+        assert!(enforcer.check_in(&config, Permission::Find, "svc", &caller, Origin::Asked));
         assert_eq!(enforcer.groups.len(), GroupCache::MAX_ASKED + 1);
     }
 }

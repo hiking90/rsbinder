@@ -375,6 +375,36 @@ impl Area {
         }
     }
 
+    /// `src` into `words`, a word at a time: the one store of whole words.
+    #[inline(always)]
+    fn store_words(words: &[AtomicUsize], src: &[u8]) {
+        for (d, s) in words.iter().zip(src.chunks_exact(WORD)) {
+            d.store(
+                usize::from_ne_bytes(s.try_into().expect("a whole word")),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// `words` into `dst`, a word at a time: the one load of whole words.
+    #[inline(always)]
+    fn load_words<D: Slot>(words: &[AtomicUsize], dst: &mut [D]) {
+        for (s, d) in words.iter().zip(dst.chunks_exact_mut(WORD)) {
+            let d: &mut [D; WORD] = d.try_into().expect("a whole word");
+            *d = s.load(Ordering::Relaxed).to_ne_bytes().map(D::of);
+        }
+    }
+
+    /// The bytes of word `index` from `shift` on into `part`, by one load of the word.
+    #[inline(always)]
+    fn load_part<D: Slot>(&self, index: usize, shift: usize, part: &mut [D]) {
+        let bytes = self.word(index).load(Ordering::Relaxed).to_ne_bytes();
+        let end = shift + part.len();
+        for (d, s) in part.iter_mut().zip(&bytes[shift..end]) {
+            *d = D::of(*s);
+        }
+    }
+
     /// The words `off..off + len` is, when it is whole words of the word part: the common copy
     /// (a ring of 8-byte multiples), which then needs no cut. `None` otherwise.
     #[inline]
@@ -390,12 +420,7 @@ impl Area {
     #[inline]
     fn store(&self, off: usize, src: &[u8]) {
         if let Some(words) = self.whole_words(off, src.len()) {
-            for (d, s) in words.iter().zip(src.chunks_exact(WORD)) {
-                d.store(
-                    usize::from_ne_bytes(s.try_into().expect("a whole word")),
-                    Ordering::Relaxed,
-                );
-            }
+            Self::store_words(words, src);
             return;
         }
         let cut = self.cut(off, src.len());
@@ -409,13 +434,7 @@ impl Area {
             src = rest;
         }
         let (whole, rest) = src.split_at(cut.whole.1 * WORD);
-        let words = self.words_at(cut.whole.0, cut.whole.1);
-        for (d, s) in words.iter().zip(whole.chunks_exact(WORD)) {
-            d.store(
-                usize::from_ne_bytes(s.try_into().expect("a whole word")),
-                Ordering::Relaxed,
-            );
-        }
+        Self::store_words(self.words_at(cut.whole.0, cut.whole.1), whole);
         src = rest;
         if let Some((index, n)) = cut.trail {
             let (part, rest) = src.split_at(n);
@@ -435,10 +454,7 @@ impl Area {
     #[inline]
     fn load<D: Slot>(&self, off: usize, dst: &mut [D]) {
         if let Some(words) = self.whole_words(off, dst.len()) {
-            for (s, d) in words.iter().zip(dst.chunks_exact_mut(WORD)) {
-                let d: &mut [D; WORD] = d.try_into().expect("a whole word");
-                *d = s.load(Ordering::Relaxed).to_ne_bytes().map(D::of);
-            }
+            Self::load_words(words, dst);
             return;
         }
         let cut = self.cut(off, dst.len());
@@ -448,25 +464,15 @@ impl Area {
         }
         if let Some((index, shift, n)) = cut.lead {
             let (part, rest) = dst.split_at_mut(n);
-            let bytes = self.word(index).load(Ordering::Relaxed).to_ne_bytes();
-            for (d, s) in part.iter_mut().zip(&bytes[shift..shift + n]) {
-                *d = D::of(*s);
-            }
+            self.load_part(index, shift, part);
             dst = rest;
         }
         let (whole, rest) = dst.split_at_mut(cut.whole.1 * WORD);
-        let words = self.words_at(cut.whole.0, cut.whole.1);
-        for (s, d) in words.iter().zip(whole.chunks_exact_mut(WORD)) {
-            let d: &mut [D; WORD] = d.try_into().expect("a whole word");
-            *d = s.load(Ordering::Relaxed).to_ne_bytes().map(D::of);
-        }
+        Self::load_words(self.words_at(cut.whole.0, cut.whole.1), whole);
         dst = rest;
         if let Some((index, n)) = cut.trail {
             let (part, rest) = dst.split_at_mut(n);
-            let bytes = self.word(index).load(Ordering::Relaxed).to_ne_bytes();
-            for (d, s) in part.iter_mut().zip(&bytes[..n]) {
-                *d = D::of(*s);
-            }
+            self.load_part(index, 0, part);
             dst = rest;
         }
         for (s, d) in self

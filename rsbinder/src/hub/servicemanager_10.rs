@@ -48,6 +48,12 @@ impl BpServiceManager {
     }
 }
 
+fn lookup(sm: &BpServiceManager, code: TransactionCode, name: &str) -> Result<Option<SIBinder>> {
+    let mut data = sm.proxy().prepare_request(SERVICE_MANAGER_DESCRIPTOR)?;
+    data.write(name)?;
+    sm.transact(code, &data)?.read()
+}
+
 /// Retrieve an existing service, blocking for a few seconds if it doesn't yet
 /// exist.
 ///
@@ -63,13 +69,7 @@ pub fn get_service(sm: &BpServiceManager, name: &str) -> Option<SIBinder> {
     // ~5s total: one immediate attempt plus up to 5 once-per-second retries.
     const RETRIES: u32 = 5;
     for attempt in 0..=RETRIES {
-        let result = (|| -> Result<Option<SIBinder>> {
-            let mut data = sm.proxy().prepare_request(SERVICE_MANAGER_DESCRIPTOR)?;
-            data.write(name)?;
-            sm.transact(GET_SERVICE, &data)?.read()
-        })();
-
-        match result {
+        match lookup(sm, GET_SERVICE, name) {
             Ok(Some(binder)) => return Some(binder),
             // Not registered yet; the C SM's not-found (a short read) lands in `Err`, at debug.
             Ok(None) => {}
@@ -94,12 +94,7 @@ pub fn get_service(sm: &BpServiceManager, name: &str) -> Option<SIBinder> {
 /// therefore never *gives up* on Android 10 — it polls until the service
 /// appears. (11+ can distinguish the two and so propagates `Err`.)
 pub fn try_get_service(sm: &BpServiceManager, name: &str) -> BinderResult<Option<SIBinder>> {
-    let result = (|| -> Result<Option<SIBinder>> {
-        let mut data = sm.proxy().prepare_request(SERVICE_MANAGER_DESCRIPTOR)?;
-        data.write(name)?;
-        sm.transact(GET_SERVICE, &data)?.read()
-    })();
-    match result {
+    match lookup(sm, GET_SERVICE, name) {
         Ok(found) => Ok(found),
         Err(err) => {
             log::debug!("try_get_service({name}) on Android 10: {err:?}; treating as not-found");
@@ -112,13 +107,7 @@ pub fn try_get_service(sm: &BpServiceManager, name: &str) -> BinderResult<Option
 /// manager. Non-blocking. Returns null if the service does not
 /// exist.
 pub fn check_service(sm: &BpServiceManager, name: &str) -> Option<SIBinder> {
-    let result = (|| -> Result<Option<SIBinder>> {
-        let mut data = sm.proxy().prepare_request(SERVICE_MANAGER_DESCRIPTOR)?;
-        data.write(name)?;
-        sm.transact(CHECK_SERVICE, &data)?.read()
-    })();
-
-    match result {
+    match lookup(sm, CHECK_SERVICE, name) {
         Ok(binder) => binder,
         Err(err) => {
             // The C SM's "not found" is a bare `u32 0`, a short-read `Err` here: log at debug only.

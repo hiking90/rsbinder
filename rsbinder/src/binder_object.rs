@@ -206,47 +206,31 @@ impl FlatBinderObject {
         self.cookie = cookie;
     }
 
+    /// publish_count += 1, paired 1:1 with `release`; module doc "Native binder ids".
     pub(crate) fn acquire(&self) -> Result<()> {
-        match self.type_ {
-            BINDER_TYPE_BINDER => {
-                // publish_count += 1, paired 1:1 with `release`; module doc "Native binder ids".
-                if self.pointer() != 0 {
-                    let id = self.pointer();
-                    if !process_state::ProcessState::as_self().incref_publish(id) {
-                        log::error!("flat_binder_object::acquire: unknown native id {id}");
-                        debug_assert!(false, "acquire on unknown native id {id}");
-                    }
-                }
-
-                Ok(())
-            }
-            // The parcel's `kernel_pinned` is AOSP `acquire_object`'s incStrong; no lookup here.
-            BINDER_TYPE_HANDLE => Ok(()),
-            BINDER_TYPE_FD => {
-                // Notion to do.
-                Ok(())
-            }
-            _ => {
-                log::error!("Invalid object type {:08x}", self.type_);
-                Err(StatusCode::InvalidOperation)
-            }
-        }
+        self.count_publish("acquire", process_state::ProcessState::incref_publish)
     }
 
+    /// publish_count -= 1; teardown rule: see module doc "Native binder ids".
     pub(crate) fn release(&self) -> Result<()> {
+        self.count_publish("release", process_state::ProcessState::decref_publish)
+    }
+
+    fn count_publish(
+        &self,
+        what: &str,
+        count: impl FnOnce(&process_state::ProcessState, binder_uintptr_t) -> bool,
+    ) -> Result<()> {
         match self.type_ {
             BINDER_TYPE_BINDER => {
-                // publish_count -= 1; teardown rule: see module doc "Native binder ids".
-                if self.pointer() != 0 {
-                    let id = self.pointer();
-                    if !process_state::ProcessState::as_self().decref_publish(id) {
-                        log::error!("flat_binder_object::release: unknown native id {id}");
-                        debug_assert!(false, "release on unknown native id {id}");
-                    }
+                let id = self.pointer();
+                if id != 0 && !count(process_state::ProcessState::as_self(), id) {
+                    log::error!("flat_binder_object::{what}: unknown native id {id}");
+                    debug_assert!(false, "{what} on unknown native id {id}");
                 }
                 Ok(())
             }
-            // `kernel_pinned` drops after this; a lookup would rebuild a proxy an obituary removed.
+            // The parcel's `kernel_pinned` holds the proxy; a lookup could rebuild a retired one.
             BINDER_TYPE_HANDLE => Ok(()),
             // The parcel's `kernel_fds` owns and closes the fd, never these bytes.
             BINDER_TYPE_FD => Ok(()),
@@ -259,11 +243,11 @@ impl FlatBinderObject {
 }
 
 const SCHED_NORMAL: u32 = 0;
-const FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT: u32 = 9;
 /// Pre-shift 2-bit policy mask clamping `policy` to 0..=3; see module doc "Scheduler bits".
 const FLAT_BINDER_FLAG_SCHED_POLICY_VALUE_MASK: u32 = 0x3;
 
-fn sched_policy_mask(policy: u32, priority: u32) -> u32 {
+/// The `flat_binder_object.flags` bits of a scheduler policy and priority.
+pub(crate) fn sched_policy_mask(policy: u32, priority: u32) -> u32 {
     (priority & FLAT_BINDER_FLAG_PRIORITY_MASK)
         | ((policy & FLAT_BINDER_FLAG_SCHED_POLICY_VALUE_MASK)
             << FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT)
@@ -288,8 +272,7 @@ impl From<&SIBinder> for FlatBinderObject {
 
             // Explicit sched bits override the default, never OR (module doc "Scheduler bits").
             let local = binder.local_binder_flags();
-            let sched_mask = FLAT_BINDER_FLAG_PRIORITY_MASK
-                | (FLAT_BINDER_FLAG_SCHED_POLICY_VALUE_MASK << FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT);
+            let sched_mask = FLAT_BINDER_FLAG_PRIORITY_MASK | FLAT_BINDER_FLAG_SCHED_POLICY_MASK;
             let effective_sched = if local & sched_mask != 0 {
                 local & sched_mask
             } else {

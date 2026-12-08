@@ -571,37 +571,26 @@ impl<T: Element> MessageQueue<T> {
         timeout: Option<Duration>,
         mut transfer: impl FnMut(&mut Self) -> Result<Transfer>,
     ) -> Result<()> {
-        let done = |queue: &mut Self, transfer: Transfer| {
-            if transfer.is_done() {
+        let mut attempt = |queue: &mut Self| -> Result<bool> {
+            let done = transfer(queue)?.is_done();
+            if done {
                 queue.wake_after_commit(notify.wake);
             }
-            transfer.is_done()
+            Ok(done)
         };
+        let or_timed_out = |done: bool| if done { Ok(()) } else { Err(Error::TimedOut) };
         if timeout == Some(Duration::ZERO) {
-            let transfer = transfer(self)?;
-            return if done(self, transfer) {
-                Ok(())
-            } else {
-                Err(Error::TimedOut)
-            };
+            return or_timed_out(attempt(self)?);
         }
         let deadline = timeout.and_then(Deadline::after);
         loop {
-            let transfer_now = transfer(self)?;
-            if done(self, transfer_now) {
+            if attempt(self)? {
                 return Ok(());
             }
             match self.flag_ref()?.wait_until(notify.wait.get(), deadline) {
                 Ok(_) => {}
                 // One more try: the peer may have run while the clock ran out.
-                Err(Error::TimedOut) => {
-                    let last = transfer(self)?;
-                    return if done(self, last) {
-                        Ok(())
-                    } else {
-                        Err(Error::TimedOut)
-                    };
-                }
+                Err(Error::TimedOut) => return or_timed_out(attempt(self)?),
                 Err(e) => return Err(e),
             }
         }
@@ -1061,7 +1050,7 @@ impl<T: Element> Regions<'_, T> {
     }
 
     /// `BadValue` when a commit of the first `n` elements would pass the ones covered.
-    fn check_prefix(&self, n: usize) -> Result<()> {
+    pub(crate) fn check_prefix(&self, n: usize) -> Result<()> {
         if n > self.len() {
             return Err(Error::BadValue("commit exceeds the elements reserved"));
         }

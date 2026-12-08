@@ -64,7 +64,7 @@
 //!
 //! # Runtime stability
 //!
-//! `Inner` stores its `Stability` as an `AtomicU8` tag (`STABILITY_TAG_*`),
+//! `Inner` stores its `Stability` as an `AtomicU8` tag (`Stability::level`),
 //! so the runtime setters (`mark_vintf`, `force_downgrade_to_system_stability`,
 //! `force_downgrade_to_vendor_stability`) mutate it without a lock while the
 //! `flat_binder_object` emit path reads it. `Relaxed` is enough for the tag:
@@ -230,13 +230,11 @@ impl BinderFeatures {
         if self.set_requesting_sid && selinux {
             f |= crate::sys::FLAT_BINDER_FLAG_TXN_SECURITY_CTX;
         }
-        if let Some(priority) = self.min_priority {
-            f |= (priority as u32) & crate::sys::FLAT_BINDER_FLAG_PRIORITY_MASK;
-        }
-        if let Some(policy) = self.min_sched_policy {
-            // Only 2 policy bits fit; higher bits would corrupt the adjacent INHERIT_RT bit.
-            f |= ((policy as u32) & 0x3) << 9;
-        }
+        // Masked to their fields: a wider policy would corrupt the adjacent INHERIT_RT bit.
+        f |= crate::binder_object::sched_policy_mask(
+            self.min_sched_policy.unwrap_or(0) as u32,
+            self.min_priority.unwrap_or(0) as u32,
+        );
         if self.inherit_rt {
             f |= crate::sys::FLAT_BINDER_FLAG_INHERIT_RT;
         }
@@ -244,36 +242,20 @@ impl BinderFeatures {
     }
 }
 
-/// `Stability` tags for `Inner::stability`; see module doc "Runtime stability".
-const STABILITY_TAG_LOCAL: u8 = 0;
-const STABILITY_TAG_VENDOR: u8 = 1;
-const STABILITY_TAG_SYSTEM: u8 = 2;
-const STABILITY_TAG_VINTF: u8 = 3;
-
+/// The tag of `Inner::stability`: the level, every one of which is below 256.
 fn stability_to_tag(s: Stability) -> u8 {
-    match s {
-        Stability::Local => STABILITY_TAG_LOCAL,
-        Stability::Vendor => STABILITY_TAG_VENDOR,
-        Stability::System => STABILITY_TAG_SYSTEM,
-        Stability::Vintf => STABILITY_TAG_VINTF,
-    }
+    s.level() as u8
 }
 
 fn stability_from_tag(tag: u8) -> Stability {
-    match tag {
-        STABILITY_TAG_LOCAL => Stability::Local,
-        STABILITY_TAG_VENDOR => Stability::Vendor,
-        STABILITY_TAG_SYSTEM => Stability::System,
-        STABILITY_TAG_VINTF => Stability::Vintf,
-        // Only `stability_to_tag` stores (0..=3): abort, never emit a mis-stamped flat object.
-        other => unreachable!("invalid stability tag {other}: only 0..=3 are stored"),
-    }
+    // Only `stability_to_tag` stores: abort, never emit a mis-stamped flat object.
+    Stability::of_level(i32::from(tag)).expect("only a declared stability level is stored")
 }
 
 // Crate-private, never embedded by value: `try_from`'s Arc cast relies on it (see module doc).
 struct Inner<T: Remotable + Send + Sync> {
     remotable: T,
-    /// `STABILITY_TAG_*` value, `Relaxed`; see module doc "Runtime stability".
+    /// `Stability::level` as a `u8`, `Relaxed`; see module doc "Runtime stability".
     stability: AtomicU8,
     /// AOSP `BBinder::mParceled`: set on the first parcel write, then the stability setters refuse.
     parceled: AtomicBool,
@@ -604,13 +586,7 @@ impl<T: 'static + Remotable> Binder<T> {
 
 impl<T: 'static + Remotable> Interface for Binder<T> {
     fn as_binder(&self) -> SIBinder {
-        SIBinder::new(self.inner.clone()).unwrap_or_else(|e| {
-            panic!(
-                "Failed to create SIBinder for {}. StatusCode({:?})",
-                T::descriptor(),
-                e
-            )
-        })
+        SIBinder::from_arc(self.inner.clone())
     }
 }
 

@@ -30,9 +30,10 @@
     any(target_os = "linux", target_os = "android", feature = "broker")
 ))]
 
-use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+use tests::mesh::{wait_summary, Summary};
 
 // The `mesh_node` binary. Defaults to the cargo-provided path, but can
 // be overridden via `MESH_NODE_BIN` so the test can run on a device
@@ -41,56 +42,10 @@ fn mesh_node_bin() -> String {
     std::env::var("MESH_NODE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_mesh_node").to_string())
 }
 
-#[derive(Debug, Default)]
-struct Summary {
-    name: String,
-    role: String,
-    tx: u64,
-    rx: u64,
-    errors: u64,
-    integrity_fail: u64,
-    peer_gone: u64,
-    served_rx: i64,
-}
-
-fn parse_summary(line: &str) -> Option<Summary> {
-    let rest = line.strip_prefix("MESH_SUMMARY ")?;
-    let mut s = Summary::default();
-    for kv in rest.split_whitespace() {
-        let (k, v) = kv.split_once('=')?;
-        match k {
-            "name" => s.name = v.to_string(),
-            "role" => s.role = v.to_string(),
-            "tx" => s.tx = v.parse().ok()?,
-            "rx" => s.rx = v.parse().ok()?,
-            "errors" => s.errors = v.parse().ok()?,
-            "integrity_fail" => s.integrity_fail = v.parse().ok()?,
-            "peer_gone" => s.peer_gone = v.parse().ok()?,
-            "served_rx" => s.served_rx = v.parse().ok()?,
-            _ => {}
-        }
-    }
-    Some(s)
-}
-
 fn sock_path(tag: &str, i: usize) -> String {
     let mut p = std::env::temp_dir();
     p.push(format!("rsb_kmesh.{}.{tag}.{i}.sock", std::process::id()));
     p.to_string_lossy().into_owned()
-}
-
-fn wait_summary(mut child: Child, who: &str) -> Summary {
-    let stdout = child.stdout.take().expect("child stdout");
-    let reader = BufReader::new(stdout);
-    let mut summary: Option<Summary> = None;
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if let Some(s) = parse_summary(&line) {
-            summary = Some(s);
-        }
-    }
-    let status = child.wait().expect("wait child");
-    assert!(status.success(), "node {who} exited with {status:?}");
-    summary.unwrap_or_else(|| panic!("node {who} produced no MESH_SUMMARY"))
 }
 
 #[test]

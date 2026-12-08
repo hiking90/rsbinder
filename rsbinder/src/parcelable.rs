@@ -771,14 +771,9 @@ pub trait SerializeArray: Serialize + Sized {
 pub trait DeserializeArray: Deserialize {
     /// Deserialize an array of type from the given parcel.
     fn deserialize_array(parcel: &mut Parcel) -> Result<Option<Vec<Self>>> {
-        let len: i32 = parcel.read()?;
-        if len < -1 {
-            log::error!("Negative array size given in parcel: {len}");
-            return Err(StatusCode::BadValue);
-        }
-        if len == -1 {
+        let Some(len) = parcel.read_array_len("Negative array size given in parcel")? else {
             return Ok(None);
-        }
+        };
         if len == 0 {
             return Ok(Some(Vec::new()));
         }

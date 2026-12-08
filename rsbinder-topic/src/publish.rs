@@ -367,6 +367,16 @@ impl<T: Payload, S: Stores> std::ops::DerefMut for Held<'_, T, S> {
     }
 }
 
+impl<T: Payload, S: Stores> Held<'_, T, S> {
+    /// Take out the subscriptions that ended, dropped after the lock; whether any was.
+    pub(crate) fn prune(&mut self) -> bool {
+        let gone = self.links.prune();
+        let any = !gone.is_empty();
+        self.gone.extend(gone);
+        any
+    }
+}
+
 impl<T: Payload, S: Stores> Drop for Held<'_, T, S> {
     fn drop(&mut self) {
         let Some(mut state) = self.state.take() else {
@@ -512,12 +522,10 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
             Err(TryLockError::Poisoned(_)) => panic!("lock poisoned"),
         };
         let mut state = self.held(state);
-        let gone = if self.prune_owed.swap(false, Ordering::AcqRel) {
-            state.links.prune()
-        } else {
-            Vec::new()
-        };
-        self.unlock(state, gone);
+        if self.prune_owed.swap(false, Ordering::AcqRel) {
+            state.prune();
+        }
+        drop(state);
     }
 
     /// Count a change of the list under `changes`, then wake its waits.
@@ -531,10 +539,8 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
     /// The list of subscriptions now, after taking out those that ended.
     pub(crate) fn subscribers(&self) -> Subscribers {
         let mut state = self.lock();
-        let gone = state.links.prune();
-        let now = state.links.subscribers();
-        self.unlock(state, gone);
-        now
+        state.prune();
+        state.links.subscribers()
     }
 
     /// The list once its generation is not `seen`, or as it is at `deadline`.
@@ -547,15 +553,15 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         loop {
             let counted = *self.changes.lock().expect("lock poisoned");
             let mut state = self.lock();
-            let gone = state.links.prune();
+            let ended = state.prune();
             let now = state.links.subscribers();
             // A prune that took one out changed the generation.
-            let done = timed_out || now.generation != seen || !gone.is_empty();
+            let done = timed_out || now.generation != seen || ended;
             #[cfg(all(test, not(loom)))]
             if let Some(pause) = state.after_list_look.as_mut().filter(|_| !done) {
                 pause();
             }
-            self.unlock(state, gone);
+            drop(state);
             if done {
                 return now;
             }
@@ -580,11 +586,9 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         self.subscribers
             .wait_async(|| {
                 let mut state = self.lock();
-                let gone = state.links.prune();
+                let ended = state.prune();
                 now = state.links.subscribers();
-                let done = now.generation != seen || !gone.is_empty();
-                self.unlock(state, gone);
-                done
+                now.generation != seen || ended
             })
             .await;
         now
@@ -593,16 +597,14 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
     /// What has been published, and the subscriptions held after taking out those that ended.
     pub(crate) fn stats(&self) -> PublisherStats {
         let mut state = self.lock();
-        let gone = state.links.prune();
-        let stats = PublisherStats {
+        state.prune();
+        PublisherStats {
             published: state.published,
             bytes: state.bytes,
             subscribers: state.links.infos(state.writer.position()),
             evicted: state.evicted,
             advertised: false,
-        };
-        self.unlock(state, gone);
-        stats
+        }
     }
 
     /// The lock every change to the ring and to the list of subscriptions takes.
@@ -626,26 +628,6 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
     pub(crate) fn unlock(&self, mut state: Held<'_, T, S>, gone: Vec<Arc<Link>>) {
         state.gone.extend(gone);
         drop(state);
-    }
-
-    /// The futex wakes this topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn wakes(&self) -> u64 {
-        self.lock().writer.wakes()
-    }
-
-    /// The wake bytes this topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn sends(&self) -> u64 {
-        self.lock().links.sends()
     }
 
     /// Write `value` as one record.
@@ -694,7 +676,7 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
     /// Lend a slot of the pool for a value of `len` bytes (plan 15 §6).
     pub(crate) fn lend(&self, len: usize) -> Result<LentSlot, PublishError> {
         let mut state = self.lock();
-        let gone = state.links.prune();
+        state.prune();
         let lent = match &state.lending {
             _ if state.writer.ended() => Err(PublishError::Closed),
             None => Err(PublishError::NoPool),
@@ -704,15 +686,13 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
             }
             Some(lending) => Ok(lending.max_loans),
         };
-        let lent = lent.and_then(|max| {
+        lent.and_then(|max| {
             state.lend_slot(len).map_err(|refused| match refused {
                 LendError::TooMany => PublishError::TooManyLoans { max },
                 // Pins hold one slot per subscription, at most `max_subscribers`.
                 LendError::NoSlot => unreachable!("a pool has a slot past every pin and loan"),
             })
-        });
-        self.unlock(state, gone);
-        lent
+        })
     }
 
     /// Publish the value written into `slot`: its `LOAN` record, then the announcement.
@@ -754,8 +734,7 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         state.published += 1;
         state.bytes += len as u64;
         state.announce();
-        let gone = state.links.prune();
-        self.unlock(state, gone);
+        state.prune();
         Ok(())
     }
 
@@ -783,7 +762,7 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         if ended {
             state.announce();
         }
-        self.unlock(state, Vec::new());
+        drop(state);
         if ended {
             event!(debug, payload = T::type_name(), "topic ended");
         }
@@ -835,9 +814,26 @@ impl<T: Payload, S: Stores> TypedWriter<T, S> {
         state.published += records.len() as u64;
         state.bytes += records.iter().map(|&(_, len)| len as u64).sum::<u64>();
         state.announce();
-        let gone = state.links.prune();
-        self.unlock(state, gone);
+        state.prune();
         Ok(records.len())
+    }
+}
+
+/// What the tests read.
+#[cfg(all(
+    test,
+    not(loom),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+impl<T: Payload, S: Stores> TypedWriter<T, S> {
+    /// The futex wakes this topic has sent.
+    pub(crate) fn wakes(&self) -> u64 {
+        self.lock().writer.wakes()
+    }
+
+    /// The wake bytes this topic has sent.
+    pub(crate) fn sends(&self) -> u64 {
+        self.lock().links.sends()
     }
 }
 

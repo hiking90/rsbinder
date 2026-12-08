@@ -32,17 +32,14 @@ mod imp {
     use std::io;
     use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
+    use rustix::event::{eventfd, EventfdFlags, PollFd, PollFlags};
     use rustix::io::Errno;
     use rustix::net::{
         recv, send, socketpair, sockopt, AddressFamily, RecvFlags, SendFlags, SocketFlags,
         SocketType,
     };
-
-    /// The longest single `poll` timeout; a longer wait polls again. `i32` seconds fit every ABI.
-    const MAX_POLL: Duration = Duration::from_secs(i32::MAX as u64);
 
     /// The reads of one [`FdWake::drain`], 4 KiB in all.
     const DRAIN_READS: usize = 16;
@@ -176,25 +173,9 @@ mod imp {
 
         /// Sleep until the fd is readable; `false` when `deadline` passed first.
         pub(crate) fn sleep(&self, deadline: Option<Instant>) -> bool {
-            loop {
-                let timeout = match deadline {
-                    None => None,
-                    Some(deadline) => {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return false;
-                        }
-                        Timespec::try_from(left.min(MAX_POLL)).ok()
-                    }
-                };
-                let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
-                match poll(&mut fds, timeout.as_ref()) {
-                    // A timeout: the next turn finds the deadline passed, or polls for the rest.
-                    Ok(0) | Err(Errno::INTR) => {}
-                    // Any other failure is a sleep that did not happen: the caller looks again.
-                    Ok(_) | Err(_) => return true,
-                }
-            }
+            let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
+            // A failure is a sleep that did not happen: the caller looks again.
+            crate::poll::poll_until(&mut fds, deadline).unwrap_or(true)
         }
     }
 

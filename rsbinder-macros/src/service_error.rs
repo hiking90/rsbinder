@@ -88,23 +88,12 @@ fn require_repr(input: &DeriveInput) -> syn::Result<Ident> {
     let mut found = None;
     // Kept apart from "none" so the refusal can name its reason: unsigned, wider, or `isize`.
     let mut rejected: Option<Ident> = None;
-    for attr in &input.attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-        // Token scan: see `binder_enum::backing_type`.
-        let Ok(list) = attr.meta.require_list() else {
-            continue;
-        };
-        for token in list.tokens.clone() {
-            if let proc_macro2::TokenTree::Ident(ident) = token {
-                let name = ident.to_string();
-                if REPRS.contains(&name.as_str()) {
-                    found = Some(ident);
-                } else if REJECTED_REPRS.contains(&name.as_str()) {
-                    rejected = Some(ident);
-                }
-            }
+    for ident in crate::repr_idents(&input.attrs) {
+        let name = ident.to_string();
+        if REPRS.contains(&name.as_str()) {
+            found = Some(ident);
+        } else if REJECTED_REPRS.contains(&name.as_str()) {
+            rejected = Some(ident);
         }
     }
     if let Some(ident) = found {

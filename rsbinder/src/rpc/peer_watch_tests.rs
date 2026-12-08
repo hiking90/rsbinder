@@ -35,6 +35,7 @@ use super::super::wire_android13::{read_aosp_message, write_aosp_message, Androi
 use super::super::{RpcResult, RpcSession};
 use super::*;
 use crate::binder::{DeathRecipient, WIBinder};
+use crate::tests::eventually;
 use crate::{Binder, Interface, Parcel, Remotable, SIBinder, StatusCode, TransactionCode};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -110,15 +111,6 @@ fn linked(session: &RpcSession) -> (SIBinder, Arc<Told>, mpsc::Receiver<()>) {
 fn watcher_polls(session: &RpcSession) -> Arc<AtomicUsize> {
     let st = session.inner.conn_state.lock().expect("conn_state");
     st.watcher.as_ref().expect("a watcher").polls.clone()
-}
-
-/// Until `done`, or a panic.
-fn eventually(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "{what}");
-        std::thread::sleep(Duration::from_millis(2));
-    }
 }
 
 fn held_slots(session: &RpcSession) -> usize {
@@ -639,21 +631,7 @@ fn a_slot_added_after_the_watcher_ended_raises_no_signal() {
 /// This test again in a process of its own, with `child` set.
 #[cfg(not(target_arch = "s390x"))]
 fn run_alone(child: &str, name: &str) {
-    use std::os::unix::process::ExitStatusExt;
-    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-        .args(["--exact", name, "--test-threads=1"])
-        .env(child, "1")
-        .output()
-        .expect("spawn the child");
-    assert_eq!(out.status.signal(), None, "a signal in the child");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // Zero tests run would also exit 0: the filter must have found this test.
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "{:?}\n{stdout}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    crate::tests::rerun_alone(name, child);
 }
 
 /// Below wire v2 a binder enters as the caller reads it, so a session's end can come first.

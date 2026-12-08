@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rsbinder::{BinderResult, Caller};
 
+use super::RegistryStats;
 use crate::named::{FIRST_RETRY, LAST_RETRY};
 
 /// Names with a topic, and apart from them names with a watch: the hub's bound on each map.
@@ -126,19 +127,6 @@ impl Uses {
     }
 }
 
-/// What the table holds and did, for [`RegistryStats`](super::RegistryStats).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Counts {
-    pub topics: usize,
-    pub watched: usize,
-    pub watchers: usize,
-    pub owed: usize,
-    pub sent: u64,
-    pub failed: u64,
-    pub retried: u64,
-    pub dropped: u64,
-}
-
 pub(crate) struct Table<T, W> {
     topics: BTreeMap<String, Advertised<T>>,
     watchers: BTreeMap<String, Vec<Watcher<W>>>,
@@ -148,7 +136,8 @@ pub(crate) struct Table<T, W> {
     links: BTreeMap<u64, Uses>,
     /// Owed watches, apart from `watchers` for a round: each a watch's, at most [`MAX_OWED`].
     owed: BTreeMap<String, Vec<Owed<W>>>,
-    counts: Counts,
+    /// What the table did; what it holds is counted when [`Table::counts`] is asked.
+    counts: RegistryStats,
 }
 
 /// The wait before the next send of an owed notice whose sends again failed `attempts` times.
@@ -165,7 +154,7 @@ impl<T: Key, W: Key> Table<T, W> {
             generation: 0,
             links: BTreeMap::new(),
             owed: BTreeMap::new(),
-            counts: Counts::default(),
+            counts: RegistryStats::default(),
         }
     }
 
@@ -357,9 +346,9 @@ impl<T: Key, W: Key> Table<T, W> {
         now: Instant,
     ) -> bool {
         if sent == Sent::Delivered {
-            self.counts.sent += 1;
+            self.counts.notices_sent += 1;
         } else {
-            self.counts.failed += 1;
+            self.counts.notices_failed += 1;
         }
         let Some(held) = find(&self.watchers, name, watcher) else {
             return false;
@@ -377,7 +366,7 @@ impl<T: Key, W: Key> Table<T, W> {
                 false
             }
             (Sent::Busy, None) if full => {
-                self.counts.dropped += 1;
+                self.counts.owed_dropped += 1;
                 log::warn!("topic registry: too many notices owed; {name:?}'s waits for a change");
                 false
             }
@@ -441,9 +430,9 @@ impl<T: Key, W: Key> Table<T, W> {
         sent: Sent,
         now: Instant,
     ) {
-        self.counts.retried += 1;
+        self.counts.notices_retried += 1;
         if sent != Sent::Delivered {
-            self.counts.failed += 1;
+            self.counts.notices_failed += 1;
         }
         let Some(o) = owed_mut(&mut self.owed, name, watcher) else {
             return;
@@ -472,8 +461,8 @@ impl<T: Key, W: Key> Table<T, W> {
         self.owed.values().map(Vec::len).sum()
     }
 
-    pub(crate) fn counts(&self) -> Counts {
-        Counts {
+    pub(crate) fn counts(&self) -> RegistryStats {
+        RegistryStats {
             topics: self.topics.len(),
             watched: self.watchers.len(),
             watchers: self.watchers.values().map(Vec::len).sum(),

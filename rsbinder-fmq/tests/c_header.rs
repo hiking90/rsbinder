@@ -23,14 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
-use std::time::Duration;
 
+use common::{expected_sum, policy, read_all, write_all, COUNT};
 use rsbinder_fmq::shm::Mapping;
-use rsbinder_fmq::{AttachPolicy, Descriptor, Flavor, Grantor, MessageQueue};
+use rsbinder_fmq::{Descriptor, Flavor, Grantor, MessageQueue};
 
-const COUNT: u32 = 5000;
 const CAPACITY: usize = 64;
-const WAIT: Option<Duration> = Some(Duration::from_secs(10));
 
 fn crate_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -73,43 +71,6 @@ fn peer() -> Command {
         )
     });
     Command::new(path)
-}
-
-fn policy() -> AttachPolicy {
-    AttachPolicy::new(1 << 16).require_event_flag(true)
-}
-
-fn expected_sum() -> u64 {
-    (0..COUNT).map(u64::from).sum()
-}
-
-fn write_all(q: &mut MessageQueue<u32>) {
-    let mut next = 0u32;
-    let mut batch = [0u32; 5];
-    while next < COUNT {
-        let n = batch.len().min((COUNT - next) as usize);
-        for slot in &mut batch[..n] {
-            *slot = next;
-            next += 1;
-        }
-        q.write_blocking(&batch[..n], WAIT).expect("write_blocking");
-    }
-}
-
-fn read_all(q: &mut MessageQueue<u32>) {
-    let mut next = 0u32;
-    let mut buf = [0u32; 7];
-    let mut sum = 0u64;
-    while next < COUNT {
-        let n = buf.len().min((COUNT - next) as usize);
-        q.read_blocking(&mut buf[..n], WAIT).expect("read_blocking");
-        for &v in &buf[..n] {
-            assert_eq!(v, next);
-            sum += u64::from(v);
-            next += 1;
-        }
-    }
-    assert_eq!(sum, expected_sum());
 }
 
 /// The peer in one of its four `<origin> <role>` modes, connected.

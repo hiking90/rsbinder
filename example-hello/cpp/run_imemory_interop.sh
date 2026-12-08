@@ -116,11 +116,13 @@ echo "==> [3/9] cross-compiling rsbinder test_service + shm_probe + tests binary
 TESTBIN=$( cd "$REPO_ROOT" && ANDROID_NDK_HOME="$NDK" \
     cargo ndk -t "$TRIPLE" --platform "$API" test --no-run -p tests --lib 2>&1 \
     | grep -E "Executable unittests src/lib.rs" | sed -E 's/.*\((.*)\)/\1/' )
+# Cargo prints the path relative to the workspace, or absolute under `build.build-dir`.
+case $TESTBIN in /*) ;; *) TESTBIN=$REPO_ROOT/$TESTBIN ;; esac
 
 echo "==> [4/9] pushing"
 "${ADB[@]}" push "$WORK/imemory_interop" "$DEV_DIR/imemory_interop" >/dev/null
 "${ADB[@]}" push "$REPO_ROOT/target/$TRIPLE/debug/test_service" "$DEV_DIR/test_service" >/dev/null
-"${ADB[@]}" push "$REPO_ROOT/$TESTBIN" "$DEV_DIR/tests_testbin" >/dev/null
+"${ADB[@]}" push "$TESTBIN" "$DEV_DIR/tests_testbin" >/dev/null
 "${ADB[@]}" push "$REPO_ROOT/target/$TRIPLE/debug/shm_probe" "$DEV_DIR/shm_probe" >/dev/null
 "${ADB[@]}" shell "chmod 755 $DEV_DIR/imemory_interop $DEV_DIR/test_service $DEV_DIR/tests_testbin $DEV_DIR/shm_probe"
 

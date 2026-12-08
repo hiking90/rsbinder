@@ -25,7 +25,48 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rsbinder_fmq::{Descriptor, Flavor, Grantor};
+use rsbinder_fmq::{AttachPolicy, Descriptor, Flavor, Grantor, MessageQueue};
+
+/// Elements in the stream a peer test writes and reads: `0..COUNT`.
+pub const COUNT: u32 = 5000;
+pub const WAIT: Option<Duration> = Some(Duration::from_secs(10));
+
+pub fn policy() -> AttachPolicy {
+    AttachPolicy::new(1 << 16).require_event_flag(true)
+}
+
+pub fn expected_sum() -> u64 {
+    (0..COUNT).map(u64::from).sum()
+}
+
+pub fn write_all(q: &mut MessageQueue<u32>) {
+    let mut next = 0u32;
+    let mut batch = [0u32; 5];
+    while next < COUNT {
+        let n = batch.len().min((COUNT - next) as usize);
+        for slot in &mut batch[..n] {
+            *slot = next;
+            next += 1;
+        }
+        q.write_blocking(&batch[..n], WAIT).expect("write_blocking");
+    }
+}
+
+pub fn read_all(q: &mut MessageQueue<u32>) {
+    let mut next = 0u32;
+    let mut buf = [0u32; 7];
+    let mut sum = 0u64;
+    while next < COUNT {
+        let n = buf.len().min((COUNT - next) as usize);
+        q.read_blocking(&mut buf[..n], WAIT).expect("read_blocking");
+        for &v in &buf[..n] {
+            assert_eq!(v, next);
+            sum += u64::from(v);
+            next += 1;
+        }
+    }
+    assert_eq!(sum, expected_sum());
+}
 
 /// The whole of `map` as 8-byte words: the counters a peer that breaks the protocol rewrites.
 #[cfg(target_has_atomic = "64")]
@@ -178,6 +219,33 @@ pub fn accept_from(listener: &UnixListener, child: &mut Child) -> UnixStream {
             Err(e) => panic!("accept: {e}"),
         }
     }
+}
+
+const CHILD_ENV: &str = "RSBINDER_FMQ_CHILD";
+const SOCK_ENV: &str = "RSBINDER_FMQ_SOCK";
+
+/// This test binary re-run as the child of `test_name`, told where the parent's socket is.
+pub fn child_command(test_name: &str, sock: &PathBuf) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .env(SOCK_ENV, sock);
+    cmd
+}
+
+pub fn spawn_child(test_name: &str, sock: &PathBuf) -> Child {
+    spawn(&mut child_command(test_name, sock))
+}
+
+/// Whether this process is a child made by [`child_command`].
+pub fn is_child() -> bool {
+    std::env::var_os(CHILD_ENV).is_some()
+}
+
+/// The child's connection to its parent's socket.
+pub fn child_sock() -> UnixStream {
+    let path: PathBuf = std::env::var_os(SOCK_ENV).unwrap().into();
+    connect_with_retry(&path)
 }
 
 pub fn spawn(cmd: &mut Command) -> Child {

@@ -433,11 +433,10 @@ const TMPFS_MAGIC: i128 = 0x0102_1994;
 /// anyway. Whether a read of such a page can fail when the system is out of
 /// memory is not settled. FreeBSD's large-page shared memory
 /// (`shm_create_largepage`) is not told apart either; that is to check.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
     use crate::error::{os, EINVAL};
     use crate::Error;
-    use rustix::fs::SeekFrom;
     let seals = match seals(fd) {
         Ok(seals) => seals,
         Err(Error::Os(EINVAL)) => {
@@ -445,50 +444,39 @@ pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
         }
         Err(e) => return Err(e),
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if i128::from(rustix::fs::fstatfs(fd).map_err(os)?.f_type) != TMPFS_MAGIC {
         return Err(Error::BadValue("received fd is not a tmpfs file"));
     }
-    if !seals.contains(Seals::SHRINK) || !seals.intersects(Seals::WRITE.union(Seals::FUTURE_WRITE))
-    {
-        return Err(Error::BadValue(
-            "received memfd is not sealed against shrinking and writing",
-        ));
-    }
-    let size = u64::try_from(rustix::fs::fstat(fd).map_err(os)?.st_size)
-        .map_err(|_| Error::BadValue("received memfd has a negative size"))?;
-    if size == 0 {
-        return Err(Error::BadValue("received memfd is empty"));
-    }
-    let offset = rustix::fs::tell(fd).map_err(os)?;
-    let first_hole = rustix::fs::seek(fd, SeekFrom::Hole(0));
-    rustix::fs::seek(fd, SeekFrom::Start(offset)).map_err(os)?;
-    if first_hole.map_err(os)? != size {
-        return Err(Error::BadValue("received memfd has a page without data"));
-    }
-    Ok(size)
-}
-
-/// Check an fd that came from a peer (the FreeBSD checks; see the Linux documentation).
-#[cfg(target_os = "freebsd")]
-pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
-    use crate::error::{os, EINVAL};
-    use crate::Error;
-    let seals = match seals(fd) {
-        Ok(seals) => seals,
-        Err(Error::Os(EINVAL)) => {
-            return Err(Error::BadValue("received fd is not a sealable file"));
-        }
-        Err(e) => return Err(e),
-    };
-    if !seals.contains(Seals::SHRINK) {
-        return Err(Error::BadValue(
+    let (sealed, unsealed) = if cfg!(target_os = "freebsd") {
+        (
+            seals.contains(Seals::SHRINK),
             "received memfd is not sealed against shrinking",
-        ));
+        )
+    } else {
+        (
+            seals.contains(Seals::SHRINK)
+                && seals.intersects(Seals::WRITE.union(Seals::FUTURE_WRITE)),
+            "received memfd is not sealed against shrinking and writing",
+        )
+    };
+    if !sealed {
+        return Err(Error::BadValue(unsealed));
     }
     let size = u64::try_from(rustix::fs::fstat(fd).map_err(os)?.st_size)
         .map_err(|_| Error::BadValue("received memfd has a negative size"))?;
     if size == 0 {
         return Err(Error::BadValue("received memfd is empty"));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::SeekFrom;
+        let offset = rustix::fs::tell(fd).map_err(os)?;
+        let first_hole = rustix::fs::seek(fd, SeekFrom::Hole(0));
+        rustix::fs::seek(fd, SeekFrom::Start(offset)).map_err(os)?;
+        if first_hole.map_err(os)? != size {
+            return Err(Error::BadValue("received memfd has a page without data"));
+        }
     }
     Ok(size)
 }

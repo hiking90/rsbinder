@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use rsbinder::{Parcel, Parcelable};
+use tests::harness::round_trip;
 
 include!(concat!(env!("OUT_DIR"), "/prelude_shadow.rs"));
 
@@ -16,18 +16,6 @@ use preludeshadow::IShadow;
 use preludeshadow::ShadowParcelable::{self, ShadowParcelable as Shadow};
 use preludeshadow::ShadowTypes::ShadowTypes;
 use preludeshadow::ShadowUnion::{self, ShadowUnion as Union};
-
-fn round_trip<T>(value: &T) -> T
-where
-    T: Parcelable + Default,
-{
-    let mut parcel = Parcel::new();
-    value.write_to_parcel(&mut parcel).unwrap();
-    parcel.set_data_position(0);
-    let mut back = T::default();
-    back.read_from_parcel(&mut parcel).unwrap();
-    back
-}
 
 #[test]
 fn shadowing_constants_keep_their_values() {

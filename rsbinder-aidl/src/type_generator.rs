@@ -16,29 +16,15 @@ pub const VEC: &str = "::std::vec::Vec";
 pub const BOX: &str = "::std::boxed::Box";
 /// `String` as generated code names it; see [`OPTION`].
 pub const STRING: &str = "::std::string::String";
+// Absolute: `#[rsbinder::interface]` renders this under its parent's glob import.
+const DEFAULT_INIT: &str = "::core::default::Default::default()";
 
 /// Source and span for a type-level diagnostic; placeholder name without source context.
 fn diagnostic_source(span: Option<(usize, usize)>) -> (NamedSource<String>, SourceSpan) {
-    let filename = parser::current_source_name();
-    let source = parser::current_source_text();
-    let (start, end) = span.unwrap_or((0, 0));
-    // Clamp against miette `OutOfBounds`; with no source, keep raw offsets for API consumers.
-    let (start, end) = if source.is_empty() {
-        (start, end)
-    } else {
-        let start = start.min(source.len());
-        (start, end.clamp(start, source.len()))
-    };
-    let src_name = if filename.is_empty() {
-        "<type_generator>".to_string()
-    } else {
-        filename
-    };
-    (
-        NamedSource::new(src_name, source),
-        SourceSpan::new(start.into(), end - start),
-    )
+    parser::diagnostic_at(span, UNNAMED_SOURCE)
 }
+
+const UNNAMED_SOURCE: &str = "<type_generator>";
 
 /// AOSP `FormatDirections` (`aidl_language.cpp:1072`): `in`, `in or inout`, `in, out, or inout`.
 fn format_directions(directions: &[&str]) -> String {
@@ -57,20 +43,13 @@ fn format_directions_quoted(directions: &[&str]) -> String {
 }
 
 fn make_type_error(message: impl Into<String>, span: Option<(usize, usize)>) -> AidlError {
-    let (src, span) = diagnostic_source(span);
-    AidlError::from(SemanticError::InvalidOperation {
-        message: message.into(),
-        src,
-        span,
-    })
+    parser::invalid_operation(message, span, UNNAMED_SOURCE)
 }
 
 /// AIDL name of a `Reference`'s enum: `enum_type`, or `<Union>.Tag` for a union's `Tag`.
 fn enum_aidl_name(enum_type: &str, enum_name: &str) -> String {
-    match parser::lookup_decl_from_canonical(enum_type) {
-        Some(found) if matches!(found.decl, Declaration::Union(_)) => {
-            format!("{enum_type}.{enum_name}")
-        }
+    match parser::locate_canonical(enum_type) {
+        Some(found) if found.is_union() => format!("{enum_type}.{enum_name}"),
         _ => enum_type.to_owned(),
     }
 }
@@ -105,6 +84,12 @@ impl ArrayInfo {
         array_types: &[parser::ArrayType],
         span: Option<(usize, usize)>,
     ) -> Result<Self, AidlError> {
+        let unevaluated = |e: crate::error::ConstExprError| {
+            make_type_error(
+                format!("cannot evaluate fixed-size array dimension: {}", e.message),
+                span,
+            )
+        };
         let mut sizes = Vec::with_capacity(array_types.len());
         for t in array_types {
             match &t.const_expr {
@@ -112,25 +97,14 @@ impl ArrayInfo {
                 None => sizes.push(0),
                 Some(expr) => {
                     // AOSP rejects bad/negative/non-integral sizes; 0 is our "not fixed" sentinel.
-                    let calculated = expr.calculate().map_err(|e| {
-                        make_type_error(
-                            format!("cannot evaluate fixed-size array dimension: {}", e.message),
-                            span,
-                        )
-                    })?;
+                    let calculated = expr.calculate().map_err(unevaluated)?;
                     let size = match &calculated.value {
                         ValueType::Byte(_)
                         | ValueType::Int32(_)
                         | ValueType::Int64(_)
-                        | ValueType::Reference { .. } => calculated.to_i64().map_err(|e| {
-                            make_type_error(
-                                format!(
-                                    "cannot evaluate fixed-size array dimension: {}",
-                                    e.message
-                                ),
-                                span,
-                            )
-                        })?,
+                        | ValueType::Reference { .. } => {
+                            calculated.to_i64().map_err(unevaluated)?
+                        }
                         other => {
                             return Err(make_type_error(
                                 format!(
@@ -351,14 +325,10 @@ impl TypeGenerator {
             this = this.array(&_type.array_types)?;
         }
 
-        if !has_annotation(&_type.annotation_list, AnnotationType::IsNullable) {
+        if !is_nullable {
             return Ok(this);
         }
-        let nullable_span = _type
-            .annotation_list
-            .iter()
-            .find(|a| a.annotation == "@nullable")
-            .and_then(|a| a.annotation_span);
+        let nullable_span = parser::nullable_span(&_type.annotation_list);
         let mut this = this.nullable_at(nullable_span)?;
         if is_heap_nullable(&_type.annotation_list) {
             // AOSP `CheckValid` (`aidl_language.cpp:914-918`); `ensure_resolvable` sees the decl.
@@ -379,9 +349,9 @@ impl TypeGenerator {
     /// `ResolutionError::UnknownType` diagnostic instead of a panic. Must be
     /// invoked while the owning declaration's `NamespaceGuard` is active.
     pub fn ensure_resolvable(&self) -> Result<(), AidlError> {
-        let check = |value_type: &ValueType| -> Result<Option<LookupDecl>, AidlError> {
+        let check = |value_type: &ValueType| -> Result<Option<DeclLocation>, AidlError> {
             if let ValueType::UserDefined(name) = value_type {
-                let resolved = lookup_decl_from_name(name, crate::Namespace::AIDL);
+                let resolved = locate_decl(name);
                 if resolved.is_none() {
                     let (src, span) = diagnostic_source(self.type_span);
                     return Err(AidlError::from(ResolutionError::UnknownType {
@@ -405,27 +375,28 @@ impl TypeGenerator {
             arg.ensure_resolvable()?;
         }
         // AOSP `AsParcelable()`: a structured or unstructured parcelable, or a union.
-        if self.is_heap_nullable
-            && !named.as_ref().is_some_and(|d| {
-                matches!(d.decl, Declaration::Parcelable(_) | Declaration::Union(_))
-            })
-        {
+        if self.is_heap_nullable && !named.as_ref().is_some_and(DeclLocation::is_value) {
             return Err(make_type_error(HEAP_NEEDS_PARCELABLE, self.type_span));
         }
         match named {
-            Some(lookup_decl) => self.ensure_type_args(&lookup_decl),
+            Some(found) => self.ensure_type_args(&found),
             None => Ok(()),
         }
     }
 
     /// AOSP `AidlTypeSpecifier::CheckValid` for a user-defined generic's arguments.
-    fn ensure_type_args(&self, lookup_decl: &LookupDecl) -> Result<(), AidlError> {
-        let params: &[parser::TypeParam] = match &lookup_decl.decl {
-            Declaration::Parcelable(decl) => &decl.type_params,
-            Declaration::Union(decl) => &decl.type_params,
-            _ => &[],
+    fn ensure_type_args(&self, found: &DeclLocation) -> Result<(), AidlError> {
+        // Copied out: the checks below look other declarations up.
+        let Some((params, name)) = found.with(|decl| {
+            let params: &[parser::TypeParam] = match decl {
+                Declaration::Parcelable(decl) => &decl.type_params,
+                Declaration::Union(decl) => &decl.type_params,
+                _ => &[],
+            };
+            (params.to_vec(), decl.name().to_owned())
+        }) else {
+            return Ok(());
         };
-        let name = lookup_decl.decl.name();
         if params.is_empty() {
             if !self.type_args.is_empty() {
                 return Err(make_type_error(
@@ -488,8 +459,9 @@ impl TypeGenerator {
             return false;
         }
         match &self.value_type {
-            ValueType::UserDefined(name) => lookup_decl_from_name(name, crate::Namespace::AIDL)
-                .is_some_and(|lookup| parser::is_vintf_scoped(&lookup.ns)),
+            // `is_vintf_scoped` reads the declaration map itself, so it runs on a copy of the ns.
+            ValueType::UserDefined(name) => parser::with_decl_named(name, |_, ns| ns.clone())
+                .is_some_and(|ns| parser::is_vintf_scoped(&ns)),
             _ => false,
         }
     }
@@ -559,7 +531,7 @@ impl TypeGenerator {
             },
             _ => return Ok(()),
         };
-        let Some(lookup_decl) = lookup_decl_from_name(type_name, crate::Namespace::AIDL) else {
+        let Some(lookup_decl) = locate_decl(type_name) else {
             return Ok(());
         };
         if nullable_rescues && self.is_nullable {
@@ -600,22 +572,18 @@ impl TypeGenerator {
             | ValueType::Array(_)
             | ValueType::FileDescriptor
             | ValueType::IBinder => true,
+            // Unknown types are treated as nullable (non-primitive).
             ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => !matches!(lookup_decl.decl, Declaration::Enum(_)),
-                    None => true, // Unknown types are treated as nullable (non-primitive)
-                }
+                parser::with_decl_named(name, |decl, _| !matches!(decl, Declaration::Enum(_)))
+                    .unwrap_or(true)
             }
             _ => false,
         }
     }
 
     // Only a parcelable or union is held inline; interfaces are handles and enums are scalars.
-    fn closes_reference_cycle(lookup_decl: &crate::parser::LookupDecl, edges: SizingEdges) -> bool {
-        if !matches!(
-            lookup_decl.decl,
-            Declaration::Parcelable(_) | Declaration::Union(_)
-        ) {
+    fn closes_reference_cycle(lookup_decl: &DeclLocation, edges: SizingEdges) -> bool {
+        if !lookup_decl.is_value() {
             return false;
         }
         let curr_ns = current_namespace();
@@ -630,8 +598,8 @@ impl TypeGenerator {
 
     /// `allow_box` is false for array elements: `Box<T>` has no `SerializeArray` impl.
     fn make_user_defined_type_name(&self, type_name: &str, allow_box: bool, field: bool) -> String {
-        let lookup_decl = lookup_decl_from_name(type_name, crate::Namespace::AIDL)
-            .expect("type must be resolved during code generation");
+        let lookup_decl =
+            locate_decl(type_name).expect("type must be resolved during code generation");
         let curr_ns = current_namespace();
         let ns = curr_ns.relative_mod(&lookup_decl.ns);
         // AIDL allows Rust keywords as names; `relative_mod` already escaped the module path.
@@ -642,7 +610,7 @@ impl TypeGenerator {
                 .last()
                 .expect("a resolved declaration has a name"),
         );
-        let is_interface = matches!(lookup_decl.decl, Declaration::Interface(_));
+        let is_interface = lookup_decl.is_interface();
         // Box a `@nullable` `heap=true` field, or one on a cycle; `ensure_sized` rejects the rest.
         let needs_box = allow_box
             && self.is_nullable
@@ -689,11 +657,10 @@ impl TypeGenerator {
     // AIDL Enum is a kind of primitive type.
     fn is_primitive(value_type: &ValueType) -> bool {
         match value_type {
+            // Unknown types are not primitive.
             ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => matches!(lookup_decl.decl, Declaration::Enum(_)),
-                    None => false, // Unknown types are not primitive
-                }
+                parser::with_decl_named(name, |decl, _| matches!(decl, Declaration::Enum(_)))
+                    .unwrap_or(false)
             }
             ValueType::Reference { .. } => true,
             _ => value_type.is_primitive(),
@@ -745,22 +712,18 @@ impl TypeGenerator {
             | ValueType::Int64(_)
             | ValueType::Float(_)
             | ValueType::Double(_) => true,
-            ValueType::UserDefined(name) => {
-                match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                    Some(lookup_decl) => match &lookup_decl.decl {
-                        Declaration::Enum(_) => true,
-                        // `@FixedSize` is not scoped: nested declarations do not inherit it.
-                        Declaration::Parcelable(decl) => {
-                            has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
-                        }
-                        Declaration::Union(decl) => {
-                            has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
-                        }
-                        _ => false,
-                    },
-                    None => false,
+            ValueType::UserDefined(name) => parser::with_decl_named(name, |decl, _| match decl {
+                Declaration::Enum(_) => true,
+                // `@FixedSize` is not scoped: nested declarations do not inherit it.
+                Declaration::Parcelable(decl) => {
+                    has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
                 }
-            }
+                Declaration::Union(decl) => {
+                    has_annotation(&decl.annotation_list, AnnotationType::FixedSize)
+                }
+                _ => false,
+            })
+            .unwrap_or(false),
             _ => false,
         }
     }
@@ -864,45 +827,28 @@ impl TypeGenerator {
 
     // Check if this type can be initialized with Default::default().
     pub fn can_be_defaulted(value_type: &ValueType, is_struct: bool) -> bool {
-        if is_struct {
-            Self::is_primitive(value_type)
-                || match value_type {
-                    ValueType::String(_)
-                    | ValueType::Array(_)
-                    | ValueType::Map(_, _)
-                    | ValueType::Holder => true,
-                    ValueType::UserDefined(name) => {
-                        match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                            // `Strong<dyn IFoo>` has no Default: fields are `Option<Strong<_>>`.
-                            Some(lookup_decl) => {
-                                !matches!(lookup_decl.decl, Declaration::Interface(_))
-                            }
-                            None => true,
-                        }
+        Self::is_primitive(value_type)
+            || match value_type {
+                ValueType::String(_)
+                | ValueType::Array(_)
+                | ValueType::Map(_, _)
+                | ValueType::Holder => true,
+                ValueType::UserDefined(name) => parser::with_decl_named(name, |decl, _| {
+                    if is_struct {
+                        // `Strong<dyn IFoo>` has no Default: fields are `Option<Strong<_>>`.
+                        !matches!(decl, Declaration::Interface(_))
+                    } else {
+                        matches!(
+                            decl,
+                            Declaration::Enum(_)
+                                | Declaration::Parcelable(_)
+                                | Declaration::Union(_)
+                        )
                     }
-                    _ => false,
-                }
-        } else {
-            Self::is_primitive(value_type)
-                || match value_type {
-                    ValueType::String(_)
-                    | ValueType::Array(_)
-                    | ValueType::Map(_, _)
-                    | ValueType::Holder => true,
-                    ValueType::UserDefined(name) => {
-                        match lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                            Some(lookup_decl) => matches!(
-                                lookup_decl.decl,
-                                Declaration::Enum(_)
-                                    | Declaration::Parcelable(_)
-                                    | Declaration::Union(_)
-                            ),
-                            None => false,
-                        }
-                    }
-                    _ => false,
-                }
-        }
+                })
+                .unwrap_or(is_struct),
+                _ => false,
+            }
     }
 
     pub fn nullable_at(
@@ -959,19 +905,22 @@ impl TypeGenerator {
                         .iter()
                         .any(|a| a.annotation == "@JavaOnlyImmutable")
                 };
-                let found = lookup_decl_from_name(name, crate::Namespace::AIDL)?;
-                match found.decl {
-                    Declaration::Parcelable(decl) if is_immutable(&decl.annotation_list) => {
-                        ("@JavaOnlyImmutable", IN)
-                    }
-                    Declaration::Union(decl) if is_immutable(&decl.annotation_list) => {
-                        ("@JavaOnlyImmutable", IN)
-                    }
-                    Declaration::Parcelable(_) | Declaration::Union(_) => ("parcelable/union", ALL),
-                    Declaration::Interface(_) => ("interface", IN),
-                    Declaration::Enum(_) => ("enum", IN),
-                    Declaration::Variable(_) => return None,
-                }
+                parser::with_decl_named(name, |decl, _| {
+                    Some(match decl {
+                        Declaration::Parcelable(decl) if is_immutable(&decl.annotation_list) => {
+                            ("@JavaOnlyImmutable", IN)
+                        }
+                        Declaration::Union(decl) if is_immutable(&decl.annotation_list) => {
+                            ("@JavaOnlyImmutable", IN)
+                        }
+                        Declaration::Parcelable(_) | Declaration::Union(_) => {
+                            ("parcelable/union", ALL)
+                        }
+                        Declaration::Interface(_) => ("interface", IN),
+                        Declaration::Enum(_) => ("enum", IN),
+                        Declaration::Variable(_) => return None,
+                    })
+                })??
             }
             _ => return None,
         })
@@ -1121,29 +1070,15 @@ impl TypeGenerator {
 
         let type_name = self.array_type_name(&sub_type.value_type);
         match self.direction {
-            Direction::Out => {
-                if self.is_nullable {
-                    format!(
-                        "{VEC}<{}>",
-                        Self::nullable_element(&sub_type.value_type, &type_name)
-                    )
-                } else if Self::can_be_defaulted(&sub_type.value_type, is_struct) {
-                    format!("{VEC}<{type_name}>")
-                } else {
-                    format!("{VEC}<{OPTION}<{type_name}>>")
-                }
+            Direction::Out | Direction::Inout if self.is_nullable => format!(
+                "{VEC}<{}>",
+                Self::nullable_element(&sub_type.value_type, &type_name)
+            ),
+            Direction::Out if !Self::can_be_defaulted(&sub_type.value_type, is_struct) => {
+                format!("{VEC}<{OPTION}<{type_name}>>")
             }
-            Direction::Inout => {
-                if self.is_nullable {
-                    format!(
-                        "{VEC}<{}>",
-                        Self::nullable_element(&sub_type.value_type, &type_name)
-                    )
-                } else {
-                    // AOSP `RustNameOf` INOUT: read fully populated, no element needs `Default`.
-                    format!("{VEC}<{type_name}>")
-                }
-            }
+            // AOSP `RustNameOf` INOUT: read fully populated, no element needs `Default`.
+            Direction::Out | Direction::Inout => format!("{VEC}<{type_name}>"),
             _ => {
                 if is_struct {
                     if self.is_nullable && Self::is_aidl_nullable(&sub_type.value_type) {
@@ -1308,32 +1243,19 @@ impl TypeGenerator {
         }
         let type_name = self.array_type_name(&sub_type.value_type);
         match self.direction {
-            Direction::Out => {
-                if self.is_nullable {
-                    format!(
-                        "&mut {OPTION}<{VEC}<{}>>",
-                        Self::nullable_element(&sub_type.value_type, &type_name)
-                    )
-                } else if Self::can_be_defaulted(&sub_type.value_type, false)
-                    || Self::is_primitive(&sub_type.value_type)
-                {
-                    // Enum is a primitive type.
-                    format!("&mut {VEC}<{type_name}>")
-                } else {
-                    format!("&mut {VEC}<{OPTION}<{type_name}>>")
-                }
+            Direction::Out | Direction::Inout if self.is_nullable => format!(
+                "&mut {OPTION}<{VEC}<{}>>",
+                Self::nullable_element(&sub_type.value_type, &type_name)
+            ),
+            // Enum is a primitive type.
+            Direction::Out
+                if !Self::can_be_defaulted(&sub_type.value_type, false)
+                    && !Self::is_primitive(&sub_type.value_type) =>
+            {
+                format!("&mut {VEC}<{OPTION}<{type_name}>>")
             }
-            Direction::Inout => {
-                // Must match `list_type_decl`'s `Inout` arm: the server passes `&mut` its local.
-                if self.is_nullable {
-                    format!(
-                        "&mut {OPTION}<{VEC}<{}>>",
-                        Self::nullable_element(&sub_type.value_type, &type_name)
-                    )
-                } else {
-                    format!("&mut {VEC}<{type_name}>")
-                }
-            }
+            // Must match `list_type_decl`: the server passes `&mut` its local.
+            Direction::Out | Direction::Inout => format!("&mut {VEC}<{type_name}>"),
             _ => {
                 if self.is_nullable {
                     if Self::is_primitive(&sub_type.value_type) {
@@ -1481,14 +1403,8 @@ impl TypeGenerator {
     pub fn transaction_decl(&self, reader: &str) -> String {
         self.check_identifier();
 
-        // Absolute: `#[rsbinder::interface]` renders this under its parent's glob import.
-        const OUT_DEFAULT: &str = "::core::default::Default::default()";
         let (mutable, init) = match self.direction {
-            Direction::Out => (
-                "mut ",
-                self.fixed_array_init(OUT_DEFAULT, "::core::array::from_fn")
-                    .unwrap_or_else(|| OUT_DEFAULT.to_owned()),
-            ),
+            Direction::Out => ("mut ", self.default_value()),
             Direction::Inout => ("mut ", format!("{reader}.read()?")),
             _ => ("", format!("{reader}.read()?")),
         };
@@ -1502,14 +1418,6 @@ impl TypeGenerator {
 
     /// `std::array::from_fn` init for a non-nullable array with a dim > 32 (no `Default` impl).
     fn fixed_array_default(&self) -> Option<String> {
-        self.fixed_array_init(
-            "::core::default::Default::default()",
-            "::core::array::from_fn",
-        )
-    }
-
-    /// `from_fn` once per dimension around `leaf`, spelled by the caller.
-    fn fixed_array_init(&self, leaf: &str, from_fn: &str) -> Option<String> {
         if self.is_nullable {
             return None;
         }
@@ -1517,41 +1425,42 @@ impl TypeGenerator {
         if !info.is_fixed() || info.sizes.iter().all(|&n| n <= 32) {
             return None;
         }
-        let mut init = leaf.to_string();
+        let mut init = DEFAULT_INIT.to_string();
         for _ in 0..info.sizes.len() {
-            init = format!("{from_fn}(|_| {init})");
+            init = format!("::core::array::from_fn(|_| {init})");
         }
         Some(init)
     }
 
     pub fn default_value(&self) -> String {
         self.fixed_array_default()
-            .unwrap_or_else(|| "::core::default::Default::default()".to_owned())
+            .unwrap_or_else(|| DEFAULT_INIT.to_owned())
     }
 
-    fn enum_lookup(&self) -> Option<LookupDecl> {
+    fn enum_lookup(&self) -> Option<DeclLocation> {
         let ValueType::UserDefined(name) = &self.value_type else {
             return None;
         };
 
-        let lookup_decl = lookup_decl_from_name(name, crate::Namespace::AIDL)?;
-        if matches!(&lookup_decl.decl, Declaration::Enum(_)) {
-            Some(lookup_decl)
-        } else {
-            None
-        }
+        locate_decl(name).filter(DeclLocation::is_enum)
     }
 
     fn validate_enum_value(
         &self,
         expr: &ConstExpr,
-        target_lookup: &LookupDecl,
+        target_lookup: &DeclLocation,
     ) -> Result<ConstExpr, AidlError> {
         let target_enum = target_lookup.ns.to_string(crate::Namespace::AIDL);
         // `ns` of a union's `Tag` is the union's; diagnostics name the `Tag` itself.
-        let target_name = || match &target_lookup.decl {
-            Declaration::Enum(e) if e.tag_of_union.is_some() => format!("{target_enum}.{}", e.name),
-            _ => target_enum.clone(),
+        let target_name = || {
+            let tag = target_lookup.with(|decl| match decl {
+                Declaration::Enum(e) if e.tag_of_union.is_some() => Some(e.name.clone()),
+                _ => None,
+            });
+            match tag.flatten() {
+                Some(tag) => format!("{target_enum}.{tag}"),
+                None => target_enum.clone(),
+            }
         };
         let calculated = expr
             .calculate()
@@ -1600,7 +1509,7 @@ impl TypeGenerator {
     fn init_enum_value(
         &self,
         expr: &ConstExpr,
-        target_lookup: &LookupDecl,
+        target_lookup: &DeclLocation,
         param: InitParam,
     ) -> Result<String, AidlError> {
         let calculated = self.validate_enum_value(expr, target_lookup)?;
@@ -1612,7 +1521,7 @@ impl TypeGenerator {
     fn init_enum_array_value(
         &self,
         expr: &ConstExpr,
-        target_lookup: &LookupDecl,
+        target_lookup: &DeclLocation,
         param: InitParam,
         is_fixed_array: bool,
         is_nullable: bool,
@@ -1647,7 +1556,7 @@ impl TypeGenerator {
     fn validate_enum_elements(
         &self,
         values: &[ConstExpr],
-        target_lookup: &LookupDecl,
+        target_lookup: &DeclLocation,
     ) -> Result<Vec<ConstExpr>, AidlError> {
         values
             .iter()
@@ -1727,16 +1636,14 @@ impl TypeGenerator {
         let is_nullable = self.is_nullable && Self::is_aidl_nullable(&array_info.value_type);
 
         if let ValueType::UserDefined(name) = &array_info.value_type {
-            if let Some(lookup_decl) = lookup_decl_from_name(name, crate::Namespace::AIDL) {
-                if matches!(&lookup_decl.decl, Declaration::Enum(_)) {
-                    return self.init_enum_array_value(
-                        expr,
-                        &lookup_decl,
-                        param,
-                        array_info.is_fixed(),
-                        is_nullable,
-                    );
-                }
+            if let Some(lookup_decl) = locate_decl(name).filter(DeclLocation::is_enum) {
+                return self.init_enum_array_value(
+                    expr,
+                    &lookup_decl,
+                    param,
+                    array_info.is_fixed(),
+                    is_nullable,
+                );
             }
         }
         self.init_array_value(expr, array_info, param, is_nullable)

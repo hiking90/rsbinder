@@ -15,10 +15,9 @@
 
 #![cfg(all(feature = "macros", feature = "rpc"))]
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rsbinder::{interface, BinderEnum, BinderResult, Endpoint, Interface, Parcelable, Strong, Uri};
+use rsbinder::{interface, BinderEnum, BinderResult, Interface, Parcelable, Strong};
 
 #[interface(descriptor = "rsbinder.test.IMacroEcho")]
 pub trait IMacroEcho {
@@ -148,30 +147,13 @@ impl IMacroData for Data {
     }
 }
 
-struct SockPath(PathBuf);
-impl SockPath {
-    fn new(tag: &str) -> Self {
-        let mut p = std::env::temp_dir();
-        p.push(format!("rsb_macro_{}_{}.sock", tag, std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        SockPath(p)
-    }
-    fn uri(&self) -> Uri {
-        Uri::new(Endpoint::unix(&self.0))
-    }
-    fn service(&self, name: &str) -> Uri {
-        Endpoint::unix(&self.0).with_service(name)
-    }
-}
-impl Drop for SockPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+mod common;
+
+use common::SockPath;
 
 #[test]
 fn macro_interface_round_trips_over_rpc() {
-    let sock = SockPath::new("echo");
+    let sock = SockPath::new("rsb_macro_echo");
     let pinged = Arc::new(Mutex::new(0));
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
@@ -185,7 +167,8 @@ fn macro_interface_round_trips_over_rpc() {
         .spawn()
         .expect("spawn");
 
-    let echo: Strong<dyn IMacroEcho> = rsbinder::connect(sock.service("echo")).expect("connect");
+    let echo: Strong<dyn IMacroEcho> =
+        rsbinder::connect(sock.endpoint().with_service("echo")).expect("connect");
 
     assert_eq!(echo.echo("hi").unwrap(), "echo:hi");
     assert_eq!(echo.add(40, 2).unwrap(), 42);
@@ -211,7 +194,7 @@ fn macro_interface_round_trips_over_rpc() {
 
 #[test]
 fn macro_interface_carries_a_callback_binder() {
-    let sock = SockPath::new("cb");
+    let sock = SockPath::new("rsb_macro_cb");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add(
@@ -224,7 +207,8 @@ fn macro_interface_carries_a_callback_binder() {
         .spawn()
         .expect("spawn");
 
-    let echo: Strong<dyn IMacroEcho> = rsbinder::connect(sock.service("echo")).expect("connect");
+    let echo: Strong<dyn IMacroEcho> =
+        rsbinder::connect(sock.endpoint().with_service("echo")).expect("connect");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = BnMacroSink::new_binder(Sink { seen: seen.clone() });
 
@@ -248,8 +232,8 @@ fn macro_interface_descriptor_is_the_attribute_value() {
 /// AC-22.9: a macro-interface proxy republishes through `Bn*::new_binder`; see module doc.
 #[test]
 fn macro_interface_gateway_republishes_a_proxy() {
-    let up = SockPath::new("gwup");
-    let down = SockPath::new("gwdown");
+    let up = SockPath::new("rsb_macro_gwup");
+    let down = SockPath::new("rsb_macro_gwdown");
 
     let _c = rsbinder::serve(up.uri())
         .expect("serve")
@@ -263,7 +247,8 @@ fn macro_interface_gateway_republishes_a_proxy() {
         .spawn()
         .expect("spawn");
 
-    let upstream: Strong<dyn IMacroEcho> = rsbinder::connect(up.service("echo")).expect("connect");
+    let upstream: Strong<dyn IMacroEcho> =
+        rsbinder::connect(up.endpoint().with_service("echo")).expect("connect");
     let _b = rsbinder::serve(down.uri())
         .expect("serve")
         .add("echo", BnMacroEcho::new_binder(upstream))
@@ -271,14 +256,15 @@ fn macro_interface_gateway_republishes_a_proxy() {
         .spawn()
         .expect("spawn");
 
-    let via: Strong<dyn IMacroEcho> = rsbinder::connect(down.service("echo")).expect("connect");
+    let via: Strong<dyn IMacroEcho> =
+        rsbinder::connect(down.endpoint().with_service("echo")).expect("connect");
     assert_eq!(via.echo("hi").unwrap(), "echo:hi");
     assert_eq!(via.add(40, 2).unwrap(), 42);
 }
 
 #[test]
 fn macro_interface_can_reference_itself() {
-    let sock = SockPath::new("chain");
+    let sock = SockPath::new("rsb_macro_chain");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add(
@@ -291,7 +277,8 @@ fn macro_interface_can_reference_itself() {
         .spawn()
         .expect("spawn");
 
-    let chain: Strong<dyn IMacroChain> = rsbinder::connect(sock.service("chain")).expect("connect");
+    let chain: Strong<dyn IMacroChain> =
+        rsbinder::connect(sock.endpoint().with_service("chain")).expect("connect");
     let local = BnMacroChain::new_binder(Chain {
         tag: "local".into(),
     });
@@ -302,7 +289,7 @@ fn macro_interface_can_reference_itself() {
 
 #[test]
 fn derived_parcelable_and_enum_cross_the_wire() {
-    let sock = SockPath::new("data");
+    let sock = SockPath::new("rsb_macro_data");
     let _guard = rsbinder::serve(sock.uri())
         .expect("serve")
         .add("data", BnMacroData::new_binder(Data))
@@ -310,7 +297,8 @@ fn derived_parcelable_and_enum_cross_the_wire() {
         .spawn()
         .expect("spawn");
 
-    let data: Strong<dyn IMacroData> = rsbinder::connect(sock.service("data")).expect("connect");
+    let data: Strong<dyn IMacroData> =
+        rsbinder::connect(sock.endpoint().with_service("data")).expect("connect");
 
     let cfg = Config {
         name: "cfg".into(),

@@ -1,26 +1,10 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use similar::{ChangeTag, TextDiff};
-use std::error::Error;
+mod common;
 
-fn aidl_generator(input: &str, expect: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = rsbinder_aidl::SourceContext::new("test.aidl", input);
-    let document = rsbinder_aidl::parse_document(&ctx)?;
-    let gen = rsbinder_aidl::Generator::new(false, false);
-    let res = gen.document(&document)?;
-    let diff = TextDiff::from_lines(res.1.trim(), expect.trim());
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "- ",
-            ChangeTag::Insert => "+ ",
-            ChangeTag::Equal => "  ",
-        };
-        print!("{sign}{change}");
-    }
-    assert_eq!(res.1.trim(), expect.trim());
-    Ok(())
-}
+use common::aidl_generator;
+use std::error::Error;
 
 #[test]
 fn test_array_of_interfaces_check() -> Result<(), Box<dyn Error>> {

@@ -419,11 +419,13 @@ impl BpMemory {
         heap.write_at(base, src)
     }
 
-    fn window(&self, off: usize, len: usize) -> Result<(Arc<MappedHeap>, usize)> {
-        let heap = self.resolve()?;
+    fn window(&self, off: usize, len: usize) -> Result<(&MappedHeap, usize)> {
+        if self.resolved.get().is_none() {
+            self.resolve()?;
+        }
         let r = self.resolved.get().ok_or(StatusCode::Unknown)?;
         super::check_range(r.size, off, len)?;
-        let mapped = heap.map()?;
+        let mapped = r.heap.mapped().ok_or(StatusCode::Unknown)?;
         Ok((mapped, r.offset + off))
     }
 }

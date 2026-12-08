@@ -382,36 +382,42 @@ fn is_hugetlbfs(fd: BorrowedFd<'_>) -> bool {
     })
 }
 
+/// An unlinked file of `pages` pages opened as `options` says, and the page size; maps off Linux too.
+#[cfg(test)]
+pub(super) fn unlinked_pages(
+    pages: usize,
+    options: &std::fs::OpenOptions,
+) -> (std::fs::File, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let page = rustix::param::page_size();
+    let path = std::env::temp_dir().join(format!(
+        "rsbinder-fmq-shm-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, vec![0u8; pages * page]).unwrap();
+    let file = options.open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    (file, page)
+}
+
+#[cfg(test)]
+pub(super) fn read_write() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    options
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::sync::atomic::Ordering;
 
-    /// An unlinked two-page file, opened as `options` says; a plain file maps off Linux too.
-    fn two_pages(options: &std::fs::OpenOptions) -> (std::fs::File, usize) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let page = rustix::param::page_size();
-        let path = std::env::temp_dir().join(format!(
-            "rsbinder-fmq-mapping-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, vec![0u8; 2 * page]).unwrap();
-        let file = options.open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        (file, page)
-    }
-
-    fn read_write() -> std::fs::OpenOptions {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true);
-        options
-    }
-
     #[test]
     fn an_offset_inside_a_page_points_at_that_byte() {
-        let (file, page) = two_pages(&read_write());
+        let (file, page) = unlinked_pages(2, &read_write());
         let whole = Mapping::map(file.as_fd(), 0, 2 * page as u64).unwrap();
         assert_eq!(whole.len(), 2 * page);
         let whole = whole.carve().bytes(0, 2 * page).unwrap();
@@ -433,7 +439,7 @@ mod tests {
     /// A range past a regular file's end is refused: its first touch would be a `SIGBUS`.
     #[test]
     fn a_range_past_the_end_of_a_file_is_refused() {
-        let (file, page) = two_pages(&read_write());
+        let (file, page) = unlinked_pages(2, &read_write());
         let page = page as u64;
         assert!(Mapping::map(file.as_fd(), 0, 2 * page).is_ok());
         assert!(RoMapping::map(file.as_fd(), 2 * page - 8, 8).is_ok());
@@ -446,7 +452,7 @@ mod tests {
     /// Two mappings of one file are two allocations: each carved once, each seeing the other.
     #[test]
     fn carved_pieces_of_two_mappings_see_each_others_stores() {
-        let (file, page) = two_pages(&read_write());
+        let (file, page) = unlinked_pages(2, &read_write());
         let at = page as u64 + 8;
         let mut rw = Mapping::map(file.as_fd(), at, 64).unwrap().carve();
         let mut ro = RoMapping::map(file.as_fd(), at, 64).unwrap().carve();
@@ -464,7 +470,7 @@ mod tests {
     /// Advised and touched before it is carved: the pieces then read the zeros it stored.
     #[test]
     fn huge_pages_are_asked_for_before_the_mapping_is_carved() {
-        let (file, page) = two_pages(&read_write());
+        let (file, page) = unlinked_pages(2, &read_write());
         let mapping = Mapping::map(file.as_fd(), 0, 2 * page as u64).unwrap();
         mapping.populate_huge_pages();
         let bytes = mapping.carve().bytes(0, 2 * page).unwrap();
@@ -475,14 +481,14 @@ mod tests {
 
     #[test]
     fn an_empty_extent_is_refused() {
-        let (file, _) = two_pages(&read_write());
+        let (file, _) = unlinked_pages(2, &read_write());
         let err = RoMapping::map(file.as_fd(), 0, 0).unwrap_err();
         assert!(matches!(err, Error::BadValue(_)), "{err:?}");
     }
 
     #[test]
     fn an_extent_past_what_a_slice_may_span_is_refused() {
-        let (file, page) = two_pages(&read_write());
+        let (file, page) = unlinked_pages(2, &read_write());
         let most = isize::MAX as u64;
         for (offset, extent) in [(0, most + 1), (page as u64 + 1, most)] {
             let err = RoMapping::map(file.as_fd(), offset, extent).unwrap_err();
@@ -594,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_read_only_fd_refuses_a_writable_mapping() {
-        let (file, page) = two_pages(std::fs::OpenOptions::new().read(true));
+        let (file, page) = unlinked_pages(2, std::fs::OpenOptions::new().read(true));
         let err = Mapping::map(file.as_fd(), 0, page as u64).unwrap_err();
         assert_eq!(err, crate::error::os(rustix::io::Errno::ACCESS));
         RoMapping::map(file.as_fd(), 0, page as u64).unwrap();

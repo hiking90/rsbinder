@@ -21,11 +21,11 @@ use crate::{
     wait_any, Bytes, Closed, Payload, Publisher, RecvError, Start, Subscriber, Wait, Wake,
 };
 
-fn num(n: u32) -> Bytes {
+pub(crate) fn num(n: u32) -> Bytes {
     Bytes(n.to_le_bytes().to_vec())
 }
 
-fn value(bytes: &Bytes) -> u32 {
+pub(crate) fn value(bytes: &Bytes) -> u32 {
     u32::from_le_bytes(bytes.0[..4].try_into().unwrap())
 }
 
@@ -52,7 +52,7 @@ impl Payload for Word {
     }
 }
 
-fn topic(ring_bytes: usize) -> Publisher<Bytes> {
+pub(crate) fn topic(ring_bytes: usize) -> Publisher<Bytes> {
     topic_of(ring_bytes)
 }
 
@@ -102,7 +102,7 @@ fn recv(subscriber: &mut Subscriber<Bytes>) -> Result<Bytes, RecvError> {
 }
 
 /// Poll `holds` until it does, failing after 10 s.
-fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+pub(crate) fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
     let end = Instant::now() + WAIT;
     while !holds() {
         assert!(Instant::now() < end, "never: {what}");
@@ -111,7 +111,7 @@ fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
 }
 
 /// `recv` on a thread of its own, once the subscriber sleeps; its results by value.
-fn asleep(
+pub(crate) fn asleep(
     mut subscriber: Subscriber<Bytes>,
     receive: fn(&mut Subscriber<Bytes>) -> Result<Bytes, RecvError>,
 ) -> thread::JoinHandle<Result<u32, RecvError>> {

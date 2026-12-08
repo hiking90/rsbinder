@@ -225,13 +225,7 @@ impl IStreamDemo for DemoSvc {
 
 fn serve(name: &str) -> Result<()> {
     let demo = BnStreamDemo::new_binder(DemoSvc::default());
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&demo))?
-        .spawn()?;
-    println!("SERVING {name}");
-    use std::io::Write;
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    tests::harness::serve_kernel(name, Interface::as_binder(&demo))
 }
 
 /// The service as an RPC root; `ring` adds the `Unix` fd mode and ring uploads (plan 10-7c).

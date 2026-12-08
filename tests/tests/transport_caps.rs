@@ -336,12 +336,11 @@ fn caps_do_not_replace_the_write_time_check() {
 fn incoming_connections_grant_callbacks_on_both_ends() {
     use rsbinder::rpc::{RpcClientConfig, RpcServer};
 
-    let mut path = std::env::temp_dir();
-    path.push(format!("rsb_caps_cb_{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock = tests::harness::SockPath::new("rsb_caps_cb");
+    let path = sock.path();
 
     let observed = Arc::new(Mutex::new(None));
-    let server = RpcServer::setup_unix_server(&path).expect("bind");
+    let server = RpcServer::setup_unix_server(path).expect("bind");
     server.set_android13plus(2);
     server
         .set_root(BnRpcCaller::new_binder(CapsSvc(Arc::clone(&observed))).as_binder())
@@ -351,7 +350,7 @@ fn incoming_connections_grant_callbacks_on_both_ends() {
     // The listener is bound by `setup_unix_server`, so the socket exists
     // before `run_background` — connect straight away.
     let client = RpcSession::setup_client_android13plus_with_config(
-        RpcClientConfig::unix(&path, 2).incoming_connections(1),
+        RpcClientConfig::unix(path, 2).incoming_connections(1),
     )
     .expect("connect with a callback connection");
 
@@ -385,7 +384,6 @@ fn incoming_connections_grant_callbacks_on_both_ends() {
     drop(caller);
     client.close_session();
     bg.stop_and_join().expect("accept loop");
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A requirement holds only when every bit is present. The log line
@@ -439,12 +437,11 @@ fn require_refuses_a_partially_satisfied_requirement() {
 fn outgoing_connections_do_not_grant_callbacks() {
     use rsbinder::rpc::{RpcClientConfig, RpcServer};
 
-    let mut path = std::env::temp_dir();
-    path.push(format!("rsb_caps_fanout_{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock = tests::harness::SockPath::new("rsb_caps_fanout");
+    let path = sock.path();
 
     let observed = Arc::new(Mutex::new(None));
-    let server = RpcServer::setup_unix_server(&path).expect("bind");
+    let server = RpcServer::setup_unix_server(path).expect("bind");
     server.set_android13plus(2);
     // fan-out is min(local, remote); the server default of 1 silently folds
     // outgoing_connections(2) into a single-connection session.
@@ -455,7 +452,7 @@ fn outgoing_connections_do_not_grant_callbacks() {
     let bg = server.run_background().expect("run_background");
 
     let client = RpcSession::setup_client_android13plus_with_config(
-        RpcClientConfig::unix(&path, 2).outgoing_connections(2),
+        RpcClientConfig::unix(path, 2).outgoing_connections(2),
     )
     .expect("connect with a fan-out");
     assert_eq!(
@@ -488,5 +485,4 @@ fn outgoing_connections_do_not_grant_callbacks() {
     drop(caller);
     client.close_session();
     bg.stop_and_join().expect("accept loop");
-    let _ = std::fs::remove_file(&path);
 }

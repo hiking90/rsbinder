@@ -25,7 +25,7 @@
 #![cfg(feature = "rpc")]
 
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -39,6 +39,7 @@ use rsbinder::stream::{
 use rsbinder::{
     BinderResult, ExceptionCode, FromIBinder, Interface, SIBinder, Status, Strong, TransportCaps,
 };
+use tests::harness::SockPath;
 
 include!(concat!(env!("OUT_DIR"), "/stream_demo.rs"));
 
@@ -261,7 +262,7 @@ struct Fixture {
     _server: rsbinder::rpc::RpcServerHandle,
     client: RpcSession,
     demo: Strong<dyn IStreamDemo>,
-    path: std::path::PathBuf,
+    _sock: SockPath,
     /// The service object's shared state.
     svc: DemoSvc,
     relay: Option<Relay>,
@@ -270,7 +271,6 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.client.close_session();
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -290,20 +290,15 @@ struct Setup {
 
 /// A unix relay that stops forwarding with connections left open, as a silent `adb forward` does.
 struct Relay {
-    path: PathBuf,
+    sock: SockPath,
     frozen: Arc<AtomicBool>,
 }
 
 impl Relay {
     /// The accept thread is left blocked at the end, as the process exits after the tests.
     fn start(upstream: &Path, tag: &str) -> Relay {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rsb_stream_relay_{tag}_{}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).expect("bind the relay");
+        let sock = SockPath::new(&format!("rsb_stream_relay_{tag}"));
+        let listener = UnixListener::bind(sock.path()).expect("bind the relay");
         let frozen = Arc::new(AtomicBool::new(false));
         let upstream = upstream.to_path_buf();
         let gate = frozen.clone();
@@ -322,7 +317,7 @@ impl Relay {
                 thread::spawn(move || Self::pump(far_rx, near, b));
             }
         });
-        Relay { path, frozen }
+        Relay { sock, frozen }
     }
 
     /// Frozen, it holds what it has read and reads no more; fds cross with their bytes (a memfd).
@@ -389,7 +384,6 @@ impl Drop for Relay {
     fn drop(&mut self) {
         // Held bytes then flow into sessions already over, and the pumps see them close.
         self.frozen.store(false, Ordering::SeqCst);
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -425,16 +419,15 @@ fn fixture(tag: &str, incoming: u32) -> Fixture {
 }
 
 fn fixture_with(tag: &str, incoming: u32, setup: Setup) -> Fixture {
-    let mut path = std::env::temp_dir();
-    path.push(format!("rsb_stream_{tag}_{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock = SockPath::new(&format!("rsb_stream_{tag}"));
+    let path = sock.path();
 
     let svc = DemoSvc {
         ping: setup.producer_ping,
         upload_ring_use: setup.upload_ring_use,
         ..DemoSvc::default()
     };
-    let server = RpcServer::setup_unix_server(&path).expect("bind");
+    let server = RpcServer::setup_unix_server(path).expect("bind");
     server.set_android13plus(2);
     server
         .set_reply_timeout(setup.server_reply_timeout)
@@ -450,10 +443,8 @@ fn fixture_with(tag: &str, incoming: u32, setup: Setup) -> Fixture {
         .expect("set_root");
     let server = server.run_background().expect("run_background");
 
-    let relay = setup.relay.then(|| Relay::start(&path, tag));
-    let dial = relay
-        .as_ref()
-        .map_or(path.as_path(), |relay| relay.path.as_path());
+    let relay = setup.relay.then(|| Relay::start(path, tag));
+    let dial = relay.as_ref().map_or(path, |relay| relay.sock.path());
     // `setup_unix_server` already bound the listener, so connecting now cannot race the thread.
     let mut config = RpcClientConfig::unix(dial, 2).incoming_connections(incoming);
     if setup.fd_unix {
@@ -470,7 +461,7 @@ fn fixture_with(tag: &str, incoming: u32, setup: Setup) -> Fixture {
         _server: server,
         client,
         demo,
-        path,
+        _sock: sock,
         svc,
         relay,
     }
@@ -662,14 +653,9 @@ fn the_window_bounds_what_the_producer_sends_before_anyone_drains() {
         .expect("subscribe");
 
     // Nothing read yet, and credit is granted only for batches the consumer has taken.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while f.demo.r#sent().expect("sent") < 1 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the first batch never left"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    eventually("the first batch never left", || {
+        f.demo.r#sent().expect("sent") >= 1
+    });
     thread::sleep(Duration::from_millis(200));
     assert_eq!(
         f.demo.r#sent().expect("sent"),
@@ -729,14 +715,9 @@ fn dropping_the_receiver_stops_the_producer() {
     assert_eq!(rx.next().expect("item 0").expect("ok"), 0);
 
     // Parked with nothing left to grant: while the receiver lives, it stays here.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while f.demo.r#sent().expect("sent") < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the grant for batch 0 must let item 1 through"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    eventually("the grant for batch 0 must let item 1 through", || {
+        f.demo.r#sent().expect("sent") >= 2
+    });
     assert!(
         !f.demo.r#finished().expect("finished"),
         "the producer must still be waiting for credit"
@@ -749,14 +730,9 @@ fn dropping_the_receiver_stops_the_producer() {
 
     // The drop's cancel releases it; polled, as the cancel and the wake are on two threads.
     drop(rx);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !f.demo.r#finished().expect("finished") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "dropping the receiver must release the producer"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    eventually("dropping the receiver must release the producer", || {
+        f.demo.r#finished().expect("finished")
+    });
     assert_eq!(
         f.demo.r#sent().expect("sent"),
         stopped,
@@ -921,11 +897,9 @@ fn parked_producer(tag: &str, ping: PingPolicy, subscribe_async: bool) -> Fixtur
         f.demo.r#subscribe(&endpoint, 1_000_000, 4, 1, 0)
     }
     .expect("subscribe");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while f.svc.sent.load(Ordering::SeqCst) < 1 {
-        assert!(Instant::now() < deadline, "the first batch never left");
-        thread::sleep(Duration::from_millis(10));
-    }
+    eventually("the first batch never left", || {
+        f.svc.sent.load(Ordering::SeqCst) >= 1
+    });
     f.freeze();
     // Kept alive but unread: dropping it would cancel the producer.
     std::mem::forget(rx);
@@ -1012,12 +986,9 @@ fn bounded_sink() -> SinkPolicy {
 }
 
 /// Poll `done` for up to 5 s.
-fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "{what}");
-        thread::sleep(Duration::from_millis(10));
-    }
+fn eventually(what: &str, done: impl FnMut() -> bool) {
+    let done = tests::harness::eventually(Duration::from_secs(5), done);
+    assert!(done, "{what}");
 }
 
 /// AC-C1 (AC-C3 off Linux): an opted-in download over a Unix session runs on a ring.

@@ -4,8 +4,11 @@
 //! Rendering of AIDL diagnostics through miette: message, help, code, and
 //! the source snippet, plus boundary conditions.
 
+mod common;
+
 use std::error::Error;
 
+use common::{expect_generation_error, expect_parse_error};
 use miette::{Diagnostic, GraphicalReportHandler, GraphicalTheme};
 use rsbinder_aidl::{parse_document, AidlError, Generator, SourceContext};
 
@@ -17,26 +20,6 @@ fn render_error(err: &AidlError) -> String {
         .render_report(&mut buf, err as &dyn Diagnostic)
         .unwrap();
     buf
-}
-
-/// Helper: expect a parse-phase error
-fn expect_parse_error(input: &str, filename: &str) -> AidlError {
-    let ctx = SourceContext::new(filename, input);
-    match parse_document(&ctx) {
-        Err(e) => e,
-        Ok(_) => panic!("Expected parse error but parsing succeeded"),
-    }
-}
-
-/// Helper: expect a generation-phase error
-fn expect_generation_error(input: &str, filename: &str) -> AidlError {
-    let ctx = SourceContext::new(filename, input);
-    let doc = parse_document(&ctx).expect("parsing should succeed for this test");
-    let gen = Generator::new(false, false);
-    match gen.document(&doc) {
-        Err(e) => e,
-        Ok(_) => panic!("Expected generation error but generation succeeded"),
-    }
 }
 
 // ==================== Error output format verification ====================

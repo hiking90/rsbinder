@@ -32,20 +32,10 @@
 use std::io::{Read, Write};
 
 use rsbinder::*;
+use tests::harness::{byte_at, checksum, serve_kernel};
 
 const DESCRIPTOR: &str = "rsbinder.test.pipe.IProbe";
 const OPEN: TransactionCode = FIRST_CALL_TRANSACTION;
-
-fn byte_at(i: usize) -> u8 {
-    (i % 251) as u8
-}
-
-/// Same order-sensitive check the C++ half computes.
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().enumerate().fold(0u32, |acc, (i, b)| {
-        acc.wrapping_add((i as u32) ^ (*b as u32))
-    })
-}
 
 struct Probe;
 
@@ -95,13 +85,7 @@ impl Remotable for Probe {
 }
 
 fn serve(name: &str) -> Result<()> {
-    let probe = Binder::new(Probe);
-    let _server = rsbinder::serve(Uri::kernel())?
-        .add(name, Interface::as_binder(&probe))?
-        .spawn()?;
-    println!("SERVING {name}");
-    std::io::stdout().flush().ok();
-    ProcessState::join_thread_pool()
+    serve_kernel(name, Interface::as_binder(&Binder::new(Probe)))
 }
 
 /// `Ok(false)` = the stream arrived, but not as asked for; the caller

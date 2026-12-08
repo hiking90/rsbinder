@@ -5,7 +5,7 @@
 //! the cycle stays inline. AOSP `CheckNoRecursiveDefinition` (`parser.cpp:144-195`) accepts
 //! these shapes, and the generated types must be finite, or this file does not compile.
 
-use rsbinder::{Parcel, Parcelable};
+use tests::harness::round_trip;
 
 include!(concat!(env!("OUT_DIR"), "/boxed_cycles.rs"));
 
@@ -13,18 +13,6 @@ use boxedcycles::BoxedCycles::{
     Back::Back, Front::Front, HeapLeaf::HeapLeaf, HeapUnion::HeapUnion, Inner::Inner, Leaf::Leaf,
     Node::Node, Outer::Outer, Tree::Tree,
 };
-
-fn round_trip<T>(value: &T) -> T
-where
-    T: Parcelable + Default,
-{
-    let mut parcel = Parcel::new();
-    value.write_to_parcel(&mut parcel).unwrap();
-    parcel.set_data_position(0);
-    let mut back = T::default();
-    back.read_from_parcel(&mut parcel).unwrap();
-    back
-}
 
 #[test]
 fn inline_field_beside_a_heap_nullable_edge_round_trips() {

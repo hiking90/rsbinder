@@ -232,6 +232,48 @@ impl<T: Payload + 'static> Publisher<T> {
     }
 }
 
+/// What the tests read and hook.
+#[cfg(all(
+    test,
+    not(loom),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+impl<T: Payload + 'static> Publisher<T> {
+    /// The futex wakes the topic has sent.
+    pub(crate) fn wakes(&self) -> u64 {
+        self.shared.writer.wakes()
+    }
+
+    /// The wake bytes the topic has sent.
+    pub(crate) fn sends(&self) -> u64 {
+        self.shared.writer.sends()
+    }
+
+    /// Run `f` with the topic's lock held, as a publish that waits for room holds it; the guard's
+    /// plain drop lets it go, as `give_back` and an early return do.
+    pub(crate) fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _state = self.shared.writer.lock();
+        f()
+    }
+
+    /// Run `pause` under the lock in a thread's wait for the list, after a look found no change.
+    pub(crate) fn pause_after_list_look(&self, pause: Box<dyn FnMut() + Send>) {
+        self.shared.writer.lock().after_list_look = Some(pause);
+    }
+
+    /// Sleeps a thread's wait for the list began; one counted holds the lock a change's count
+    /// takes until it sleeps.
+    pub(crate) fn list_sleeps(&self) -> usize {
+        let sleeps = &self.shared.writer.list_sleeps;
+        sleeps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take a wait in `state` as woken already in every subscription.
+    pub(crate) fn take_as_woken(&self, state: u32) {
+        self.shared.writer.lock().links.take_as_woken(state);
+    }
+}
+
 impl<T: Payload + 'static> Publisher<T> {
     /// Write `value` as one record. It is encoded before the publisher's lock is taken.
     pub fn publish(&self, value: &T) -> Result<(), PublishError> {
@@ -250,72 +292,10 @@ impl<T: Payload + 'static> Publisher<T> {
         self.shared.writer.publish_all(values)
     }
 
-    /// The futex wakes the topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn wakes(&self) -> u64 {
-        self.shared.writer.wakes()
-    }
-
-    /// The wake bytes the topic has sent.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn sends(&self) -> u64 {
-        self.shared.writer.sends()
-    }
-
     /// Run `pause` in every commit between its `seq` bump and its look at the subscribers.
     #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
     pub(crate) fn pause_after_bump(&self, pause: Box<dyn FnMut() + Send>) {
         self.shared.writer.lock().after_bump = Some(pause);
-    }
-
-    /// Run `f` with the topic's lock held, as a publish that waits for room holds it; the guard's
-    /// plain drop lets it go, as `give_back` and an early return do.
-    #[cfg(all(
-        test,
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _state = self.shared.writer.lock();
-        f()
-    }
-
-    /// Run `pause` under the lock in a thread's wait for the list, after a look found no change.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn pause_after_list_look(&self, pause: Box<dyn FnMut() + Send>) {
-        self.shared.writer.lock().after_list_look = Some(pause);
-    }
-
-    /// Sleeps a thread's wait for the list began; one counted holds the lock a change's count
-    /// takes until it sleeps.
-    #[cfg(all(
-        test,
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn list_sleeps(&self) -> usize {
-        let sleeps = &self.shared.writer.list_sleeps;
-        sleeps.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Take a wait in `state` as woken already in every subscription.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn take_as_woken(&self, state: u32) {
-        self.shared.writer.lock().links.take_as_woken(state);
     }
 
     /// What the topic has published, and each subscription it holds after taking out those that
@@ -342,10 +322,8 @@ impl<T: Payload + 'static> Publisher<T> {
     /// and go.
     pub fn subscriber_count(&self) -> usize {
         let mut state = self.shared.writer.lock();
-        let gone = state.links.prune();
-        let count = state.links.len();
-        self.shared.writer.unlock(state, gone);
-        count
+        state.prune();
+        state.links.len()
     }
 
     /// The subscriptions the topic holds now, after taking out those that ended, and the
@@ -922,21 +900,18 @@ impl<T: Payload + 'static> Accept for Shared<T> {
             // A subscriber here could not sleep on the topic's read-only memory (`RO_WAIT`).
             (WAKE_FUTEX, None) if rsbinder::fmq::shm::RO_WAIT => None,
             (WAKE_FD, Some(socket)) if wake::is_stream_socket(socket.as_fd()) => {
-                let socket = socket.as_fd().try_clone_to_owned();
-                let socket = socket.map_err(StatusCode::from)?;
-                wake::limit_send_buffer(&socket).map_err(StatusCode::from)?;
+                let socket = socket.as_fd().try_clone_to_owned()?;
+                wake::limit_send_buffer(&socket)?;
                 Some(socket)
             }
             _ => return Err(StatusCode::BadValue.into()),
         };
         let control = ControlView::map(control.as_fd(), pins).map_err(status_of)?;
-        let fd = self.fd.try_clone().map_err(StatusCode::from)?;
+        let fd = self.fd.try_clone()?;
         let ring = layout::descriptor(fd, self.capacity).try_into()?;
         let pool = match &self.pool {
             Some(pool) => Some(Pool {
-                memory: Some(ParcelFileDescriptor::new(
-                    pool.fd.try_clone().map_err(StatusCode::from)?,
-                )),
+                memory: Some(ParcelFileDescriptor::new(pool.fd.try_clone()?)),
                 // At most 4 GiB of pool, of 64-byte slots: both fit an `i32`.
                 slots: pool.slots as i32,
                 slotBytes: pool.slot_bytes as i32,
@@ -962,7 +937,7 @@ impl<T: Payload + 'static> Accept for Shared<T> {
         let link = Arc::new(link);
 
         let mut state = self.writer.lock();
-        let gone = state.links.prune();
+        state.prune();
         let taken = if link.dead() {
             Err(StatusCode::DeadObject.into())
         } else if state.writer.ended() {
@@ -980,7 +955,7 @@ impl<T: Payload + 'static> Accept for Shared<T> {
             Ok((start, state.writer.next_index(), id))
         };
         // Unmapped and unlinked after the lock: `link` too, when it was refused.
-        self.writer.unlock(state, gone);
+        drop(state);
         drop(link);
         let (start, index, id) = taken?;
         Ok(TopicEndpoint {

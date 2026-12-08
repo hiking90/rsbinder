@@ -864,6 +864,7 @@ fn load_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::trust::tests::{chmod, Sandbox};
     use crate::config::{Permission, Subject};
 
     /// Fixed name service, so tests never depend on the build machine's accounts.
@@ -918,25 +919,19 @@ mod tests {
     }
 
     /// A configuration directory `cfg` under a held root, loaded through `load_at`.
-    struct ConfigDir {
-        root: std::os::fd::OwnedFd,
-        base: PathBuf,
-    }
+    struct ConfigDir(Sandbox);
 
-    fn chmod(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    impl std::ops::Deref for ConfigDir {
+        type Target = Sandbox;
+
+        fn deref(&self) -> &Sandbox {
+            &self.0
+        }
     }
 
     impl ConfigDir {
-        /// Explicit modes: under umask 0002 the defaults are group-writable and fail the check.
         fn new(tag: &str, files: &[(&str, &str)]) -> Self {
-            let base = std::env::temp_dir().join(format!("rsb-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            std::fs::create_dir_all(&base).unwrap();
-            chmod(&base, 0o755);
-            let root = crate::config::trust::open_root(&base).unwrap();
-            let this = ConfigDir { root, base };
+            let this = ConfigDir(Sandbox::new(&format!("cfg-{tag}")));
             this.dir("cfg");
             for (name, text) in files {
                 this.file(&format!("cfg/{name}"), text);
@@ -944,40 +939,12 @@ mod tests {
             this
         }
 
-        fn dir(&self, rel: &str) -> PathBuf {
-            let path = self.base.join(rel);
-            std::fs::create_dir_all(&path).unwrap();
-            // Intermediate directories get the umask default too, so chmod every level.
-            for made in path.ancestors().take_while(|p| *p != self.base) {
-                chmod(made, 0o755);
-            }
-            path
-        }
-
-        fn file(&self, rel: &str, text: &str) -> PathBuf {
-            let path = self.base.join(rel);
-            std::fs::write(&path, text).unwrap();
-            chmod(&path, 0o644);
-            path
-        }
-
         fn cfg(&self) -> PathBuf {
             self.base.join("cfg")
         }
 
         fn load(&self) -> Result<Config, ConfigError> {
-            let at = At {
-                fd: self.root.as_fd(),
-                shown: &self.base,
-            };
-            load_at(at, Path::new("cfg"), &self.cfg(), &FakeResolver)
-        }
-    }
-
-    impl Drop for ConfigDir {
-        fn drop(&mut self) {
-            chmod(&self.base, 0o755);
-            let _ = std::fs::remove_dir_all(&self.base);
+            load_at(self.at(), Path::new("cfg"), &self.cfg(), &FakeResolver)
         }
     }
 
@@ -1608,10 +1575,7 @@ mod tests {
     fn load_at_does_not_look_above_the_root() {
         let outer = ConfigDir::new("above-root", &[]);
         let inner_base = outer.dir("root");
-        let inner = ConfigDir {
-            root: crate::config::trust::open_root(&inner_base).unwrap(),
-            base: inner_base,
-        };
+        let inner = ConfigDir(Sandbox::over(inner_base));
         inner.dir("cfg");
         inner.file("cfg/10.toml", "[[rule]]\nname = \"*\"\nfind = \"any\"\n");
         chmod(&outer.base, 0o777);

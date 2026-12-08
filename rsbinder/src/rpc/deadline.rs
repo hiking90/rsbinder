@@ -28,6 +28,7 @@
 //! [`Instant`] to hold (`Duration::MAX`, which the timeout setters accept)
 //! arms no deadline, as `SO_RCVTIMEO` saturates such a value to "never".
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,27 @@ pub(crate) fn refuse_zero(timeout: Option<Duration>, what: &str) -> RpcResult<()
         return Err(RpcError::Io(rustix::io::Errno::INVAL.into()));
     }
     Ok(())
+}
+
+/// An optional deadline read without a lock: nanoseconds, 0 for none.
+///
+/// A duration past `u64::MAX` ns (584 years) saturates, and a zero one reads back as none, so
+/// whoever stores one refuses zero first ([`refuse_zero`]).
+#[derive(Debug, Default)]
+pub(crate) struct AtomicDeadline(AtomicU64);
+
+impl AtomicDeadline {
+    pub(crate) fn store(&self, deadline: Option<Duration>) {
+        let ns = deadline.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        self.0.store(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn load(&self) -> Option<Duration> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            ns => Some(Duration::from_nanos(ns)),
+        }
+    }
 }
 
 /// What a deadline runs when it passes: shut the connection down.

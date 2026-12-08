@@ -111,6 +111,7 @@ const TF_ACCEPT_FDS: u32 = 0x10;
 // Linux `asm-generic/errno-base.h`, the numbering the wire's statuses use.
 const EPERM: i32 = 1;
 const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
 
 /// The least a process is given to receive into: a page, the least the driver maps.
 const MIN_RECEIVE_LIMIT: u32 = 4096;
@@ -346,6 +347,12 @@ fn put(frames: &mut Vec<u8>, frame: FromBroker<'_>) {
     );
 }
 
+fn tell<D>(out: &mut Vec<Action<D>>, process: ProcessId, frame: FromBroker<'_>) {
+    let mut frames = Vec::new();
+    put(&mut frames, frame);
+    out.push(Action::ToProcess { process, frames });
+}
+
 impl<D> Default for Broker<D> {
     fn default() -> Self {
         Broker {
@@ -444,13 +451,11 @@ impl<D> Broker<D> {
             }
             state.greeted = true;
             state.receive_limit = receive_limit.clamp(MIN_RECEIVE_LIMIT, MAX_RECEIVE_LIMIT);
-            let mut frames = Vec::new();
             let answer = FromBroker::HelloOk {
                 version: VERSION,
                 receive_limit: state.receive_limit,
             };
-            put(&mut frames, answer);
-            out.push(Action::ToProcess { process, frames });
+            tell(out, process, answer);
             return Ok(None);
         }
         if !state.greeted {
@@ -501,9 +506,7 @@ impl<D> Broker<D> {
             ToBroker::State => {
                 let (status, text) = self.state_text(process);
                 let text = text.as_bytes();
-                let mut frames = Vec::new();
-                put(&mut frames, FromBroker::State { status, text });
-                out.push(Action::ToProcess { process, frames });
+                tell(out, process, FromBroker::State { status, text });
                 None
             }
             other => {
@@ -514,9 +517,7 @@ impl<D> Broker<D> {
             }
         };
         if let Some(answer) = answer {
-            let mut frames = Vec::new();
-            put(&mut frames, answer);
-            out.push(Action::ToProcess { process, frames });
+            tell(out, process, answer);
         }
         Ok(None)
     }
@@ -766,19 +767,15 @@ impl<D> Broker<D> {
 
     /// The longest-waiting thread of `process` that is free, off the list of those waiting.
     fn take_waiter(&mut self, process: ProcessId) -> Option<ThreadId> {
-        let waiting = std::mem::take(&mut self.processes.get_mut(&process)?.waiting);
-        let mut free = waiting.into_iter().filter(|thread| self.is_free(*thread));
-        let first = free.next();
-        let rest: VecDeque<ThreadId> = free.collect();
-        self.processes.get_mut(&process)?.waiting = rest;
-        first
+        let threads = &self.threads;
+        let waiting = &mut self.processes.get_mut(&process)?.waiting;
+        waiting.retain(|thread| Self::free(threads, *thread));
+        waiting.pop_front()
     }
 
     /// Writes `frame` to `thread`, after what it is owed.
     fn write(&mut self, out: &mut Vec<Action<D>>, thread: ThreadId, frame: FromBroker<'_>) {
-        let mut frames = Vec::new();
-        put(&mut frames, frame);
-        self.write_frames(out, thread, frames, 1);
+        self.write_frames(out, thread, 1, |frames| put(frames, frame));
     }
 
     /// Writes a transaction or a reply to `thread` as `write` does, its descriptors with it.
@@ -789,14 +786,10 @@ impl<D> Broker<D> {
         frame: FromBroker<'_>,
         descriptors: Vec<D>,
     ) {
-        let mut last = Vec::new();
-        put(&mut last, frame);
-        let len = last.len();
-        if !self.write_frames(out, thread, last, 1) {
+        let Some(at) = self.write_frames(out, thread, 1, |frames| put(frames, frame)) else {
             return;
-        }
+        };
         let Some(Action::ToThread {
-            frames,
             descriptors: with,
             descriptors_at,
             ..
@@ -804,20 +797,19 @@ impl<D> Broker<D> {
         else {
             return;
         };
-        (*with, *descriptors_at) = (descriptors, frames.len() - len);
+        (*with, *descriptors_at) = (descriptors, at);
     }
 
-    /// Writes `count` encoded frames to `thread`, after what it is owed in the order it came due.
+    /// Writes the `count` frames `last` encodes to `thread`, after what it is owed in the order
+    /// it came due; where they start in what was written, if anything was.
     fn write_frames(
         &mut self,
         out: &mut Vec<Action<D>>,
         thread: ThreadId,
-        last: Vec<u8>,
         count: u64,
-    ) -> bool {
-        let Some(state) = self.threads.get_mut(&thread) else {
-            return false;
-        };
+        last: impl FnOnce(&mut Vec<u8>),
+    ) -> Option<usize> {
+        let state = self.threads.get_mut(&thread)?;
         let owed = std::mem::take(&mut state.owed);
         let mut frames = Vec::new();
         let mut sent = count;
@@ -830,14 +822,11 @@ impl<D> Broker<D> {
                 Owed::Node { node, ticket } => sent += self.node_work(node, ticket, &mut frames),
             }
         }
-        frames.extend_from_slice(&last);
         // What was owed had come to nothing, and nothing came with it: no write, no read ended.
-        if frames.is_empty() {
-            return true;
+        if frames.is_empty() && count == 0 {
+            return None;
         }
-        let Some(state) = self.threads.get_mut(&thread) else {
-            return false;
-        };
+        let state = self.threads.get_mut(&thread)?;
         state.sent += sent;
         let was_reading = std::mem::take(&mut state.reading);
         if let Some(process) = self.processes.get_mut(&state.process) {
@@ -849,11 +838,14 @@ impl<D> Broker<D> {
             if state.looper && process.requested == 0 && short {
                 process.requested = 1;
                 state.sent += 1;
-                let rest = std::mem::take(&mut frames);
-                put(&mut frames, FromBroker::SpawnLooper);
-                frames.extend_from_slice(&rest);
+                let mut spawn = Vec::new();
+                put(&mut spawn, FromBroker::SpawnLooper);
+                frames.splice(0..0, spawn);
             }
         }
+        // After the few bytes owed, in place: a parcel's frame is encoded once and not moved.
+        let at = frames.len();
+        last(&mut frames);
         let (descriptors, descriptors_at) = (Vec::new(), 0);
         out.push(Action::ToThread {
             thread,
@@ -861,12 +853,16 @@ impl<D> Broker<D> {
             descriptors,
             descriptors_at,
         });
-        true
+        Some(at)
     }
 
     /// `binder_available_for_proc_work_ilocked`: reads, nothing unread, no call in progress.
     fn is_free(&self, thread: ThreadId) -> bool {
-        self.threads
+        Self::free(&self.threads, thread)
+    }
+
+    fn free(threads: &IdMap<ThreadId, Thread>, thread: ThreadId) -> bool {
+        threads
             .get(&thread)
             .is_some_and(|state| state.reading && state.stack.is_empty() && state.owed.is_empty())
     }
@@ -916,7 +912,7 @@ impl<D> Broker<D> {
                     let mut frames = Vec::new();
                     let count = self.node_work(node, ticket, &mut frames);
                     if count > 0 {
-                        self.write_frames(out, thread, frames, count);
+                        self.write_frames(out, thread, count, |all| all.extend_from_slice(&frames));
                         wrote = true;
                     }
                 }
@@ -929,25 +925,31 @@ impl<D> Broker<D> {
         if !self.threads.contains_key(&thread) {
             return false;
         }
-        let Some(mut taken) = self.calls.remove(&call) else {
+        let Some(taken) = self.calls.get_mut(&call) else {
             return false;
         };
+        let (from, sender) = (taken.from, taken.sender);
+        let (target, code, flags) = (taken.target, taken.code, taken.flags);
+        let (data, offsets) = (
+            std::mem::take(&mut taken.data),
+            std::mem::take(&mut taken.offsets),
+        );
+        let descriptors = std::mem::take(&mut taken.descriptors);
+        let held = taken.held.take();
         // The driver names a caller that is still there, and none for a oneway call.
-        let caller = taken.from.filter(|from| self.threads.contains_key(from));
+        let caller = from.filter(|from| self.threads.contains_key(from));
         let incoming = Incoming {
             buffer: call,
-            target: taken.target,
-            code: taken.code,
-            flags: taken.flags,
-            sender_pid: caller.map_or(0, |_| taken.sender.pid),
-            sender_euid: taken.sender.euid,
-            data: &taken.data,
-            offsets: Offsets::from_le_bytes(&taken.offsets).unwrap_or(Offsets::EMPTY),
-            fd_count: u16::try_from(taken.descriptors.len()).unwrap_or(u16::MAX),
+            target,
+            code,
+            flags,
+            sender_pid: caller.map_or(0, |_| sender.pid),
+            sender_euid: sender.euid,
+            data: &data,
+            offsets: Offsets::from_le_bytes(&offsets).unwrap_or(Offsets::EMPTY),
+            fd_count: u16::try_from(descriptors.len()).unwrap_or(u16::MAX),
         };
-        let descriptors = std::mem::take(&mut taken.descriptors);
         self.write_parcel(out, thread, FromBroker::Transaction(incoming), descriptors);
-        let held = taken.held.take();
         let state = self.threads.get_mut(&thread);
         let process = state
             .as_ref()
@@ -956,10 +958,9 @@ impl<D> Broker<D> {
             process.buffers.insert(call, held);
         }
         // A oneway call is over once a thread has it; another waits on the thread's stack.
-        if let (Some(state), Some(_)) = (state, taken.from) {
-            state.stack.push(Entry::Handling(call));
-            (taken.data, taken.offsets) = (Vec::new(), Vec::new());
-            self.calls.insert(call, taken);
+        match (state, from) {
+            (Some(state), Some(_)) => state.stack.push(Entry::Handling(call)),
+            _ => drop(self.calls.remove(&call)),
         }
         true
     }
@@ -1004,17 +1005,12 @@ impl<D> Broker<D> {
     /// A parcel's bytes with its objects made `to`'s, and what it holds; `Ok(None)` fails its call.
     fn carry(
         &mut self,
-        thread: ThreadId,
+        (from, thread): (ProcessId, ThreadId),
         to: ProcessId,
-        parcel: &Outgoing<'_>,
+        (parcel, size): (&Outgoing<'_>, usize),
         fds: bool,
         sent: usize,
     ) -> Result<Option<(Vec<u8>, Buffer)>, Violation> {
-        let from = self
-            .threads
-            .get(&thread)
-            .ok_or(Violation::UnknownConnection)?
-            .process;
         let mut data = parcel.data.to_vec();
         match self.translate(from, thread, to, &mut data, parcel.offsets, fds) {
             // A parcel that would be delivered has a descriptor for each descriptor object.
@@ -1023,7 +1019,7 @@ impl<D> Broker<D> {
                 Err(Violation::Descriptors { objects, sent })
             }
             Ok((held, _)) => {
-                let (size, oneway) = (size_of_parcel(parcel), parcel.flags & TF_ONE_WAY != 0);
+                let oneway = parcel.flags & TF_ONE_WAY != 0;
                 let target = None;
                 Ok(Some((
                     data,
@@ -1078,7 +1074,8 @@ impl<D> Broker<D> {
             self.write(out, caller, FromBroker::DeadReply);
             return Ok(());
         };
-        if !self.has_room(target, size_of_parcel(&call), oneway) {
+        let size = size_of_parcel(&call);
+        if !self.has_room(target, size, oneway) {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         }
@@ -1087,7 +1084,8 @@ impl<D> Broker<D> {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
         };
-        let carried = self.carry(caller, target, &call, fds, descriptors.len())?;
+        let parcel = (&call, size);
+        let carried = self.carry((from, caller), target, parcel, fds, descriptors.len())?;
         let Some((data, mut held)) = carried else {
             self.write(out, caller, FromBroker::FailedReply);
             return Ok(());
@@ -1178,7 +1176,7 @@ impl<D> Broker<D> {
         }
         let state = self.threads.get(&replier);
         if state.is_some_and(|state| !state.owed.is_empty()) {
-            self.write_frames(out, replier, Vec::new(), 0);
+            self.write_frames(out, replier, 0, |_| {});
         }
     }
 
@@ -1201,9 +1199,10 @@ impl<D> Broker<D> {
         };
         // Off the replier's stack before anything is checked, as the driver takes it.
         state.stack.pop();
+        let from = state.process;
         let euid = self
             .processes
-            .get(&state.process)
+            .get(&from)
             .map_or(0, |process| process.peer.euid);
         let caller = self.calls.get(&id).and_then(|call| call.from);
         let caller_state = caller.and_then(|caller| self.threads.get(&caller));
@@ -1223,9 +1222,10 @@ impl<D> Broker<D> {
             .calls
             .get(&id)
             .is_some_and(|call| call.flags & TF_ACCEPT_FDS != 0);
+        let size = size_of_parcel(&reply);
         let carried = match &descriptors {
-            Some(sent) if self.has_room(to, size_of_parcel(&reply), false) => {
-                match self.carry(replier, to, &reply, fds, sent.len()) {
+            Some(sent) if self.has_room(to, size, false) => {
+                match self.carry((from, replier), to, (&reply, size), fds, sent.len()) {
                     Ok(carried) => carried,
                     // Off the replier's stack already: its thread's end will not answer the call.
                     Err(violation) => {
@@ -1327,8 +1327,6 @@ mod tests {
     use super::object::{self, Object};
     use super::*;
     use crate::wire::{Header, HEADER_LEN};
-
-    const EINVAL: i32 = 22;
 
     /// The tests pass numbers where the owner of the sockets passes file descriptors.
     pub(super) type D = u32;

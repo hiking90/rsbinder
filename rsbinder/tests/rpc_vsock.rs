@@ -25,7 +25,7 @@
 //! `VsockTransport::connect` directly so its `PeerIdentity::Vsock` assertion reads what the
 //! wire reports.
 //!
-//! `RpcTransport::shutdown` waking a blocked `recv_frame` is the primitive that ends a
+//! `RpcTransport::shutdown` waking a blocked `recv_raw` is the primitive that ends a
 //! client's incoming-connection threads and any user `serve_blocking` on session death;
 //! `vsock_shutdown_wakes_blocked_recv` pins it for vsock.
 
@@ -131,7 +131,7 @@ fn vsock_loopback_e2e() {
     let _ = bg.stop_and_join();
 }
 
-/// Plan 2-20: `shutdown()` on a vsock transport wakes a thread blocked in its `recv_frame`.
+/// Plan 2-20: `shutdown()` on a vsock transport wakes a thread blocked in its `recv_raw`.
 #[test]
 #[ignore = "needs Linux vsock loopback (modprobe vsock_loopback) or a peer VM"]
 fn vsock_shutdown_wakes_blocked_recv() {
@@ -155,7 +155,7 @@ fn vsock_shutdown_wakes_blocked_recv() {
     let reader = {
         let t = Arc::clone(&t);
         std::thread::spawn(move || {
-            let _ = tx.send(t.recv_frame());
+            let _ = tx.send(t.recv_raw(&mut [0u8; 4]));
         })
     };
     // Give the reader time to park in `recv`.
@@ -165,8 +165,8 @@ fn vsock_shutdown_wakes_blocked_recv() {
         .recv_timeout(Duration::from_secs(2))
         .expect("shutdown must wake the blocked reader");
     assert!(
-        got.is_err(),
-        "recv must not return a frame after shutdown: {got:?}"
+        matches!(got, Ok(0) | Err(_)),
+        "recv must not return bytes after shutdown: {got:?}"
     );
     reader.join().expect("reader thread");
     server.stop_accepting();

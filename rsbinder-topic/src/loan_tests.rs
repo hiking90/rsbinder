@@ -50,7 +50,7 @@ fn pattern(seed: u8, len: usize) -> Vec<u8> {
 }
 
 /// Lend a slot, write `value` into it and publish it; the slot's number.
-fn lend(publisher: &Publisher<Bytes>, value: &[u8]) -> u32 {
+pub(crate) fn lend(publisher: &Publisher<Bytes>, value: &[u8]) -> u32 {
     let mut loan = publisher.loan_slice(value.len()).unwrap();
     loan.copy_from_slice(value);
     let slot = loan.slot();

@@ -97,19 +97,14 @@ impl fmt::Debug for RegistryResolver {
 
 impl Resolver for RegistryResolver {
     fn advertise(&self, name: &str, topic: SIBinder) -> BinderResult<Advertisement> {
-        let topic: Strong<dyn ITopic> = topic.into_interface()?;
-        if let Err(status) = self.registry.r#advertise(name, &topic) {
-            // A reply that failed on its way here leaves the name in the registry.
-            if let Err(withdrawn) = self.registry.r#withdraw(name, &topic) {
-                log::warn!("topic registry: withdrawing {name:?} failed: {withdrawn}");
-            }
-            return Err(status);
-        }
-        Ok(Advertisement::new(Advertised {
+        let advertised = Advertised {
             registry: self.registry.clone(),
             name: name.to_owned(),
-            topic,
-        }))
+            topic: topic.into_interface()?,
+        };
+        // A reply that failed on its way here leaves the name in the registry: the drop withdraws.
+        self.registry.r#advertise(name, &advertised.topic)?;
+        Ok(Advertisement::new(advertised))
     }
 
     fn watch(
@@ -122,29 +117,22 @@ impl Resolver for RegistryResolver {
             name: name.to_owned(),
             newest: newest.clone(),
         });
-        let reply = match self.registry.r#watch(name, &watcher) {
-            Ok(reply) => reply,
-            Err(status) => {
-                newest.end();
-                // A reply that failed on its way here leaves the watch in the registry.
-                let _ = self.registry.r#unwatch(name, &watcher);
-                return Err(status);
-            }
-        };
-        let (topic, generation) = parts(reply);
-        newest.heard(topic, generation);
-        let registry = self.registry.clone();
-        let looked_up = name.to_owned();
-        let answers = newest.clone();
-        let lookup = move || {
-            let (topic, generation) = parts(registry.r#lookup(&looked_up)?);
-            Ok(answers.answer(topic, generation))
-        };
         let watching = Watching {
             registry: self.registry.clone(),
             name: name.to_owned(),
             watcher,
             newest,
+        };
+        // A reply that failed on its way here leaves the watch in the registry: the drop ends it.
+        let reply = self.registry.r#watch(name, &watching.watcher)?;
+        let (topic, generation) = parts(reply);
+        watching.newest.heard(topic, generation);
+        let registry = self.registry.clone();
+        let looked_up = name.to_owned();
+        let answers = watching.newest.clone();
+        let lookup = move || {
+            let (topic, generation) = parts(registry.r#lookup(&looked_up)?);
+            Ok(answers.answer(topic, generation))
         };
         Ok(Watch::with_lookup(watching, lookup))
     }

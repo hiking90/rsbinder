@@ -811,6 +811,8 @@ fn put_death(out: &mut Vec<u8>, handle: u32, cookie: u64) {
 
 fn encode_outgoing(out: &mut Vec<u8>, op: u16, outgoing: Outgoing<'_>) -> Result<(), WireError> {
     let (data_len, offsets) = payload_lengths(op, OUTGOING_FIXED, outgoing.data, outgoing.offsets)?;
+    let payload = outgoing.data.len() + outgoing.offsets.as_le_bytes().len();
+    out.reserve(HEADER_LEN + OUTGOING_FIXED + payload);
     frame(out, op, usize::from(outgoing.fd_count), |out| {
         put_u32(out, outgoing.handle);
         put_u32(out, outgoing.code);
@@ -825,6 +827,8 @@ fn encode_outgoing(out: &mut Vec<u8>, op: u16, outgoing: Outgoing<'_>) -> Result
 
 fn encode_incoming(out: &mut Vec<u8>, op: u16, incoming: Incoming<'_>) -> Result<(), WireError> {
     let (data_len, offsets) = payload_lengths(op, INCOMING_FIXED, incoming.data, incoming.offsets)?;
+    let payload = incoming.data.len() + incoming.offsets.as_le_bytes().len();
+    out.reserve(HEADER_LEN + INCOMING_FIXED + payload);
     frame(out, op, usize::from(incoming.fd_count), |out| {
         put_u64(out, incoming.buffer);
         put_node(out, incoming.target);

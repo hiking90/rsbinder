@@ -351,10 +351,10 @@ impl<T: Payload> Subscriber<T> {
         let (fd_wake, sent) = match policy.wake {
             Wake::Futex => (None, None),
             Wake::Fd => {
-                let (theirs, polled) = wake::pair().map_err(StatusCode::from)?;
-                let local = theirs.try_clone().map_err(StatusCode::from)?;
+                let (theirs, polled) = wake::pair()?;
+                let local = theirs.try_clone()?;
                 let sent = ParcelFileDescriptor::new(theirs);
-                let fd_wake = FdWake::new(polled, local).map_err(StatusCode::from)?;
+                let fd_wake = FdWake::new(polled, local)?;
                 (Some(fd_wake), Some(sent))
             }
         };
@@ -571,11 +571,7 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     /// [`recv`](Self::recv) with a bound: [`RecvError::Timeout`] once `timeout` passes with no
     /// record unread. A `timeout` too long for an `Instant` waits without one.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, RecvError> {
-        let deadline = Instant::now().checked_add(timeout);
-        match deadline {
-            Some(deadline) => self.wait(Some(deadline), false),
-            None => self.wait(None, false),
-        }
+        self.wait(Instant::now().checked_add(timeout), false)
     }
 
     /// The newest value, waiting until some record is unread: [`try_latest`](Self::try_latest)
@@ -960,40 +956,6 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
         result
     }
 
-    /// The publisher's pool as this subscriber mapped it, for tests of the subscription.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn pool(&self) -> Option<&LoadedPool> {
-        self.reader.pool().map(PoolReader::pool)
-    }
-
-    /// This subscriber's waiting state, for tests that pause or watch a wait.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn local(&self) -> &Arc<Local<Parts>> {
-        &self.local
-    }
-
-    /// The death recipient of this subscription, for tests that run it on a publisher of this
-    /// process, which has none.
-    #[cfg(all(
-        test,
-        not(loom),
-        any(target_os = "linux", target_os = "android", target_os = "freebsd")
-    ))]
-    pub(crate) fn death_notice(&self) -> Died {
-        Died {
-            local: self.local.clone(),
-            dead: self.dead.clone(),
-        }
-    }
-
     /// The record of a wait left on the pool, for tests that see it end.
     #[cfg(all(
         test,
@@ -1003,6 +965,32 @@ impl<T: Payload, M: Trust> Subscriber<T, M> {
     ))]
     pub(crate) fn leftover(&self) -> &Arc<Leftover> {
         &self.leftover
+    }
+}
+
+#[cfg(all(
+    test,
+    not(loom),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+impl<T: Payload, M: Trust> Subscriber<T, M> {
+    /// The publisher's pool as this subscriber mapped it, for tests of the subscription.
+    pub(crate) fn pool(&self) -> Option<&LoadedPool> {
+        self.reader.pool().map(PoolReader::pool)
+    }
+
+    /// This subscriber's waiting state, for tests that pause or watch a wait.
+    pub(crate) fn local(&self) -> &Arc<Local<Parts>> {
+        &self.local
+    }
+
+    /// The death recipient of this subscription, for tests that run it on a publisher of this
+    /// process, which has none.
+    pub(crate) fn death_notice(&self) -> Died {
+        Died {
+            local: self.local.clone(),
+            dead: self.dead.clone(),
+        }
     }
 }
 

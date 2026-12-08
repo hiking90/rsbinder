@@ -9,7 +9,10 @@
 //! stores and is reported as a data race; outside `shm` no such access can be
 //! written without `unsafe`, which the crate denies.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use super::*;
 
@@ -97,4 +100,63 @@ fn regions_past_the_ring_panic_at_the_copy() {
     let regions = Regions::<u8>::over(&ring, 24, 45);
     let mut out = [0u8; 45];
     let _ = regions.read_at(0, &mut out);
+}
+
+/// Exists for Miri: a record that one `write_at` stores, with either end inside a word, is whole
+/// to the reader that loaded the counter published after it.
+#[test]
+fn a_record_stored_by_one_copy_is_whole_once_published() {
+    const HEADER: usize = 4;
+    // Records of 5, 8, 12, 7 and 17 bytes: every start in a word, and wraps, within a few rounds.
+    const PAYLOADS: [usize; 5] = [1, 4, 8, 3, 13];
+    let rounds = if cfg!(miri) { 40 } else { 20_000 };
+    let record_of = |round: usize| {
+        let len = PAYLOADS[round % PAYLOADS.len()];
+        let mut record = (len as u32).to_le_bytes().to_vec();
+        record.resize(HEADER + len, round as u8);
+        record
+    };
+    let ring = Mapping::heap(RING).unwrap().carve().bytes(0, RING).unwrap();
+    // The queue's two counters: each side publishes its own with `Release`.
+    let (write, read) = (AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|s| {
+        let (ring, write, read) = (&ring, &write, &read);
+        let reader = s.spawn(move || {
+            let mut position = 0u64;
+            for round in 0..rounds {
+                let expected = record_of(round);
+                while write.load(Acquire) == position {
+                    std::thread::yield_now();
+                }
+                // As a consumer does: the header alone, then the payload it sizes.
+                let regions = Regions::<u8>::over(ring, position, expected.len());
+                let mut header = [0u8; HEADER];
+                regions.read_at(0, &mut header).expect("header");
+                let len = u32::from_le_bytes(header) as usize;
+                assert_eq!(len, expected.len() - HEADER, "round {round}: header");
+                let mut payload = vec![0u8; len];
+                regions.read_at(HEADER, &mut payload).expect("payload");
+                assert_eq!(payload, expected[HEADER..], "round {round}: payload");
+                position += expected.len() as u64;
+                read.store(position, Release);
+            }
+        });
+        s.spawn(move || {
+            let mut position = 0u64;
+            for round in 0..rounds {
+                let record = record_of(round);
+                while position - read.load(Acquire) + record.len() as u64 > RING as u64 {
+                    // A reader that failed frees no room; `scope` passes its panic on.
+                    if reader.is_finished() {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+                let mut regions = Regions::<u8>::over(ring, position, record.len());
+                regions.write_at(0, &record).expect("write");
+                position += record.len() as u64;
+                write.store(position, Release);
+            }
+        });
+    });
 }

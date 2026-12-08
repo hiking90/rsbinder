@@ -3,29 +3,12 @@
 
 //! Semantic diagnostics: transaction codes, import resolution, multi-file aggregation.
 
+mod common;
+
+use common::{expect_generation_error, scratch_dir};
 use miette::Diagnostic;
 use rsbinder_aidl::error::SemanticError;
 use rsbinder_aidl::{parse_document, AidlError, Generator, SourceContext};
-use std::path::PathBuf;
-
-/// Per-test dir under the target dir: tests cannot clobber each other or the system temp dir.
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Helper: parse + generate, expect generation-phase error
-fn expect_generation_error(input: &str, filename: &str) -> AidlError {
-    let ctx = SourceContext::new(filename, input);
-    let doc = parse_document(&ctx).expect("parsing should succeed for this test");
-    let gen = Generator::new(false, false);
-    match gen.document(&doc) {
-        Err(e) => e,
-        Ok(_) => panic!("Expected generation error but generation succeeded"),
-    }
-}
 
 // Mixed explicit/implicit transaction IDs
 #[test]
