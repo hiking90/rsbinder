@@ -663,7 +663,7 @@ peers; peers of either release still subscribe to each other.
 - Reading a reliable `ParcelFileDescriptor` whose sender has closed its
   status socket no longer raises `SIGPIPE` off Linux and Android: the
   `DETACHED` notice is sent with `MSG_NOSIGNAL` on FreeBSD too, and on Apple
-  the socket gets `SO_NOSIGPIPE` first. A process that had not ignored the
+  the fd gets `F_SETNOSIGPIPE` first. A process that had not ignored the
   signal was ended by it.
 - A topic `Wake::Fd` subscriber's `recv_async` registers a duplicate of the
   fd `Wait::wait_fd` returns with the runtime's reactor, so an event loop may
