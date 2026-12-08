@@ -630,11 +630,7 @@ fn t7_a_failed_v2_entry_ends_the_session() {
 
     let first = call.join().expect("caller");
     assert_eq!(first, Err(StatusCode::BadValue), "fails with the entry");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !client.is_ended() {
-        assert!(Instant::now() < deadline, "the session went on");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    crate::tests::eventually("the session went on", || client.is_ended());
     client.close_session();
 }
 
@@ -1192,11 +1188,9 @@ fn t18_an_address_received_again_before_its_release_is_written_numbers_on() {
     let second = wait.join().expect("the call");
     assert_eq!(rpc_of(&second).address(), addr);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while dec_received(&p.server, &addr).0 == 0 {
-        assert!(Instant::now() < deadline, "the release never came");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    crate::tests::eventually("the release never came", || {
+        dec_received(&p.server, &addr).0 != 0
+    });
     run_oneway(&second);
     second.ping_binder().expect("ping");
     assert_eq!(
@@ -1241,14 +1235,9 @@ fn t19_the_last_release_on_the_wire_closes_the_book_on_every_route() {
     assert_eq!(open_books(&inner), 1, "the reaper has no slot to write on");
     free.send(()).unwrap();
     holder.join().expect("holder");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while open_books(&inner) != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "written, and the book still open"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    crate::tests::eventually("written, and the book still open", || {
+        open_books(&inner) == 0
+    });
     client.close_session();
 
     // Held on an `Incoming` pin: a oneway handler with no callback connection.
@@ -1305,14 +1294,9 @@ fn t20_a_peer_that_pays_no_send_keeps_its_entries_until_the_session_ends() {
     assert!(!client.is_ended(), "no count of addresses ends the session");
     assert_eq!(open_books(&inner), ADDRESSES + 1, "and the root's");
     client.close_session();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while open_books(&inner) != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the session's end left its books"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    crate::tests::eventually("the session's end left its books", || {
+        open_books(&inner) == 0
+    });
     let (sends, releases) = owner.join().expect("the owner");
     assert_eq!(sends, ADDRESSES);
     assert_eq!(
@@ -1344,14 +1328,9 @@ fn t21_a_release_with_no_connection_goes_out_on_a_late_attach() {
         codec: Android13PlusCodec::with_version(PROTOCOL_V2).unwrap(),
     };
     assert!(matches!(raw.recv(), WireMessage::DecStrong(a, 1) if a == addr));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while open_books(&inner) != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "written, and the book still open"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    crate::tests::eventually("written, and the book still open", || {
+        open_books(&inner) == 0
+    });
     server.close_session();
 }
 

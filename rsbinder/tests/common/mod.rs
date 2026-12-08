@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rsbinder::rpc::RpcProxy;
+use rsbinder::rpc::{RpcError, RpcProxy, RpcTransport};
 use rsbinder::{Endpoint, Parcel, SIBinder, Status, StatusCode, Uri};
 
 /// `<pid>_<n>`: no two calls of one process give the same, and no two live processes share a
@@ -60,6 +60,20 @@ pub fn poll_until(within: Duration, mut f: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     f()
+}
+
+/// `n` bytes of `t`, as many reads as they take: `EndOfStream` before the first, `Truncated` after.
+pub fn recv_exact(t: &dyn RpcTransport, n: usize) -> Result<Vec<u8>, RpcError> {
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match t.recv_raw(&mut buf[got..])? {
+            0 if got == 0 => return Err(RpcError::EndOfStream),
+            0 => return Err(RpcError::Truncated),
+            read => got += read,
+        }
+    }
+    Ok(buf)
 }
 
 /// The `RpcProxy` behind a binder received over a session.

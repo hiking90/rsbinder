@@ -725,33 +725,8 @@ fn warn_async_wrap(addr: &RpcAddress) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binder::*;
+    use crate::binder::tests::MockBinder as Dummy;
     use std::sync::Arc;
-
-    struct Dummy;
-    impl IBinder for Dummy {
-        fn link_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> crate::Result<()> {
-            Err(crate::StatusCode::InvalidOperation)
-        }
-        fn unlink_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> crate::Result<()> {
-            Err(crate::StatusCode::InvalidOperation)
-        }
-        fn ping_binder(&self) -> crate::Result<()> {
-            Ok(())
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn as_transactable(&self) -> Option<&dyn Transactable> {
-            None
-        }
-        fn descriptor(&self) -> &str {
-            "rsbinder.test.Dummy"
-        }
-        fn is_remote(&self) -> bool {
-            false
-        }
-    }
 
     #[test]
     fn leaving_is_idempotent_by_identity() {

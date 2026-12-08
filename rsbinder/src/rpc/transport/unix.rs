@@ -45,24 +45,17 @@
 //!
 //! ## fd passing
 //!
-//! `recv_frame_with_fds` reads exact byte counts — the 4-byte header, then
-//! the body straight into the frame's own buffer — so it never reads past
-//! the last byte of the frame in progress. `AF_UNIX` on Linux glues stream
-//! data across skbs and stops only after consuming the one that carried
+//! A reader of `recv_raw_with_fds` asks for exact byte counts, the header and
+//! then the body (`wire_android13::read_aosp_message_with_fds`), so it never
+//! reads past the last byte of the frame in progress. `AF_UNIX` on Linux glues
+//! stream data across skbs and stops only after consuming the one that carried
 //! fds, so a `recvmsg` spilling into the next frame would attach that
 //! frame's `SCM_RIGHTS` fds to this one and leave the next frame with none.
-//! The android-13+ reader (`wire_android13::read_aosp_message_with_fds`)
-//! reads exact byte counts for the same reason.
-//!
-//! The reader keeps no bytes between frames: what an error cut short goes
+//! That reader keeps no bytes between frames: what an error cut short goes
 //! with the error, which ends the session (`DeadlineMidFrame`, `Truncated`).
-//! It holds `fd_recv_lock` for a whole frame, so two readers on one socket
-//! cannot split a frame's fds between them. `shutdown` does not take that
-//! lock: a reader parked in `recvmsg` holds it until the shutdown wakes it.
 //!
 //! Every send is `send_stream`, which attaches the fds to the first
-//! `sendmsg` only; `send_frame_with_fds` hands it the length and the body as
-//! two slices, so the body is not copied into a joined buffer. It waits for
+//! `sendmsg` only. It waits for
 //! room in `poll` on Linux and Android and blocks in `sendmsg` on Apple
 //! unless a drain has to read (`SendMode`). It does not use std's
 //! `write_vectored`: that is `writev`, which takes no `MSG_NOSIGNAL`. Apple
@@ -119,15 +112,6 @@
 //!   own fds. A reader that reads past the frame fails it on the Linux and
 //!   Android kernels; on macOS the test passes either way (measured), so
 //!   the macOS gate alone does not cover it.
-//! - `unix_fd_mode_cut_frame_leaves_nothing_behind` (plan 2-21): after a
-//!   deadline cuts a frame and `shutdown` runs, the reader reports the end
-//!   of stream, not a frame decoded from the cut one. What the kernel still
-//!   holds is pinned by `rpc_transport_conformance`, not here.
-//! - `unix_mid_frame_deadline_is_our_own_cut` (plan 2-21): a read deadline
-//!   part-way through a frame is this end's own cut (`DeadlineMidFrame`),
-//!   told apart from a stream that ended mid-frame (`Truncated`); with
-//!   nothing consumed it stays the boundary `Timeout`. The framed reader and
-//!   the fd-mode reader classify the same way.
 //! - `an_fd_send_to_a_closed_peer_is_an_error_not_a_signal`: the test
 //!   harness ignores `SIGPIPE`, so the sends run in a child process that
 //!   restores `SIG_DFL`; a `SIGPIPE` there kills the child and fails the test.
@@ -292,7 +276,7 @@ pub(crate) fn send_stream(
             Err(rustix::io::Errno::TOOMANYREFS) if sent == 0 => {
                 return Err(RpcError::Protocol("too many fds in flight"))
             }
-            Err(e) => return Err(std::io::Error::from(e).into()),
+            Err(e) => return Err(RpcError::os(e)),
         }
     }
     Ok(())
@@ -467,7 +451,7 @@ fn send_what_fits(
             Ok(n) => sent += n,
             Err(Errno::INTR) => continue,
             Err(Errno::AGAIN | Errno::NOMEM | Errno::NOBUFS) => break,
-            Err(e) => return Err(std::io::Error::from(e).into()),
+            Err(e) => return Err(RpcError::os(e)),
         }
     }
     Ok(sent)
@@ -504,7 +488,7 @@ fn send_whole_or_none(
             Err(Errno::AGAIN | Errno::TOOMANYREFS | Errno::NOMEM | Errno::NOBUFS) => {
                 return Ok(false)
             }
-            Err(e) => return Err(std::io::Error::from(e).into()),
+            Err(e) => return Err(RpcError::os(e)),
         }
     }
 }
@@ -647,7 +631,7 @@ impl<'a> SendWait<'a> {
                 Ok(seen) if seen.is_empty() => {}
                 Ok(seen) => return Ok(Some(seen.contains(PollFlags::IN))),
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(std::io::Error::from(e).into()),
+                Err(e) => return Err(RpcError::os(e)),
             }
         }
     }
@@ -658,8 +642,6 @@ pub struct UnixTransport {
     stream: UnixStream,
     peer: PeerIdentity,
     desc: String,
-    /// Held by the fd-mode reader for a whole frame; it keeps no bytes between frames.
-    fd_recv_lock: std::sync::Mutex<()>,
     reads: ReadDeadline,
     queue: OutQueue,
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -714,7 +696,6 @@ impl UnixTransport {
             stream,
             peer,
             desc,
-            fd_recv_lock: std::sync::Mutex::new(()),
             reads: ReadDeadline::default(),
             queue: OutQueue::default(),
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -726,24 +707,9 @@ impl UnixTransport {
     /// ends are this process, so both report this process's identity.
     /// Used by hermetic tests; no filesystem path involved.
     pub fn pair() -> crate::Result<(Self, Self)> {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType};
-        // Atomic CLOEXEC: a `fork`+`exec` before a later `fcntl` would leak both ends (no EOF).
-        #[cfg(not(target_vendor = "apple"))]
-        let flags = SocketFlags::CLOEXEC;
-        // Apple has no `SOCK_CLOEXEC`, so there the flag is set afterwards.
-        #[cfg(target_vendor = "apple")]
-        let flags = SocketFlags::empty();
-        let (a, b) = rustix::net::socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None)
-            .map_err(std::io::Error::from)?;
-        #[cfg(target_vendor = "apple")]
-        for fd in [&a, &b] {
-            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)
-                .map_err(std::io::Error::from)?;
-        }
-        Ok((
-            Self::from_stream(UnixStream::from(a))?,
-            Self::from_stream(UnixStream::from(b))?,
-        ))
+        // std gives both ends `CLOEXEC`, atomically where the system has `SOCK_CLOEXEC`.
+        let (a, b) = UnixStream::pair()?;
+        Ok((Self::from_stream(a)?, Self::from_stream(b)?))
     }
 
     /// Wrap a preconnected Unix-domain `OwnedFd` (the
@@ -947,9 +913,7 @@ impl RpcTransport for UnixTransport {
     }
 
     /// Raw, **unframed** write + `SCM_RIGHTS` (the android-13+ v1+
-    /// `Unix` FD-over-RPC path). Identical to
-    /// [`UnixTransport::send_frame_with_fds`] minus the 4-byte length
-    /// prefix — the AOSP RPC wire has none. The fds ride the **first**
+    /// `Unix` FD-over-RPC path). The fds ride the **first**
     /// `sendmsg` (AOSP `RpcTransportRaw::interruptableWriteFully`,
     /// `sentFds |= ret > 0`); the rest (rare — fd transactions are
     /// tiny) follow without ancillary.
@@ -1027,7 +991,6 @@ impl RpcTransport for UnixTransport {
     }
 
     fn shutdown(&self) -> RpcResult<()> {
-        // No `fd_recv_lock`: a reader parked in `recvmsg` holds it until this call wakes it.
         super::absorb_already_shut(self.stream.shutdown(std::net::Shutdown::Both))
     }
 
@@ -1047,26 +1010,6 @@ impl RpcTransport for UnixTransport {
 
     fn supports_fd_passing(&self) -> bool {
         true
-    }
-
-    /// Send `buf` as a length-prefixed frame, passing `fds` out-of-band
-    /// via `SCM_RIGHTS` (`Unix` fd-mode). The ancillary
-    /// fds ride the **first** `sendmsg`; remaining bytes (rare — fd
-    /// transactions are tiny) follow without ancillary.
-    fn send_frame_with_fds(
-        &self,
-        buf: &[u8],
-        fds: &[std::os::fd::BorrowedFd<'_>],
-    ) -> RpcResult<()> {
-        let header = super::frame_header(buf)?;
-        self.carried_first(None)?;
-        let slices = &mut [std::io::IoSlice::new(&header), std::io::IoSlice::new(buf)];
-        send_stream(
-            self.stream.as_fd(),
-            slices,
-            fds,
-            SendMode::of(&self.queue, None),
-        )
     }
 
     fn send_raw_draining(
@@ -1120,27 +1063,6 @@ impl RpcTransport for UnixTransport {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn __flush_carried(&self, drain: Option<&mut dyn FnMut() -> RpcResult<()>>) -> RpcResult<()> {
         self.carried_first(drain)
-    }
-
-    /// Receive one length-prefixed frame plus any `SCM_RIGHTS` fds.
-    /// Received fds are `O_CLOEXEC` (`MSG_CMSG_CLOEXEC`; on Apple, which
-    /// lacks it, `fcntl_setfd` after receipt — same as
-    /// [`recv_raw_with_fds`](Self::recv_raw_with_fds)). Connections in `Unix`
-    /// fd-mode use this for *every* frame, so `recvmsg` and `Read` are never
-    /// mixed on one fd.
-    fn recv_frame_with_fds(&self) -> RpcResult<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
-        // Whole frames under the lock: interleaved readers would hand one frame's fds to another.
-        let _reader = self
-            .fd_recv_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut fds: Vec<std::os::fd::OwnedFd> = Vec::new();
-        // Exact counts, header then body: never read past this frame (module doc).
-        let frame = super::read_frame_with(super::gathering_fds(
-            |b| self.recv_raw_with_fds(b),
-            &mut fds,
-        ))?;
-        Ok((frame, fds))
     }
 }
 
@@ -1353,35 +1275,44 @@ mod tests {
         // A worker sends: 1 MiB + 1 exceeds the socket buffer and tests `fill_exact` reassembly.
         let (a, b) = UnixTransport::pair().expect("socketpair");
         let a = Arc::new(a);
-        for size in [0usize, 1, 64 * 1024, 1 << 20, (1 << 20) + 1] {
+        for size in [1usize, 64 * 1024, 1 << 20, (1 << 20) + 1] {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let sender = {
                 let a = a.clone();
                 let p = payload.clone();
-                std::thread::spawn(move || a.send_frame(&p).unwrap())
+                std::thread::spawn(move || a.send_raw(&p).unwrap())
             };
-            assert_eq!(b.recv_frame().expect("recv"), payload, "size {size}");
+            let got = super::super::recv_exact(&b, size).expect("recv");
+            assert_eq!(got, payload, "size {size}");
             sender.join().unwrap();
         }
     }
 
-    /// The fd-mode pair round-trips every size with its fd, including an empty body (header only).
+    /// `n` bytes of `t` and the fds that came with them, as a frame's reader takes them.
+    fn recv_exact_with_fds(t: &UnixTransport, n: usize) -> RpcResult<(Vec<u8>, Vec<OwnedFd>)> {
+        let (mut buf, mut fds) = (vec![0u8; n], Vec::new());
+        let read = super::super::gathering_fds(|b| t.recv_raw_with_fds(b), &mut fds);
+        super::super::fill_exact(&mut buf, false, read).map_err(|(e, _)| e)?;
+        Ok((buf, fds))
+    }
+
+    /// The fd-mode pair round-trips every size with its fd.
     #[test]
     fn fd_mode_roundtrip_all_sizes() {
         use std::os::fd::AsFd;
         let (a, b) = UnixTransport::pair().expect("socketpair");
         let a = Arc::new(a);
-        for size in [0usize, 1, 8191, 8192, 8193, 64 * 1024, (1 << 20) + 1] {
+        for size in [1usize, 8191, 8192, 8193, 64 * 1024, (1 << 20) + 1] {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let sender = {
                 let a = a.clone();
                 let p = payload.clone();
                 std::thread::spawn(move || {
                     let (fd, _keep) = UnixStream::pair().expect("an fd to pass");
-                    a.send_frame_with_fds(&p, &[fd.as_fd()]).unwrap()
+                    a.send_raw_with_fds(&p, &[fd.as_fd()]).unwrap()
                 })
             };
-            let (got, fds) = b.recv_frame_with_fds().expect("recv");
+            let (got, fds) = recv_exact_with_fds(&b, size).expect("recv");
             assert_eq!(got, payload, "size {size}");
             assert_eq!(fds.len(), 1, "size {size}");
             sender.join().unwrap();
@@ -1408,13 +1339,13 @@ mod tests {
         let (second_fd, _keep2) = UnixStream::pair().expect("fd for the second frame");
         let first: Vec<u8> = (0..20 * 1024).map(|i| (i % 251) as u8).collect();
         let second = b"second frame".to_vec();
-        a.send_frame_with_fds(&first, &[first_fd.as_fd()])
+        a.send_raw_with_fds(&first, &[first_fd.as_fd()])
             .expect("send the first frame");
-        a.send_frame_with_fds(&second, &[second_fd.as_fd()])
+        a.send_raw_with_fds(&second, &[second_fd.as_fd()])
             .expect("send the second frame");
 
         for (payload, sent) in [(&first, &first_fd), (&second, &second_fd)] {
-            let (got, fds) = b.recv_frame_with_fds().expect("recv");
+            let (got, fds) = recv_exact_with_fds(&b, payload.len()).expect("recv");
             assert_eq!(&got, payload, "frame of {} bytes", payload.len());
             let got_inodes: Vec<_> = fds.iter().map(|fd| inode(fd.as_fd())).collect();
             assert_eq!(
@@ -1487,19 +1418,7 @@ mod tests {
             assert_eq!((&buf[..n], fds.len()), (&b"room"[..], MAX_FDS_PER_FRAME));
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", NAME, "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .expect("spawn the child");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // Zero tests run would also exit 0: the filter must have found this test.
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{:?}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        crate::tests::rerun_alone(NAME, CHILD);
     }
 
     /// More fds than a frame may have, from a peer that does not hold to it, end the read.
@@ -1532,7 +1451,6 @@ mod tests {
     #[test]
     fn an_fd_send_to_a_closed_peer_is_an_error_not_a_signal() {
         use std::os::fd::AsFd;
-        use std::os::unix::process::ExitStatusExt;
         const CHILD: &str = "RSB_UNIX_SIGPIPE_CHILD";
         const NAME: &str =
             "rpc::transport::unix::tests::an_fd_send_to_a_closed_peer_is_an_error_not_a_signal";
@@ -1544,7 +1462,6 @@ mod tests {
             drop(b);
             let file = std::fs::File::open("/dev/null").expect("/dev/null");
             let fds = [file.as_fd()];
-            assert!(a.send_frame_with_fds(b"frame", &fds).is_err());
             assert!(a.send_raw_with_fds(b"raw", &fds).is_err());
             assert!(a.send_raw(b"raw").is_err());
             #[cfg(feature = "rpc-tls")]
@@ -1555,20 +1472,7 @@ mod tests {
             }
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", NAME, "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .expect("spawn the child");
-        assert_eq!(out.status.signal(), None, "a send raised a signal");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // Zero tests run would also exit 0: the filter must have found this test.
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{:?}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        crate::tests::rerun_alone(NAME, CHILD);
     }
 
     #[test]
@@ -1591,59 +1495,24 @@ mod tests {
     fn unix_peer_closed_on_drop() {
         let (a, b) = UnixTransport::pair().expect("socketpair");
         drop(b);
-        // First recv sees EOF -> clean EndOfStream.
-        assert!(matches!(a.recv_frame(), Err(RpcError::EndOfStream)));
+        assert_eq!(a.recv_raw(&mut [0u8; 4]).expect("the end of the stream"), 0);
     }
 
-    /// A frame a deadline cut leaves nothing for a later read; see module doc "Tests".
+    /// Both raw reads report a deadline with nothing read as `Timeout`, and a second shutdown is Ok.
     #[test]
-    fn unix_fd_mode_cut_frame_leaves_nothing_behind() {
-        use std::io::Write;
-        let (a, b) = UnixTransport::pair().expect("socketpair");
+    fn unix_read_deadline_is_a_timeout_on_both_raw_reads() {
+        let (_a, b) = UnixTransport::pair().expect("socketpair");
         b.set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .expect("deadline");
-        // A header promising 8 bytes, then only 3 of them.
-        let mut partial = 8u32.to_le_bytes().to_vec();
-        partial.extend_from_slice(&[1, 2, 3]);
-        (&a.stream).write_all(&partial).expect("partial frame");
+        let mut buf = [0u8; 4];
+        assert!(matches!(b.recv_raw(&mut buf), Err(RpcError::Timeout)));
         assert!(matches!(
-            b.recv_frame_with_fds(),
-            Err(RpcError::DeadlineMidFrame)
+            b.recv_raw_with_fds(&mut buf),
+            Err(RpcError::Timeout)
         ));
         b.shutdown().expect("shutdown");
-        let after = b.recv_frame_with_fds();
-        assert!(
-            matches!(after, Err(RpcError::EndOfStream)),
-            "the cut frame must not come back after shutdown, got {after:?}"
-        );
+        assert_eq!(b.recv_raw(&mut buf).expect("the end of the stream"), 0);
         b.shutdown().expect("a second shutdown is Ok (idempotent)");
-    }
-
-    /// Both readers: a mid-frame deadline is `DeadlineMidFrame`, not `Truncated`; see module doc.
-    #[test]
-    fn unix_mid_frame_deadline_is_our_own_cut() {
-        use std::io::Write;
-        let (a, b) = UnixTransport::pair().expect("socketpair");
-        b.set_read_timeout(Some(std::time::Duration::from_millis(50)))
-            .expect("deadline");
-        assert!(matches!(b.recv_frame(), Err(RpcError::Timeout)));
-        assert!(matches!(b.recv_frame_with_fds(), Err(RpcError::Timeout)));
-
-        // A header promising 8 bytes, then only 3 of them.
-        let mut partial = 8u32.to_le_bytes().to_vec();
-        partial.extend_from_slice(&[1, 2, 3]);
-        let mut w = &a.stream;
-        w.write_all(&partial).expect("partial frame");
-        assert!(
-            matches!(b.recv_frame(), Err(RpcError::DeadlineMidFrame)),
-            "the framed reader must name our own deadline, not a truncation"
-        );
-
-        w.write_all(&partial).expect("partial frame");
-        assert!(
-            matches!(b.recv_frame_with_fds(), Err(RpcError::DeadlineMidFrame)),
-            "the fd-mode reader must classify the same way"
-        );
     }
 
     /// A `from_owned_fd` half (the `IAccessor::addConnection` entry) round-trips frames.
@@ -1665,27 +1534,11 @@ mod tests {
         let sender = {
             let c = client.clone();
             let p = payload.clone();
-            std::thread::spawn(move || c.send_frame(&p).unwrap())
+            std::thread::spawn(move || c.send_raw(&p).unwrap())
         };
-        assert_eq!(server.recv_frame().expect("recv"), payload);
+        let got = super::super::recv_exact(&server, payload.len()).expect("recv");
+        assert_eq!(got, payload);
         sender.join().unwrap();
-    }
-
-    #[test]
-    fn unix_partial_header_then_close_is_truncated() {
-        // 2-of-4 header bytes then EOF must be `Truncated` (`fill_exact`: the frame had begun).
-        let (a, b) = UnixTransport::pair().expect("socketpair");
-        {
-            use std::io::Write;
-            let mut s = &a.stream;
-            s.write_all(&[1u8, 0]).unwrap(); // 2 of 4 header bytes
-        }
-        drop(a);
-        let r = b.recv_frame();
-        assert!(
-            matches!(r, Err(RpcError::Truncated)),
-            "expected Truncated (2-of-4 header consumed before EOF), got {r:?}"
-        );
     }
 
     /// A `MAX_FRAME_LEN` body goes out with its header, draining or not, as on other transports.

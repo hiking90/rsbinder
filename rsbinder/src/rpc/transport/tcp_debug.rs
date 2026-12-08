@@ -299,14 +299,15 @@ mod tests {
         assert_eq!(server.peer_identity(), PeerIdentity::Anonymous);
 
         let client = Arc::new(client);
-        for size in [0usize, 1, 64 * 1024, 1 << 20] {
+        for size in [1usize, 64 * 1024, 1 << 20] {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let sender = {
                 let c = client.clone();
                 let p = payload.clone();
-                std::thread::spawn(move || c.send_frame(&p).unwrap())
+                std::thread::spawn(move || c.send_raw(&p).unwrap())
             };
-            assert_eq!(server.recv_frame().expect("recv"), payload, "size {size}");
+            let got = super::super::recv_exact(&server, size).expect("recv");
+            assert_eq!(got, payload, "size {size}");
             sender.join().unwrap();
         }
     }
@@ -332,9 +333,10 @@ mod tests {
         let sender = {
             let c = client.clone();
             let p = payload.clone();
-            std::thread::spawn(move || c.send_frame(&p).unwrap())
+            std::thread::spawn(move || c.send_raw(&p).unwrap())
         };
-        assert_eq!(server.recv_frame().expect("recv"), payload);
+        let got = super::super::recv_exact(&server, payload.len()).expect("recv");
+        assert_eq!(got, payload);
         sender.join().unwrap();
     }
 

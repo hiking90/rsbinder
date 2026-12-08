@@ -315,7 +315,7 @@ fn tls_eof_without_close_notify_is_unclean() {
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
     server.join().unwrap();
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::UncleanEndOfStream) => {}
         other => panic!("expected UncleanEndOfStream at a frame boundary, got {other:?}"),
     }
@@ -334,7 +334,7 @@ fn tls_shutdown_is_a_clean_close_for_the_peer() {
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
     server.join().unwrap();
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::EndOfStream) => {}
         other => panic!("expected the clean EndOfStream after close_notify, got {other:?}"),
     }
@@ -349,7 +349,7 @@ fn tls_local_shutdown_is_a_clean_end_for_our_own_reader() {
     let server = thread::spawn(move || {
         let t = TlsTransport::accept_stream(Box::new(s_srv), srv_cfg).expect("server handshake");
         // Ends handshake I/O before the client's `SHUT_RD`, which would `EPIPE` a pending write.
-        t.send_frame(b"hello").expect("send after handshake");
+        t.send_raw(b"hello").expect("send after handshake");
         // Hold our end until the client has looked: the only end it sees is its own.
         let _ = done_rx.recv();
         drop(t);
@@ -357,10 +357,11 @@ fn tls_local_shutdown_is_a_clean_end_for_our_own_reader() {
     let client =
         TlsTransport::connect_stream(Box::new(s_cli), "localhost", client_config_trusting(CA))
             .expect("client handshake");
-    assert_eq!(client.recv_frame().expect("server's frame"), b"hello");
+    let hello = common::recv_exact(&client, 5).expect("server's frame");
+    assert_eq!(hello, b"hello");
     client.shutdown().expect("shutdown");
     client.shutdown().expect("a second shutdown is Ok");
-    match client.recv_frame() {
+    match common::recv_exact(&client, 1) {
         Err(RpcError::EndOfStream) => {}
         other => panic!("our own shutdown must read as a clean end, got {other:?}"),
     }
@@ -382,7 +383,7 @@ fn tls_shutdown_racing_a_send_is_still_a_clean_close_for_the_peer() {
             t_tx.send(Arc::clone(&t)).expect("hand the transport over");
             // Small frames: no send parks, and the frame boundary the shutdown must hit recurs.
             let mut sent_ok = 0usize;
-            while t.send_frame(b"tick").is_ok() {
+            while t.send_raw(b"tick").is_ok() {
                 sent_ok += 1;
             }
             sent_ok
@@ -398,7 +399,7 @@ fn tls_shutdown_racing_a_send_is_still_a_clean_close_for_the_peer() {
         });
         let mut received = 0usize;
         let end = loop {
-            match client.recv_frame() {
+            match common::recv_exact(&client, 4) {
                 Ok(f) => {
                     assert_eq!(f, b"tick", "frames must arrive intact until the end");
                     received += 1;
@@ -536,7 +537,7 @@ fn tls_concurrent_bidirectional_duplex() {
     let srv_send = thread::spawn(move || {
         for i in 0..n {
             srv_s
-                .send_frame(format!("s{i}").as_bytes())
+                .send_raw(format!("s{i:03}").as_bytes())
                 .expect("srv send");
         }
     });
@@ -544,8 +545,8 @@ fn tls_concurrent_bidirectional_duplex() {
     let srv_recv = thread::spawn(move || {
         for i in 0..n {
             assert_eq!(
-                srv_r.recv_frame().expect("srv recv"),
-                format!("c{i}").into_bytes()
+                common::recv_exact(&*srv_r, 4).expect("srv recv"),
+                format!("c{i:03}").into_bytes()
             );
         }
     });
@@ -553,15 +554,15 @@ fn tls_concurrent_bidirectional_duplex() {
     let cli_send = thread::spawn(move || {
         for i in 0..n {
             cli_s
-                .send_frame(format!("c{i}").as_bytes())
+                .send_raw(format!("c{i:03}").as_bytes())
                 .expect("cli send");
         }
     });
     let cli_r = Arc::clone(&cli);
     for i in 0..n {
         assert_eq!(
-            cli_r.recv_frame().expect("cli recv"),
-            format!("s{i}").into_bytes()
+            common::recv_exact(&*cli_r, 4).expect("cli recv"),
+            format!("s{i:03}").into_bytes()
         );
     }
     srv_send.join().unwrap();
@@ -588,9 +589,9 @@ fn tls_large_frame_over_64kib_roundtrips() {
     let srv_s = Arc::clone(&srv);
     let sent = payload.clone();
     let sender = thread::spawn(move || {
-        srv_s.send_frame(&sent).expect("srv send large frame");
+        srv_s.send_raw(&sent).expect("srv send large frame");
     });
-    let got = cli.recv_frame().expect("cli recv large frame");
+    let got = common::recv_exact(&*cli, payload.len()).expect("cli recv large frame");
     sender.join().unwrap();
     assert_eq!(got, payload, "1 MiB frame must round-trip over TLS");
 }
@@ -618,15 +619,13 @@ fn tls_queued_frames_past_the_plaintext_limit_all_arrive() {
     let sent = frames.clone();
     let sender = thread::spawn(move || {
         for f in &sent {
-            srv.send_frame(f).expect("send");
+            srv.send_raw(f).expect("send");
         }
         srv
     });
     thread::sleep(Duration::from_millis(100));
     for (i, f) in frames.iter().enumerate() {
-        let got = cli
-            .recv_frame()
-            .unwrap_or_else(|e| panic!("frame {i}: {e:?}"));
+        let got = common::recv_exact(&cli, f.len()).unwrap_or_else(|e| panic!("frame {i}: {e:?}"));
         assert_eq!(&got, f, "frame {i}");
     }
     drop(sender.join().unwrap());
@@ -648,13 +647,6 @@ fn tls_rejects_fd_passing_by_type() {
 
     let stdin = std::io::stdin();
     let fd = stdin.as_fd();
-    assert!(
-        matches!(
-            t.send_frame_with_fds(b"x", &[fd]),
-            Err(RpcError::Protocol(_))
-        ),
-        "TLS must reject framed fd-passing by type"
-    );
     assert!(
         matches!(t.send_raw_with_fds(b"x", &[fd]), Err(RpcError::Protocol(_))),
         "TLS must reject raw fd-passing by type"
@@ -1219,7 +1211,7 @@ fn tls_stream_with_leaves_no_deadline_after_the_handshake() {
             srv_sock.write_timeout().unwrap(),
         );
         // Blocks across the client's idle gap; a leftover `HS` read timeout would cut it.
-        (left, t.recv_frame())
+        (left, common::recv_exact(&t, 10))
     });
     let client = TlsTransport::connect_stream_with(
         Box::new(s_cli),
@@ -1235,7 +1227,7 @@ fn tls_stream_with_leaves_no_deadline_after_the_handshake() {
         "client SO_SNDTIMEO"
     );
     thread::sleep(HS * 3);
-    client.send_frame(b"after-idle").expect("send after idle");
+    client.send_raw(b"after-idle").expect("send after idle");
     let (left, got) = server.join().unwrap();
     assert_eq!(left, (None, None), "server SO_RCVTIMEO / SO_SNDTIMEO");
     assert_eq!(got.expect("server read across the idle gap"), b"after-idle");

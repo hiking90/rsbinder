@@ -2044,25 +2044,6 @@ fn r34_server_refuses_a_length_prefixed_client() {
     assert_eq!(server.rejected_unknown_id_count(), before + 1);
 }
 
-/// The reverse: a length-prefixed reader takes the `-1` preamble as a length past the cap.
-#[test]
-fn a_length_prefixed_server_refuses_the_r34_preamble() {
-    use rsbinder::rpc::transport::UnixTransport;
-    use rsbinder::rpc::{AddressSpace, RpcError, RpcTransport};
-    let (a, prefixed_reader) = UnixTransport::pair().expect("socketpair");
-    let client = RpcSession::new(Box::new(a), AddressSpace::Initiator).expect("client");
-    client
-        .set_reply_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
-    let caller = std::thread::spawn(move || client.get_root().map(|_| ()));
-    assert!(matches!(
-        prefixed_reader.recv_frame(),
-        Err(RpcError::FrameTooLarge { .. })
-    ));
-    drop(prefixed_reader);
-    assert!(caller.join().expect("caller").is_err());
-}
-
 /// One android-12 libbinder client connection, scripted byte for byte (no rsbinder session).
 struct Aosp12Conn(std::os::unix::net::UnixStream);
 
@@ -2294,12 +2275,6 @@ struct PeerAs(
 );
 
 impl rsbinder::rpc::RpcTransport for PeerAs {
-    fn send_frame(&self, buf: &[u8]) -> rsbinder::rpc::RpcResult<()> {
-        self.0.send_frame(buf)
-    }
-    fn recv_frame(&self) -> rsbinder::rpc::RpcResult<Vec<u8>> {
-        self.0.recv_frame()
-    }
     fn send_raw(&self, buf: &[u8]) -> rsbinder::rpc::RpcResult<()> {
         self.0.send_raw(buf)
     }

@@ -17,10 +17,10 @@
 //! | tcp_debug | as above | end of stream | reads end of stream; its first send is **accepted on both** — TCP reports the reset on a later write | fails at once, `EndOfStream` | `Ok` |
 //! | mem | the frame, then end of stream (models Linux unix) | end of stream (≤ one 20 ms tick) | reads end of stream; its sends fail at once | fails at once, `EndOfStream` | `Ok` |
 //!
-//! `unix` and `mem` are also run through `send_raw`/`recv_raw`, the byte
-//! stream the android-13+ profile reads, with the same rows: a raw read's
-//! `Ok(0)` is the end of stream. That pins `mem`'s raw path to the Linux
-//! socket it models.
+//! Every row runs through `send_raw`/`recv_raw`, the byte stream a session
+//! reads: a raw read's `Ok(0)` is the end of stream. `unix fd-mode` reads
+//! with `recv_raw_with_fds`. That pins `mem`'s raw path to the Linux socket
+//! it models.
 //!
 //! "Queued" means in our receive queue before the shutdown, and for
 //! `tcp_debug` the scenario waits until it is: XNU's loopback delivers a
@@ -37,10 +37,9 @@
 //! runs over a unix pair) and `None` for `tcp_debug`; `mem` keeps the trait's
 //! `None`.
 //!
-//! An fd-mode reader parked in `recvmsg` holds the reader lock until the
-//! socket wakes it, so a `shutdown` that takes that lock first deadlocks
-//! against it. Every `shutdown` here runs under a deadline, so such a bug
-//! fails the test instead of hanging the runner. Reads get the same
+//! Every `shutdown` here runs under a deadline, so one that waits for a
+//! reader parked in `recvmsg` fails the test instead of hanging the runner.
+//! Reads get the same
 //! protection: `armed` sets a 5 s read deadline on both ends of every pair,
 //! because the reads here expect an end of stream that a regressed
 //! `shutdown` would never produce (the peer is still alive) and libtest has
@@ -125,44 +124,34 @@ fn shutdown_within(name: &str, t: &Shared) {
     h.join().expect("shutdown thread");
 }
 
-/// How a scenario moves bytes: length-framed, framed with `SCM_RIGHTS`, or the raw byte stream.
+/// How a scenario reads: `recv_raw`, or the `recvmsg` of `recv_raw_with_fds`.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    Frame,
-    FdFrame,
     Raw,
+    Fds,
 }
 
 impl Mode {
     /// The peer's side of a scenario never passes fds.
     fn peer(self) -> Mode {
-        if self == Mode::FdFrame {
-            Mode::Frame
-        } else {
-            self
-        }
+        Mode::Raw
     }
 }
 
-fn send(t: &dyn RpcTransport, mode: Mode, buf: &[u8]) -> Result<(), RpcError> {
-    match mode {
-        Mode::Raw => t.send_raw(buf),
-        Mode::Frame | Mode::FdFrame => t.send_frame(buf),
-    }
+fn send(t: &dyn RpcTransport, _mode: Mode, buf: &[u8]) -> Result<(), RpcError> {
+    t.send_raw(buf)
 }
 
-/// One frame, or one raw read; a raw `Ok(0)` is reported as the `EndOfStream` a frame read gives.
+/// One read; `Ok(0)` is reported as `EndOfStream`.
 fn recv(t: &dyn RpcTransport, mode: Mode) -> Result<Vec<u8>, RpcError> {
-    match mode {
-        Mode::Frame => t.recv_frame(),
-        Mode::FdFrame => t.recv_frame_with_fds().map(|(frame, _fds)| frame),
-        Mode::Raw => {
-            let mut buf = [0u8; 64];
-            match t.recv_raw(&mut buf)? {
-                0 => Err(RpcError::EndOfStream),
-                n => Ok(buf[..n].to_vec()),
-            }
-        }
+    let mut buf = [0u8; 64];
+    let n = match mode {
+        Mode::Raw => t.recv_raw(&mut buf)?,
+        Mode::Fds => t.recv_raw_with_fds(&mut buf)?.0,
+    };
+    match n {
+        0 => Err(RpcError::EndOfStream),
+        n => Ok(buf[..n].to_vec()),
     }
 }
 
@@ -290,7 +279,7 @@ fn closed_expectation(unix_domain: bool) -> Option<bool> {
 fn peer_closed_tracks_the_peer(name: &str, local: &Shared, peer: Shared, closed: Option<bool>) {
     let open = closed.map(|_| false);
     assert_eq!(local.peer_closed(), open, "{name}: peer open");
-    peer.send_frame(b"unread").expect("peer send");
+    peer.send_raw(b"unread").expect("peer send");
     // A FIN on loopback lands asynchronously on some stacks; give the flags time to settle.
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(
@@ -324,32 +313,13 @@ fn mem_pair() -> (Shared, Shared) {
 }
 
 #[test]
-fn unix_queued_frame_then_shutdown() {
-    let (local, peer) = unix_pair();
-    queued_then_shutdown(
-        "unix",
-        &local,
-        &peer,
-        Mode::Frame,
-        socket_expectation(),
-        unix_peer_send(),
-    );
-}
-
-#[test]
-fn unix_blocked_reader_is_woken() {
-    let (local, _peer) = unix_pair();
-    blocked_reader_is_woken("unix", &local, Mode::Frame);
-}
-
-#[test]
 fn unix_fd_mode_queued_frame_then_shutdown() {
     let (local, peer) = unix_pair();
     queued_then_shutdown(
         "unix fd-mode",
         &local,
         &peer,
-        Mode::FdFrame,
+        Mode::Fds,
         socket_expectation(),
         unix_peer_send(),
     );
@@ -358,13 +328,7 @@ fn unix_fd_mode_queued_frame_then_shutdown() {
 #[test]
 fn unix_fd_mode_blocked_reader_is_woken() {
     let (local, _peer) = unix_pair();
-    blocked_reader_is_woken("unix fd-mode", &local, Mode::FdFrame);
-}
-
-#[test]
-fn unix_our_send_after_our_shutdown_fails() {
-    let (local, _peer) = unix_pair();
-    our_send_after_our_shutdown_fails("unix", &local, Mode::Frame);
+    blocked_reader_is_woken("unix fd-mode", &local, Mode::Fds);
 }
 
 #[test]
@@ -419,7 +383,7 @@ fn peer_close_fd_tells_of_the_close_alone(name: &str, local: &Shared, peer: Shar
         poll(&mut set, Some(&wait)).expect("poll");
         set[0].revents()
     };
-    peer.send_frame(b"unread").expect("peer send");
+    peer.send_raw(b"unread").expect("peer send");
     assert!(polled(0, 200_000_000).is_empty(), "{name}: a frame woke it");
     drop(peer);
     assert!(
@@ -447,31 +411,6 @@ fn unix_has_no_peer_close_fd_here() {
 fn mem_has_no_peer_close_fd() {
     let (local, _peer) = mem_pair();
     assert!(local.peer_close_fd().is_none());
-}
-
-#[test]
-fn mem_queued_frame_then_shutdown() {
-    let (local, peer) = mem_pair();
-    queued_then_shutdown(
-        "mem",
-        &local,
-        &peer,
-        Mode::Frame,
-        Queued::Delivered,
-        PeerSend::FailsAtOnce,
-    );
-}
-
-#[test]
-fn mem_blocked_reader_is_woken() {
-    let (local, _peer) = mem_pair();
-    blocked_reader_is_woken("mem", &local, Mode::Frame);
-}
-
-#[test]
-fn mem_our_send_after_our_shutdown_fails() {
-    let (local, _peer) = mem_pair();
-    our_send_after_our_shutdown_fails("mem", &local, Mode::Frame);
 }
 
 #[test]
@@ -546,7 +485,7 @@ mod tcp {
             "tcp_debug",
             &local,
             &peer,
-            Mode::Frame,
+            Mode::Raw,
             socket_expectation(),
             PeerSend::Accepted,
             // Blocks under the 5 s deadline `armed` set on this socket.
@@ -562,13 +501,13 @@ mod tcp {
     #[test]
     fn tcp_debug_blocked_reader_is_woken() {
         let (local, _peer) = tcp_pair();
-        blocked_reader_is_woken("tcp_debug", &local, Mode::Frame);
+        blocked_reader_is_woken("tcp_debug", &local, Mode::Raw);
     }
 
     #[test]
     fn tcp_debug_our_send_after_our_shutdown_fails() {
         let (local, _peer) = tcp_pair();
-        our_send_after_our_shutdown_fails("tcp_debug", &local, Mode::Frame);
+        our_send_after_our_shutdown_fails("tcp_debug", &local, Mode::Raw);
     }
 
     #[test]
@@ -620,7 +559,7 @@ mod tls {
             "tls",
             &local,
             &peer,
-            Mode::Frame,
+            Mode::Raw,
             socket_expectation(),
             unix_peer_send(),
         );
@@ -629,13 +568,13 @@ mod tls {
     #[test]
     fn tls_blocked_reader_is_woken() {
         let (local, _peer) = tls_pair();
-        blocked_reader_is_woken("tls", &local, Mode::Frame);
+        blocked_reader_is_woken("tls", &local, Mode::Raw);
     }
 
     #[test]
     fn tls_our_send_after_our_shutdown_fails() {
         let (local, _peer) = tls_pair();
-        our_send_after_our_shutdown_fails("tls", &local, Mode::Frame);
+        our_send_after_our_shutdown_fails("tls", &local, Mode::Raw);
     }
 
     /// The socket's close decides, so an unread record (here a whole frame) changes nothing.

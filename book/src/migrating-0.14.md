@@ -11,6 +11,12 @@ The additions and fixes themselves are listed in
 
 ## rsbinder
 
+- `rpc::transport::RpcTransport` has no `send_frame`, `recv_frame`,
+  `send_frame_with_fds` or `recv_frame_with_fds`. No session called them: the
+  AOSP RPC wire has no length prefix, and a session moves its bytes through
+  `send_raw` / `recv_raw`. Delete them from a transport of your own. If you
+  sent bytes of your own with them, write the `u32` little-endian length and
+  the body with `send_raw`, and read both with `recv_raw` until each is whole.
 - `try_get_interface_async`, `check_interface_async`,
   `wait_for_interface_async` and `get_interface_async` are `fn`s returning
   `impl Future + Send + 'static`, and the future no longer borrows `name`.

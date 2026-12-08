@@ -3169,12 +3169,8 @@ pub fn rsbinder::rpc::transport::MemTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::MemTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::MemTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::MemTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3205,12 +3201,8 @@ pub fn rsbinder::rpc::transport::UnixTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::UnixTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3233,12 +3225,8 @@ pub fn rsbinder::rpc::transport::RpcTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::RpcTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::RpcTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::RpcTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::RpcTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::RpcTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::RpcTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::RpcTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::RpcTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::RpcTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::RpcTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::RpcTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::RpcTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3253,12 +3241,8 @@ pub fn rsbinder::rpc::transport::MemTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::MemTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::MemTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::MemTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3273,12 +3257,8 @@ pub fn rsbinder::rpc::transport::UnixTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::UnixTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3694,12 +3674,8 @@ pub fn rsbinder::rpc::RpcTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::RpcTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::RpcTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::RpcTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::RpcTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::RpcTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::RpcTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::RpcTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::RpcTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::RpcTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::RpcTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::RpcTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::RpcTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3714,12 +3690,8 @@ pub fn rsbinder::rpc::transport::MemTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::MemTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::MemTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::MemTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::MemTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::MemTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::MemTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::MemTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
@@ -3734,12 +3706,8 @@ pub fn rsbinder::rpc::transport::UnixTransport::describe(&self) -> &str
 pub fn rsbinder::rpc::transport::UnixTransport::peer_close_fd(&self) -> core::option::Option<std::os::fd::owned::BorrowedFd<'_>>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_closed(&self) -> core::option::Option<bool>
 pub fn rsbinder::rpc::transport::UnixTransport::peer_identity(&self) -> rsbinder::rpc::transport::PeerIdentity
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame(&self) -> rsbinder::rpc::RpcResult<alloc::vec::Vec<u8>>
-pub fn rsbinder::rpc::transport::UnixTransport::recv_frame_with_fds(&self) -> rsbinder::rpc::RpcResult<(alloc::vec::Vec<u8>, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<usize>
 pub fn rsbinder::rpc::transport::UnixTransport::recv_raw_with_fds(&self, &mut [u8]) -> rsbinder::rpc::RpcResult<(usize, alloc::vec::Vec<std::os::fd::owned::OwnedFd>)>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
-pub fn rsbinder::rpc::transport::UnixTransport::send_frame_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw(&self, &[u8]) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_draining(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>], &mut dyn core::ops::function::FnMut() -> rsbinder::rpc::RpcResult<()>) -> rsbinder::rpc::RpcResult<()>
 pub fn rsbinder::rpc::transport::UnixTransport::send_raw_with_fds(&self, &[u8], &[std::os::fd::owned::BorrowedFd<'_>]) -> rsbinder::rpc::RpcResult<()>

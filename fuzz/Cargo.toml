@@ -4,11 +4,11 @@
 # needs a nightly toolchain + libFuzzer and must not be pulled into a
 # normal `cargo build`/`cargo test`. The *enforceable* adversarial-input
 # gate is the deterministic regression test
-# `rpc::transport::tests::hostile_frame_headers_are_rejected_safely`
+# `rpc::wire::tests::decoder_rejects_hostile_input_safely`
 # (runs everywhere); these fuzz targets are the soak supplement.
 #
 # Run (where nightly + libFuzzer are available):
-#   cargo +nightly fuzz run rpc_frame_decode
+#   cargo +nightly fuzz run rpc_wire_decode
 [package]
 name = "rsbinder-fuzz"
 version = "0.0.0"
@@ -23,13 +23,6 @@ libfuzzer-sys = "0.4"
 rsbinder = { path = "../rsbinder", features = ["rpc", "android_16", "fuzzing"] }
 rsbinder-topic = { path = "../rsbinder-topic", features = ["fuzzing"] }
 rsbinder-broker = { path = "../rsbinder-broker", features = ["broker"] }
-
-[[bin]]
-name = "rpc_frame_decode"
-path = "fuzz_targets/rpc_frame_decode.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "rpc_wire_decode"

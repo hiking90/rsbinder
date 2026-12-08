@@ -31,8 +31,7 @@
 //! runs over **any** [`TlsStream`] — `TcpStream`, `UnixStream`, or a
 //! `vsock` stream — not just TCP. It is also **profile-agnostic**: both
 //! wire profiles of an `RpcSession` go through its raw I/O
-//! (`send_raw`/`recv_raw`). `send_frame`/`recv_frame` are a separate API that
-//! no session calls.
+//! (`send_raw`/`recv_raw`).
 //!
 //! ## Concurrency
 //!
@@ -849,7 +848,7 @@ impl TlsTransport {
             Ok(seen) if seen.is_empty() => return Ok(false),
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => return Ok(false),
-            Err(e) => return Err(std::io::Error::from(e).into()),
+            Err(e) => return Err(RpcError::os(e)),
         }
         let mut cipher = Vec::new();
         {
@@ -907,7 +906,7 @@ impl TlsTransport {
                         }
                     }
                 }
-                Err(e) => return Err(std::io::Error::from(e).into()),
+                Err(e) => return Err(RpcError::os(e)),
             }
         }
         self.stream.flush()?;
@@ -939,7 +938,7 @@ impl TlsTransport {
                 // Nothing to read; an error flag alone is the next send's to report.
                 Ok(_) => return Ok(false),
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(std::io::Error::from(e).into()),
+                Err(e) => return Err(RpcError::os(e)),
             }
             // Readable, so this read returns at once; at EOF `drain` reads the end.
             if !self.pump_incoming()? {

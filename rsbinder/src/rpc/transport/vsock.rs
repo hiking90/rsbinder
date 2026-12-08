@@ -29,8 +29,8 @@ use crate::rpc::RpcResult;
 ///
 /// Lock-free, full-duplex. `vsock` 0.5+ implements `impl Read for
 /// &VsockStream` and `impl Write for &VsockStream`, mirroring
-/// `UnixStream`, so a shared `&self` can `send_frame` while another
-/// thread `recv_frame`s without serializing through a `Mutex` — as the
+/// `UnixStream`, so a shared `&self` can `send_raw` while another
+/// thread is in `recv_raw` without serializing through a `Mutex` — as the
 /// [`RpcTransport`] trait contract requires.
 pub struct VsockTransport {
     stream: VsockStream,

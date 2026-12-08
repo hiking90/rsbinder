@@ -53,7 +53,7 @@
 //!
 //! - **Authorizer.** Runs on the connection's worker, concurrently across
 //!   connections and never blocking the accept loop, but before the
-//!   wire-profile branch, session build, handshake or any `recv_frame`, so
+//!   wire-profile branch, session build, handshake or any read, so
 //!   a rejected peer receives zero RPC bytes. It is pure on
 //!   `RpcTransport::peer_identity` (unix `SO_PEERCRED`/`getpeereid`, TLS
 //!   certificate, vsock cid) and is the enforcement point for that

@@ -31,13 +31,6 @@ const NODE: &str = "lazydesc.ILazyNode";
 struct Counted(MemTransport, Arc<AtomicUsize>);
 
 impl RpcTransport for Counted {
-    fn send_frame(&self, buf: &[u8]) -> RpcResult<()> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        self.0.send_frame(buf)
-    }
-    fn recv_frame(&self) -> RpcResult<Vec<u8>> {
-        self.0.recv_frame()
-    }
     fn send_raw(&self, buf: &[u8]) -> RpcResult<()> {
         self.1.fetch_add(1, Ordering::SeqCst);
         self.0.send_raw(buf)
