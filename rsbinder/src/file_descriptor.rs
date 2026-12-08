@@ -389,10 +389,14 @@ fn send_detached(comm_fd: BorrowedFd<'_>) {
     const DETACHED: i32 = 2;
     let notice = DETACHED.to_be_bytes();
     // A sender that already closed its end must not fail the fd: AOSP only logs.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(not(target_vendor = "apple"))]
     let flags = rustix::net::SendFlags::NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = rustix::net::SendFlags::empty();
+    // No `MSG_NOSIGNAL` on Apple: the fd's `SO_NOSIGPIPE`, which a non-socket refuses.
+    #[cfg(target_vendor = "apple")]
+    let flags = {
+        let _ = rustix::net::sockopt::set_socket_nosigpipe(comm_fd, true);
+        rustix::net::SendFlags::empty()
+    };
     loop {
         match rustix::net::send(comm_fd, &notice, flags) {
             Ok(n) if n == notice.len() => break,
@@ -496,6 +500,25 @@ mod tests {
     use std::os::fd::FromRawFd;
 
     use super::*;
+
+    /// In a child with `SIGPIPE` at `SIG_DFL`: a sender that closed its comm socket ends nothing.
+    #[test]
+    // Not on s390x: CI runs it under qemu-user with no binfmt entry, so the child cannot start.
+    #[cfg(not(target_arch = "s390x"))]
+    fn a_detach_notice_to_a_closed_sender_raises_no_signal() {
+        const CHILD: &str = "RSB_PFD_SIGPIPE_CHILD";
+        const NAME: &str =
+            "file_descriptor::tests::a_detach_notice_to_a_closed_sender_raises_no_signal";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: restores the default disposition; this child runs no other test.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            let (ours, sender) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            drop(sender);
+            send_detached(ours.as_fd());
+            return;
+        }
+        crate::tests::rerun_alone(NAME, CHILD);
+    }
 
     /// Plan 10-3 AC-3.4: the adapters behave as `std::fs::File`'s do, which callers assume.
     #[test]
