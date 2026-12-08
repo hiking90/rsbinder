@@ -390,17 +390,18 @@ fn send_detached(comm_fd: BorrowedFd<'_>) {
     let notice = DETACHED.to_be_bytes();
     // A sender that already closed its end must not fail the fd: AOSP only logs.
     #[cfg(not(target_vendor = "apple"))]
-    let put = || rustix::net::send(comm_fd, &notice, rustix::net::SendFlags::NOSIGNAL);
-    // No `MSG_NOSIGNAL` on Apple, and XNU refuses `SO_NOSIGPIPE` once the peer closed: the fd's flag.
+    let flags = rustix::net::SendFlags::NOSIGNAL;
+    // No `MSG_NOSIGNAL` in rustix on Apple. XNU refuses `SO_NOSIGPIPE` once the peer closed: no send.
     #[cfg(target_vendor = "apple")]
-    let put = {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `comm_fd` is open for the call, and `F_SETNOSIGPIPE` takes an int and no pointer.
-        unsafe { libc::fcntl(comm_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
-        || rustix::io::write(comm_fd, &notice)
+    let flags = {
+        if let Err(e) = rustix::net::sockopt::set_socket_nosigpipe(comm_fd, true) {
+            log::error!("the comm fd takes no DETACHED status: {e}");
+            return;
+        }
+        rustix::net::SendFlags::empty()
     };
     loop {
-        match put() {
+        match rustix::net::send(comm_fd, &notice, flags) {
             Ok(n) if n == notice.len() => break,
             Ok(n) => {
                 log::error!("short write of the DETACHED status to the comm fd: {n} bytes");
