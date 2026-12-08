@@ -2120,12 +2120,11 @@ impl<I: FromIBinder + ?Sized> Clone for Weak<I> {
 }
 
 #[cfg(test)]
-mod tests {
-    // use crate::proxy::ProxyHandle;
+pub(crate) mod tests {
     use super::*;
 
-    /// Driver-free native `IBinder`.
-    struct MockBinder;
+    /// Driver-free native `IBinder`; its `downgrade` needs no `ProcessState`.
+    pub(crate) struct MockBinder;
 
     impl IBinder for MockBinder {
         fn link_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> Result<()> {

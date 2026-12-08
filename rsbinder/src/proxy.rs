@@ -1066,32 +1066,7 @@ mod tests {
         std::mem::forget(proxy);
     }
 
-    /// Native `IBinder` for a `who` argument; its `downgrade` needs no `ProcessState`.
-    struct MockBinder;
-
-    impl IBinder for MockBinder {
-        fn link_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> Result<()> {
-            Err(StatusCode::InvalidOperation)
-        }
-        fn unlink_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> Result<()> {
-            Err(StatusCode::InvalidOperation)
-        }
-        fn ping_binder(&self) -> Result<()> {
-            Ok(())
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn as_transactable(&self) -> Option<&dyn Transactable> {
-            None
-        }
-        fn descriptor(&self) -> &str {
-            "rsbinder.test.MockBinder"
-        }
-        fn is_remote(&self) -> bool {
-            false
-        }
-    }
+    use crate::binder::tests::MockBinder;
 
     /// A panicking recipient does not starve the next one; see `# Mutation gates`.
     #[test]

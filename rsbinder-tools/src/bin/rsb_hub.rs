@@ -467,18 +467,7 @@ struct ServiceManager {
 
 impl ServiceManager {
     fn new(allow_cross_uid_overwrite: bool, enforcer: Arc<Enforcer>) -> Self {
-        Self::with_activator(
-            allow_cross_uid_overwrite,
-            enforcer,
-            Activator::new(Arc::new(SystemRunner)),
-        )
-    }
-
-    fn with_activator(
-        allow_cross_uid_overwrite: bool,
-        enforcer: Arc<Enforcer>,
-        activator: Activator,
-    ) -> Self {
+        let activator = Activator::new(Arc::new(SystemRunner));
         let (death_sender, death_receiver) = mpsc::channel();
 
         let this = Self {
@@ -569,16 +558,7 @@ impl ServiceManager {
         }
     }
 
-    fn is_valid_service_name(name: &str) -> bool {
-        config::is_valid_service_name(name)
-    }
-
     /// No caller = startup self-registration only; hub threads must not get a bypass (6-1 D10).
-    fn allows(&self, permission: Permission, name: &str) -> bool {
-        self.allows_as(rsbinder::calling_caller().as_ref(), permission, name)
-    }
-
-    /// [`Self::allows`] with the caller read once, not re-read per name by a filter.
     fn allows_as(
         &self,
         caller: Option<&rsbinder::Caller>,
@@ -609,16 +589,13 @@ impl ServiceManager {
         name: &str,
     ) -> bool {
         let add = permission == Permission::Add;
-        match (identity, origin) {
+        match identity {
             // A reserved name taken over would hand every client the taker's binder.
-            (Some(_), _) if add && is_reserved(name) => false,
-            (Some(caller), Origin::Caller) => self
+            Some(_) if add && is_reserved(name) => false,
+            Some(identity) => self
                 .enforcer
-                .check_caller_in(config, permission, name, caller),
-            (Some(asked), Origin::Asked) => self
-                .enforcer
-                .check_asked_in(config, permission, name, asked),
-            (None, _) => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
+                .check_in(config, permission, name, identity, origin),
+            None => add && (name == SELF_SERVICE_NAME || is_reserved(name)),
         }
     }
 
@@ -1349,7 +1326,7 @@ impl IServiceManager for ServiceManager {
     ) -> rsbinder::BinderResult<()> {
         self.require(Permission::Add, name)?;
 
-        if !Self::is_valid_service_name(name) {
+        if !config::is_valid_service_name(name) {
             return Err(ExceptionCode::IllegalArgument.into());
         }
 
@@ -1487,7 +1464,7 @@ impl IServiceManager for ServiceManager {
 
     /// Non-blocking; never starts anything, but sets `guarantee_client` as AOSP does.
     fn checkService(&self, name: &str) -> rsbinder::BinderResult<Option<SIBinder>> {
-        if !self.allows(Permission::Find, name) {
+        if !self.allows_as(rsbinder::calling_caller().as_ref(), Permission::Find, name) {
             self.note_refused_lookup(name);
             return Ok(None);
         }
@@ -1526,7 +1503,7 @@ impl IServiceManager for ServiceManager {
     ) -> rsbinder::BinderResult<()> {
         self.require(Permission::Find, name)?;
 
-        if !Self::is_valid_service_name(name) {
+        if !config::is_valid_service_name(name) {
             return Err(ExceptionCode::IllegalArgument.into());
         }
 
@@ -2771,58 +2748,56 @@ mod tests {
 
     #[test]
     fn test_is_valid_service_name_accepts_valid() {
-        assert!(ServiceManager::is_valid_service_name("test"));
-        assert!(ServiceManager::is_valid_service_name("test-"));
-        assert!(ServiceManager::is_valid_service_name("test_"));
-        assert!(ServiceManager::is_valid_service_name("test."));
-        assert!(ServiceManager::is_valid_service_name("test/"));
-        assert!(ServiceManager::is_valid_service_name("test0"));
-        assert!(ServiceManager::is_valid_service_name("test1"));
-        assert!(ServiceManager::is_valid_service_name("TEST2"));
+        assert!(config::is_valid_service_name("test"));
+        assert!(config::is_valid_service_name("test-"));
+        assert!(config::is_valid_service_name("test_"));
+        assert!(config::is_valid_service_name("test."));
+        assert!(config::is_valid_service_name("test/"));
+        assert!(config::is_valid_service_name("test0"));
+        assert!(config::is_valid_service_name("test1"));
+        assert!(config::is_valid_service_name("TEST2"));
         // 127-char boundary — the inclusive upper bound.
         let max_len = "a".repeat(127);
-        assert!(ServiceManager::is_valid_service_name(&max_len));
+        assert!(config::is_valid_service_name(&max_len));
         // The AOSP names that motivate the permitted charset.
-        assert!(ServiceManager::is_valid_service_name(
-            "android.os.IServiceManager"
-        ));
-        assert!(ServiceManager::is_valid_service_name(
+        assert!(config::is_valid_service_name("android.os.IServiceManager"));
+        assert!(config::is_valid_service_name(
             "android.hardware.audio.IDevice/default"
         ));
     }
 
     #[test]
     fn test_is_valid_service_name_rejects_empty() {
-        assert!(!ServiceManager::is_valid_service_name(""));
+        assert!(!config::is_valid_service_name(""));
     }
 
     #[test]
     fn test_is_valid_service_name_rejects_too_long() {
         // Just past the 127-char bound.
         let too_long = "a".repeat(128);
-        assert!(!ServiceManager::is_valid_service_name(&too_long));
+        assert!(!config::is_valid_service_name(&too_long));
         let way_too_long = "a".repeat(1024);
-        assert!(!ServiceManager::is_valid_service_name(&way_too_long));
+        assert!(!config::is_valid_service_name(&way_too_long));
     }
 
     #[test]
     fn test_is_valid_service_name_rejects_disallowed_chars() {
         // Whitespace.
-        assert!(!ServiceManager::is_valid_service_name("test name"));
-        assert!(!ServiceManager::is_valid_service_name("test\tname"));
-        assert!(!ServiceManager::is_valid_service_name("test\nname"));
+        assert!(!config::is_valid_service_name("test name"));
+        assert!(!config::is_valid_service_name("test\tname"));
+        assert!(!config::is_valid_service_name("test\nname"));
         // ASCII punctuation outside the `_-./` allowlist.
-        assert!(!ServiceManager::is_valid_service_name("test:name"));
-        assert!(!ServiceManager::is_valid_service_name("test,name"));
-        assert!(!ServiceManager::is_valid_service_name("test@name"));
-        assert!(!ServiceManager::is_valid_service_name("test+name"));
-        assert!(!ServiceManager::is_valid_service_name("test*name"));
-        assert!(!ServiceManager::is_valid_service_name("test\\name"));
+        assert!(!config::is_valid_service_name("test:name"));
+        assert!(!config::is_valid_service_name("test,name"));
+        assert!(!config::is_valid_service_name("test@name"));
+        assert!(!config::is_valid_service_name("test+name"));
+        assert!(!config::is_valid_service_name("test*name"));
+        assert!(!config::is_valid_service_name("test\\name"));
         // Control / NUL.
-        assert!(!ServiceManager::is_valid_service_name("test\0name"));
+        assert!(!config::is_valid_service_name("test\0name"));
         // Non-ASCII (Unicode lowercase letters not in `[a-z]`).
-        assert!(!ServiceManager::is_valid_service_name("테스트"));
-        assert!(!ServiceManager::is_valid_service_name("café"));
+        assert!(!config::is_valid_service_name("테스트"));
+        assert!(!config::is_valid_service_name("café"));
     }
 
     fn dump_row(name: &str, dump_priority: i32) -> DumpRow {
@@ -2961,24 +2936,25 @@ mod tests {
     /// The uid asked about is the asker's choice: its groups are held as such, not as a caller's.
     #[test]
     fn check_service_access_holds_the_uid_asked_about_apart_from_callers() {
-        let (manager, _) = a_manager_over(ACCESS_POLICY);
-        assert_eq!(manager.enforcer.held_uids(), (0, 0));
-        assert_eq!(
-            asked(&manager, Some(1000), 2000, "open.x", "find"),
-            Ok(true)
+        // A set that names a group: only then are a uid's groups read, and held.
+        let (manager, _) = a_manager_over(
+            r#"
+            [[rule]]
+            name = "open.*"
+            find = { uid = [1000], group = ["3999"] }
+            "#,
         );
+        assert_eq!(manager.enforcer.held_uids(), (0, 0));
+        assert!(asked(&manager, Some(1000), 2000, "open.x", "find").is_err());
         assert!(asked(&manager, Some(1000), 3000, "open.x", "find").is_err());
-        assert_eq!(manager.enforcer.held_uids(), (1, 2), "(callers, asked)");
-        // The asker's own uid asked about stays a caller's; a uid that calls becomes one.
+        assert_eq!(manager.enforcer.held_uids(), (0, 2), "(callers, asked)");
+        // A uid that calls becomes a caller's; one the rule names by uid is never read.
+        assert!(asked(&manager, Some(2000), 1000, "open.x", "find").is_err());
         assert_eq!(
             asked(&manager, Some(1000), 1000, "open.x", "find"),
             Ok(true)
         );
-        assert_eq!(
-            asked(&manager, Some(2000), 2000, "open.x", "find"),
-            Ok(true)
-        );
-        assert_eq!(manager.enforcer.held_uids(), (2, 1));
+        assert_eq!(manager.enforcer.held_uids(), (1, 1));
     }
 
     /// AOSP `canFindService`/`canAddService` judge the declared accessor; a reserved name is no add.

@@ -148,24 +148,17 @@ macro_rules! arithmetic_basic_op {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct InitParam {
     pub is_const: bool,
     pub is_fixed_array: bool,
     pub is_nullable: bool,
     pub is_vintf: bool,
-    pub crate_name: String,
 }
 
 impl InitParam {
     pub(crate) fn builder() -> Self {
-        Self {
-            is_const: false,
-            is_fixed_array: false,
-            is_nullable: false,
-            is_vintf: false,
-            crate_name: "rsbinder".into(),
-        }
+        Self::default()
     }
 
     pub(crate) fn with_const(mut self, is_const: bool) -> Self {
@@ -185,11 +178,6 @@ impl InitParam {
 
     pub(crate) fn with_vintf(mut self, is_vintf: bool) -> Self {
         self.is_vintf = is_vintf;
-        self
-    }
-
-    pub(crate) fn with_crate_name(mut self, crate_name: &str) -> Self {
-        self.crate_name = crate_name.to_owned();
         self
     }
 }
@@ -626,7 +614,10 @@ impl ValueType {
             }
             ValueType::Holder => {
                 if param.is_vintf {
-                    format!("{}::ParcelableHolder::vintf()", param.crate_name)
+                    format!(
+                        "{}::ParcelableHolder::vintf()",
+                        crate::type_generator::crate_name()
+                    )
                 } else {
                     "::core::default::Default::default()".to_string()
                 }
@@ -1103,10 +1094,6 @@ impl ConstExpr {
             },
             ..Default::default()
         }
-    }
-
-    pub fn set_raw_expr(&mut self, raw_expr: &str) {
-        self.raw_expr = raw_expr.into();
     }
 
     pub fn raw_expr(&self) -> &str {

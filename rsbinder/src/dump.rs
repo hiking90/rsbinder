@@ -532,7 +532,6 @@ mod tests {
     // Not on s390x: CI runs it under qemu-user with no binfmt entry, so the child cannot start.
     #[cfg(not(target_arch = "s390x"))]
     fn a_dump_to_a_closed_pipe_raises_no_signal() {
-        use std::os::unix::process::ExitStatusExt;
         const CHILD: &str = "RSB_DUMP_SIGPIPE_CHILD";
         const NAME: &str = "dump::tests::a_dump_to_a_closed_pipe_raises_no_signal";
         if std::env::var_os(CHILD).is_some() {
@@ -545,19 +544,6 @@ mod tests {
             wait_until_idle(&writer);
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", NAME, "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .expect("spawn the child");
-        assert_eq!(out.status.signal(), None, "a signal in the child");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // Zero tests run would also exit 0: the filter must have found this test.
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{:?}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        crate::tests::rerun_alone(NAME, CHILD);
     }
 }

@@ -16,8 +16,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use rsbinder::reconnect::Reconnecting;
@@ -29,26 +28,7 @@ include!(concat!(env!("OUT_DIR"), "/rpc_smoke.rs"));
 use rpcsmoke::IRpcSmoke::IRpcSmoke;
 
 fn hub() -> KillOnDrop {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bin = std::env::var_os("RSB_HUB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../target/debug/rsb_hub"));
-    let child = Command::new(&bin)
-        .arg("--config")
-        .arg(manifest.join("policy/permissive.toml"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
-    let hub = KillOnDrop(child);
-    // Up once it answers a lookup as the context manager.
-    assert!(
-        eventually(|| hub::default()
-            .and_then(|sm| sm.try_get_service("none").map_err(StatusCode::from))
-            .is_ok()),
-        "rsb_hub did not come up"
-    );
-    hub
+    tests::harness::spawn_hub(Duration::from_secs(10))
 }
 
 fn service(name: &str, tag: &str) -> KillOnDrop {

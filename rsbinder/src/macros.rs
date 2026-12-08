@@ -596,35 +596,6 @@ macro_rules! declare_binder_interface {
             },
             proxy: $proxy:ident,
             $(r#async: $async_interface:ident,)?
-            $(function_names: $function_names:tt,)?
-            $(local_transport: $local_transport:ident,)?
-        }
-    } => {
-        $crate::declare_binder_interface! {
-            $interface[$descriptor] {
-                native: {
-                    $native($on_transact),
-                    $(adapter: $native_adapter,)?
-                    $(r#async: $native_async,)?
-                },
-                proxy: $proxy {},
-                $(r#async: $async_interface,)?
-                stability: $crate::Stability::default(),
-                $(function_names: $function_names,)?
-                $(local_transport: $local_transport,)?
-            }
-        }
-    };
-
-    {
-        $interface:path[$descriptor:expr] {
-            native: {
-                $native:ident($on_transact:path),
-                $(adapter: $native_adapter:ident,)?
-                $(r#async: $native_async:ident,)?
-            },
-            proxy: $proxy:ident,
-            $(r#async: $async_interface:ident,)?
             stability: $stability:expr,
             $(function_names: $function_names:tt,)?
             $(local_transport: $local_transport:ident,)?
@@ -653,9 +624,9 @@ macro_rules! declare_binder_interface {
                 $(adapter: $native_adapter:ident,)?
                 $(r#async: $native_async:ident,)?
             },
-            proxy: $proxy:ident {
+            proxy: $proxy:ident $({
                 $($fname:ident: $fty:ty = $finit:expr),*
-            },
+            })?,
             $(r#async: $async_interface:ident,)?
             $(function_names: $function_names:tt,)?
             $(local_transport: $local_transport:ident,)?
@@ -669,7 +640,7 @@ macro_rules! declare_binder_interface {
                     $(r#async: $native_async,)?
                 },
                 proxy: $proxy {
-                    $($fname: $fty = $finit),*
+                    $($($fname: $fty = $finit),*)?
                 },
                 $(r#async: $async_interface,)?
                 stability: $crate::Stability::default(),

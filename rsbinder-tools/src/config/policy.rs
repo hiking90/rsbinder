@@ -72,17 +72,6 @@ pub struct Subject {
     pub gids: BTreeSet<u32>,
 }
 
-impl Subject {
-    /// A subject with no group memberships — the shape used by tests and
-    /// by transports that cannot resolve groups.
-    pub fn uid_only(uid: u32) -> Self {
-        Subject {
-            uid,
-            gids: BTreeSet::new(),
-        }
-    }
-}
-
 /// Who a rule grants one permission to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Subjects {

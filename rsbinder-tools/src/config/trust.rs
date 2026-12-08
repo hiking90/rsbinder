@@ -287,7 +287,7 @@ pub(crate) fn check_program(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::{set_permissions, Permissions};
     use std::io::Read;
@@ -355,22 +355,27 @@ mod tests {
     }
 
     /// A fresh 0755 directory held as the walk's root; nothing above it is ever looked at.
-    struct Sandbox {
-        root: OwnedFd,
-        base: PathBuf,
+    pub(crate) struct Sandbox {
+        pub(crate) root: OwnedFd,
+        pub(crate) base: PathBuf,
     }
 
     impl Sandbox {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let base = std::env::temp_dir().join(format!("rsb-trust-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(&base).unwrap();
             chmod(&base, 0o755);
+            Self::over(base)
+        }
+
+        /// A sandbox whose root is the directory `base`, which exists.
+        pub(crate) fn over(base: PathBuf) -> Self {
             let root = open_root(&base).unwrap();
             Sandbox { root, base }
         }
 
-        fn at(&self) -> At<'_> {
+        pub(crate) fn at(&self) -> At<'_> {
             At {
                 fd: self.root.as_fd(),
                 shown: &self.base,
@@ -378,7 +383,7 @@ mod tests {
         }
 
         /// Explicit modes: under umask 0002 the defaults are group-writable and fail the check.
-        fn dir(&self, rel: &str) -> PathBuf {
+        pub(crate) fn dir(&self, rel: &str) -> PathBuf {
             let path = self.base.join(rel);
             std::fs::create_dir_all(&path).unwrap();
             // Intermediate directories get the umask default too, so chmod every level.
@@ -388,7 +393,7 @@ mod tests {
             path
         }
 
-        fn file(&self, rel: &str, text: &str) -> PathBuf {
+        pub(crate) fn file(&self, rel: &str, text: &str) -> PathBuf {
             let path = self.base.join(rel);
             std::fs::write(&path, text).unwrap();
             chmod(&path, 0o644);
@@ -416,7 +421,7 @@ mod tests {
         }
     }
 
-    fn chmod(path: &Path, mode: u32) {
+    pub(crate) fn chmod(path: &Path, mode: u32) {
         set_permissions(path, Permissions::from_mode(mode)).unwrap();
     }
 

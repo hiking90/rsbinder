@@ -351,10 +351,10 @@ impl<T: Payload> Subscriber<T> {
         let (fd_wake, sent) = match policy.wake {
             Wake::Futex => (None, None),
             Wake::Fd => {
-                let (theirs, polled) = wake::pair().map_err(StatusCode::from)?;
-                let local = theirs.try_clone().map_err(StatusCode::from)?;
+                let (theirs, polled) = wake::pair()?;
+                let local = theirs.try_clone()?;
                 let sent = ParcelFileDescriptor::new(theirs);
-                let fd_wake = FdWake::new(polled, local).map_err(StatusCode::from)?;
+                let fd_wake = FdWake::new(polled, local)?;
                 (Some(fd_wake), Some(sent))
             }
         };

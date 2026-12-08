@@ -554,42 +554,30 @@ mod tests {
         *release.lock().unwrap() = true;
     }
 
-    fn chmod(path: &std::path::Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
+    use crate::config::trust::tests::{chmod, Sandbox};
 
     /// `<base>/bin/svc` under a held root, every mode explicit so the umask cannot decide.
-    struct Tree {
-        base: std::path::PathBuf,
-        root: std::os::fd::OwnedFd,
+    struct Tree(Sandbox);
+
+    impl std::ops::Deref for Tree {
+        type Target = Sandbox;
+
+        fn deref(&self) -> &Sandbox {
+            &self.0
+        }
     }
 
     impl Tree {
         fn new(tag: &str) -> Self {
-            let base = std::env::temp_dir().join(format!("rsb-act-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            std::fs::create_dir_all(base.join("bin")).unwrap();
-            chmod(&base, 0o755);
-            chmod(&base.join("bin"), 0o755);
-            std::fs::write(base.join("bin/svc"), "#!/bin/sh\n").unwrap();
-            let root = open_root(&base).unwrap();
-            Tree { base, root }
+            let this = Tree(Sandbox::new(&format!("act-{tag}")));
+            this.dir("bin");
+            std::fs::write(this.base.join("bin/svc"), "#!/bin/sh\n").unwrap();
+            this
         }
 
         fn command(&self) -> Result<Command, String> {
-            let root = At {
-                fd: self.root.as_fd(),
-                shown: &self.base,
-            };
             let argv = ["/bin/svc".to_owned(), "-v".to_owned()];
-            exec_command(root, &argv, rustix::process::getuid().as_raw())
-        }
-    }
-
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.base);
+            exec_command(self.at(), &argv, rustix::process::getuid().as_raw())
         }
     }
 

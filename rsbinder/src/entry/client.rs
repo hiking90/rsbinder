@@ -228,13 +228,7 @@ fn kernel_open(uri: Uri, o: ClientOptions) -> Result<Client> {
         log::error!("rsbinder::Client::open: a service name is not allowed here (use connect)");
         return Err(StatusCode::BadValue);
     }
-    let reject = |what: &str| {
-        log::error!(
-            "rsbinder::Client::open: option `{what}` does not apply to {:?}",
-            uri.endpoint
-        );
-        StatusCode::BadValue
-    };
+    let reject = |what| super::not_applicable("rsbinder::Client::open", what, &uri.endpoint);
     match &uri.endpoint {
         Endpoint::Kernel(k) => {
             if o.outgoing_connections.is_some()
@@ -278,12 +272,9 @@ fn rpc_setup(uri: &Uri, o: &ClientOptions) -> Result<crate::rpc::RpcClientConfig
         log::error!("rsbinder::Client::open: a service name is not allowed here (use connect)");
         return Err(StatusCode::BadValue);
     }
+    let reject = |what| super::not_applicable("rsbinder::Client::open", what, &uri.endpoint);
     if o.driver.is_some() || o.mmap_size.is_some() {
-        log::error!(
-            "rsbinder::Client::open: option `driver/mmap_size` does not apply to {:?}",
-            uri.endpoint
-        );
-        return Err(StatusCode::BadValue);
+        return Err(reject("driver/mmap_size"));
     }
     if o.fd_mode == Some(crate::rpc::FileDescriptorTransportMode::Unix)
         && !uri.endpoint.supports_fd_passing()
@@ -295,12 +286,6 @@ fn rpc_setup(uri: &Uri, o: &ClientOptions) -> Result<crate::rpc::RpcClientConfig
         );
         return Err(StatusCode::BadValue);
     }
-    #[cfg(feature = "rpc-tls")]
-    let reject_option = |what: &str, endpoint: &Endpoint| {
-        log::error!("rsbinder::Client::open: option `{what}` does not apply to {endpoint:?}");
-        StatusCode::BadValue
-    };
-
     // Refuse zero here, where the option can be named; its downstream consumers reject it too.
     crate::rpc::session::reject_zero_deadline(o.timeout, "ClientOptions::timeout")?;
     let versioned = match uri.wire {
@@ -325,7 +310,7 @@ fn rpc_setup(uri: &Uri, o: &ClientOptions) -> Result<crate::rpc::RpcClientConfig
     if !matches!(uri.endpoint, Endpoint::Tls { .. })
         && (o.tls.is_some() || o.tls_server_name.is_some())
     {
-        return Err(reject_option("tls/tls_server_name", &uri.endpoint));
+        return Err(reject("tls/tls_server_name"));
     }
 
     let mut cfg = client_config(&uri.endpoint, o, versioned.unwrap_or(0))?;

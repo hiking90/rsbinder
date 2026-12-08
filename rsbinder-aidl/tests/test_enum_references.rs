@@ -602,18 +602,7 @@ fn test_multiple_enums_with_same_member_name() -> Result<(), Box<dyn Error>> {
     "#,
     ))?;
 
-    // 1st pass: pre-register all enum symbols (issue #71)
-    let documents = vec![
-        &fold_state_doc,
-        &operation_context_doc, // parcelable processed before some enums
-        &operation_reason_doc,
-        &wake_reason_doc,
-    ];
-    for doc in &documents {
-        rsbinder_aidl::Generator::pre_register_enums(doc);
-    }
-
-    // 2nd pass: enum documents first so DECLARATION_MAP is populated, then the parcelable.
+    // Enum documents first so DECLARATION_MAP is populated, then the parcelable (issue #71).
     let _ = gen.document(&fold_state_doc)?;
     let _ = gen.document(&operation_reason_doc)?;
     let _ = gen.document(&wake_reason_doc)?;

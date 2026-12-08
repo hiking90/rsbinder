@@ -1289,10 +1289,6 @@ impl VariableDecl {
         }
         name
     }
-
-    pub fn member_init(&self) -> String {
-        "::core::default::Default::default()".into()
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1558,12 +1554,6 @@ impl Generic {
             } => vec![nested(non_array_type, type_args)],
             Generic::Type3 { type_args } => type_args.clone(),
         }
-    }
-
-    /// The first type argument's value type; panics on a `Generic` with no arguments.
-    pub fn to_value_type(&self) -> Result<ValueType, crate::error::AidlError> {
-        let args = self.type_args();
-        Ok(type_generator::TypeGenerator::new_with_type(&args[0])?.value_type)
     }
 }
 
@@ -2044,68 +2034,37 @@ fn parse_intvalue(arg_value: &str, span: (usize, usize)) -> Result<ConstExpr, Ai
     };
 
     // AOSP ParseIntegral: u32/u64 pin the size for decimal only; hex ignores them below.
+    let invalid = |what: &str, err: std::num::ParseIntError| {
+        make_parse_error(
+            format!("invalid {what} literal '{arg_value}': {err}"),
+            span.0,
+            span.1,
+        )
+    };
     if is_u32 && radix == 10 {
-        let parsed_value = u32::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid u32 literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = u32::from_str_radix(value, radix).map_err(|e| invalid("u32", e))?;
         return Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)));
     }
     if is_u64 && radix == 10 {
-        let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid u64 literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = u64::from_str_radix(value, radix).map_err(|e| invalid("u64", e))?;
         return Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)));
     }
 
     if radix == 16 {
         if is_u8 {
-            let parsed_value = u8::from_str_radix(value, radix).map_err(|err| {
-                make_parse_error(
-                    format!("invalid u8 hex literal '{arg_value}': {err}"),
-                    span.0,
-                    span.1,
-                )
-            })?;
-            Ok(ConstExpr::new(ValueType::Byte(parsed_value as _)))
-        } else if !is_long {
-            if let Ok(parsed_value) = u32::from_str_radix(value, radix) {
-                Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)))
-            } else {
-                let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-                    make_parse_error(
-                        format!("invalid hex literal '{arg_value}': {err}"),
-                        span.0,
-                        span.1,
-                    )
-                })?;
-                Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
-            }
-        } else {
-            let parsed_value = u64::from_str_radix(value, radix).map_err(|err| {
-                make_parse_error(
-                    format!("invalid hex literal '{arg_value}': {err}"),
-                    span.0,
-                    span.1,
-                )
-            })?;
-            Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
+            let parsed_value =
+                u8::from_str_radix(value, radix).map_err(|e| invalid("u8 hex", e))?;
+            return Ok(ConstExpr::new(ValueType::Byte(parsed_value as _)));
         }
+        if !is_long {
+            if let Ok(parsed_value) = u32::from_str_radix(value, radix) {
+                return Ok(ConstExpr::new(ValueType::Int32(parsed_value as i32 as _)));
+            }
+        }
+        let parsed_value = u64::from_str_radix(value, radix).map_err(|e| invalid("hex", e))?;
+        Ok(ConstExpr::new(ValueType::Int64(parsed_value as i64 as _)))
     } else {
-        let parsed_value = i64::from_str_radix(value, radix).map_err(|err| {
-            make_parse_error(
-                format!("invalid integer literal '{arg_value}': {err}"),
-                span.0,
-                span.1,
-            )
-        })?;
+        let parsed_value = i64::from_str_radix(value, radix).map_err(|e| invalid("integer", e))?;
         if is_u8 {
             if parsed_value > u8::MAX.into() || parsed_value < 0 {
                 return Err(make_parse_error(

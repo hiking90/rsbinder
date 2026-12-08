@@ -1399,11 +1399,9 @@ mod tests {
             end(tx).expect("end");
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sent.load(Ordering::SeqCst) < fill {
-            assert!(Instant::now() < deadline, "the producer must fill the ring");
-            thread::sleep(Duration::from_millis(5));
-        }
+        crate::tests::eventually("the producer must fill the ring", || {
+            sent.load(Ordering::SeqCst) >= fill
+        });
         thread::sleep(Duration::from_millis(100));
         assert_eq!(
             sent.load(Ordering::SeqCst),
@@ -1484,11 +1482,9 @@ mod tests {
             let _ = outcome.send((sent, parked, tx.is_canceled(), tx.send(&0, None)));
         });
         let full = item_records(512) * 8;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while rx.shared.queue().available_to_read().expect("counters") < full {
-            assert!(Instant::now() < deadline, "the producer must fill the ring");
-            thread::sleep(Duration::from_millis(5));
-        }
+        crate::tests::eventually("the producer must fill the ring", || {
+            rx.shared.queue().available_to_read().expect("counters") >= full
+        });
         assert!(
             watch.try_recv().is_err(),
             "the producer must be parked on the full ring"
@@ -2061,11 +2057,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the write must release the consumer");
         assert_eq!(got.expect("no error"), Some(9));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while rx.transit.in_transit() {
-            assert!(Instant::now() < deadline, "the orphan must settle");
-            thread::sleep(Duration::from_millis(5));
-        }
+        crate::tests::eventually("the orphan must settle", || !rx.transit.in_transit());
 
         // And the async call, with the orphan made by a sync-side drop.
         park_an_orphan(&runtime, &mut rx);
@@ -2217,11 +2209,9 @@ mod tests {
             let polled = pending_after_a_poll(pending.as_mut()).await;
             assert!(polled, "nothing to read, so the wait goes to the pool");
             // Dropped sooner, the future would take the wait back.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !transit.wait_started.load(Ordering::SeqCst) {
-                assert!(Instant::now() < deadline, "a pool thread takes the wait");
-                thread::sleep(Duration::from_millis(1));
-            }
+            crate::tests::eventually("a pool thread takes the wait", || {
+                transit.wait_started.load(Ordering::SeqCst)
+            });
         });
         assert!(rx.transit.in_transit(), "the orphan is on the pool");
     }
@@ -2249,14 +2239,9 @@ mod tests {
         let held = window.recv_timeout(Duration::from_millis(500)).is_ok();
         tx.send(&9, None).expect("send");
         if held {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while transit.in_transit() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the orphan must take the wake and settle"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
+            crate::tests::eventually("the orphan must take the wake and settle", || {
+                !transit.in_transit()
+            });
             release
                 .send(())
                 .expect("the consumer is waiting in the hook");

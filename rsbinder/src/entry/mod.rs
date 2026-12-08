@@ -165,6 +165,12 @@ pub fn connect_async_with<T: FromIBinder + ?Sized + 'static>(
 }
 
 /// Validate first: an empty name taken out here would skip the check in `new_client`.
+/// Logs that option `what` of `who` does not apply to `endpoint`; the status to refuse with.
+fn not_applicable(who: &str, what: &str, endpoint: &Endpoint) -> crate::StatusCode {
+    log::error!("{who}: option `{what}` does not apply to {endpoint:?}");
+    crate::StatusCode::BadValue
+}
+
 fn split_service(mut uri: Uri, who: &str) -> Result<(Uri, String)> {
     uri.validate()?;
     let Some(name) = uri.service.take() else {

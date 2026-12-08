@@ -197,8 +197,7 @@ impl ShellCommand {
         let callback = self.callback.clone().ok_or(StatusCode::InvalidOperation)?;
         let callback: Strong<dyn IShellCallback> = FromIBinder::try_from(callback)?;
         callback
-            .r#openFile(path, &own_selinux_context(), mode)
-            .map_err(StatusCode::from)?
+            .r#openFile(path, &own_selinux_context(), mode)?
             .map(OwnedFd::from)
             .ok_or(StatusCode::PermissionDenied)
     }

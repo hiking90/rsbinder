@@ -521,7 +521,7 @@ impl<T: Payload + 'static> NamedSubscriber<T> {
         layout::check_target().map_err(status_of)?;
         let fds = match policy.wake {
             Wake::Futex => None,
-            Wake::Fd => Some(NamedFds::new().map_err(StatusCode::from)?),
+            Wake::Fd => Some(NamedFds::new()?),
         };
         let named = Arc::new(Named {
             #[cfg(feature = "tracing")]

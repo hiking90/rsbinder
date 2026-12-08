@@ -900,21 +900,18 @@ impl<T: Payload + 'static> Accept for Shared<T> {
             // A subscriber here could not sleep on the topic's read-only memory (`RO_WAIT`).
             (WAKE_FUTEX, None) if rsbinder::fmq::shm::RO_WAIT => None,
             (WAKE_FD, Some(socket)) if wake::is_stream_socket(socket.as_fd()) => {
-                let socket = socket.as_fd().try_clone_to_owned();
-                let socket = socket.map_err(StatusCode::from)?;
-                wake::limit_send_buffer(&socket).map_err(StatusCode::from)?;
+                let socket = socket.as_fd().try_clone_to_owned()?;
+                wake::limit_send_buffer(&socket)?;
                 Some(socket)
             }
             _ => return Err(StatusCode::BadValue.into()),
         };
         let control = ControlView::map(control.as_fd(), pins).map_err(status_of)?;
-        let fd = self.fd.try_clone().map_err(StatusCode::from)?;
+        let fd = self.fd.try_clone()?;
         let ring = layout::descriptor(fd, self.capacity).try_into()?;
         let pool = match &self.pool {
             Some(pool) => Some(Pool {
-                memory: Some(ParcelFileDescriptor::new(
-                    pool.fd.try_clone().map_err(StatusCode::from)?,
-                )),
+                memory: Some(ParcelFileDescriptor::new(pool.fd.try_clone()?)),
                 // At most 4 GiB of pool, of 64-byte slots: both fit an `i32`.
                 slots: pool.slots as i32,
                 slotBytes: pool.slot_bytes as i32,

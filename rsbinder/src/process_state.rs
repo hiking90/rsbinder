@@ -2702,32 +2702,7 @@ mod tests {
         }
     }
 
-    /// Driver-free native `IBinder`, for the `published_natives` tests.
-    struct MockNative;
-
-    impl IBinder for MockNative {
-        fn link_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> Result<()> {
-            Err(StatusCode::InvalidOperation)
-        }
-        fn unlink_to_death(&self, _: sync::Weak<dyn DeathRecipient>) -> Result<()> {
-            Err(StatusCode::InvalidOperation)
-        }
-        fn ping_binder(&self) -> Result<()> {
-            Ok(())
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn as_transactable(&self) -> Option<&dyn crate::Transactable> {
-            None
-        }
-        fn descriptor(&self) -> &str {
-            "rsbinder.test.MockNative"
-        }
-        fn is_remote(&self) -> bool {
-            false
-        }
-    }
+    use crate::binder::tests::MockBinder as MockNative;
 
     /// Only `binder_pin` holds the `Arc`; the entry lives until both counters reach 0.
     #[test]

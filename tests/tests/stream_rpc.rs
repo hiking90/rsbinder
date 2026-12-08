@@ -986,12 +986,9 @@ fn bounded_sink() -> SinkPolicy {
 }
 
 /// Poll `done` for up to 5 s.
-fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "{what}");
-        thread::sleep(Duration::from_millis(10));
-    }
+fn eventually(what: &str, done: impl FnMut() -> bool) {
+    let done = tests::harness::eventually(Duration::from_secs(5), done);
+    assert!(done, "{what}");
 }
 
 /// AC-C1 (AC-C3 off Linux): an opted-in download over a Unix session runs on a ring.

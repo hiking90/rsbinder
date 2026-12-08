@@ -1773,14 +1773,6 @@ impl Generator {
         }
     }
 
-    /// Does nothing; kept for API compatibility.
-    ///
-    /// Constants and enum members are resolved on first use from the parsed
-    /// declarations, each in its own declaring scope, so a value does not
-    /// depend on which document is generated first and nothing has to be
-    /// registered in advance.
-    pub fn pre_register_enums(_document: &parser::Document) {}
-
     pub fn document(&self, document: &parser::Document) -> Result<(String, String), AidlError> {
         parser::set_current_document(document);
 
@@ -1933,10 +1925,7 @@ impl Generator {
     }
 
     fn field_init_param(&self, is_vintf: bool) -> InitParam {
-        InitParam::builder()
-            .with_const(false)
-            .with_vintf(is_vintf)
-            .with_crate_name(self.get_crate_name())
+        InitParam::builder().with_const(false).with_vintf(is_vintf)
     }
 
     /// AOSP `AidlVariableDeclaration::CheckValid`: no `void` (array/nullable: new_with_type).

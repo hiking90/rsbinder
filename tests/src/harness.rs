@@ -29,6 +29,35 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// An `rsb_hub` of the test's own under `policy/permissive.toml`, up within `within`.
+///
+/// `RSB_HUB_BIN` replaces the binary, this workspace's `target/debug/rsb_hub` by default.
+pub fn spawn_hub(within: Duration) -> KillOnDrop {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bin = std::env::var_os("RSB_HUB_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../target/debug/rsb_hub"));
+    let child = Command::new(&bin)
+        .arg("--config")
+        .arg(manifest.join("policy/permissive.toml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+    let hub = KillOnDrop(child);
+    // Up once it answers a lookup as the context manager.
+    let answers = || {
+        rsbinder::hub::default()
+            .and_then(|sm| {
+                sm.try_get_service("none")
+                    .map_err(rsbinder::StatusCode::from)
+            })
+            .is_ok()
+    };
+    assert!(eventually(within, answers), "rsb_hub did not come up");
+    hub
+}
+
 /// Spawns `reconnect_service` at `bin` with `args`, returned once it printed `ready` (registered).
 pub fn spawn_reconnect_service(bin: impl AsRef<OsStr>, args: &[&str]) -> KillOnDrop {
     let mut child = KillOnDrop(

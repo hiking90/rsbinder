@@ -208,6 +208,11 @@ impl Channel {
         Channel { stream, inbox }
     }
 
+    /// Writes one frame, the descriptors with its first byte.
+    fn send(&self, frame: ToBroker<'_>, descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+        self.write(&encoded(frame)?, descriptors)
+    }
+
     /// Writes `bytes`, frames back to back, the descriptors with the first byte.
     fn write(&self, bytes: &[u8], descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
         self.write_from(bytes, descriptors, &mut 0)
@@ -443,7 +448,7 @@ pub fn __break_this_thread() -> io::Result<()> {
         let slot = slot.borrow();
         let link = slot.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let ahead = ToBroker::Wait { consumed: u64::MAX };
-        link.channel.write(&encoded(ahead)?, &[])?;
+        link.channel.send(ahead, &[])?;
         // A peek that reads nothing is the close; a frame the broker sent before it ends it too.
         let flags = rustix::net::RecvFlags::PEEK;
         loop {
@@ -570,7 +575,7 @@ pub(crate) fn adopt(
         version: VERSION,
         receive_limit: u32::try_from(receive_limit).unwrap_or(u32::MAX),
     };
-    control.write(&encoded(hello)?, &[])?;
+    control.send(hello, &[])?;
     let greeted = control
         .next(|frame, _| {
             matches!(
@@ -585,7 +590,7 @@ pub(crate) fn adopt(
     if !greeted {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    control.write(&encoded(ToBroker::SetMaxThreads(max_threads))?, &[])?;
+    control.send(ToBroker::SetMaxThreads(max_threads), &[])?;
     let process = BrokerProcess {
         control: Mutex::new(control),
         lent: Mutex::new(HashMap::new()),
@@ -653,8 +658,7 @@ impl BrokerProcess {
         take: impl FnOnce(FromBroker<'_>) -> T,
     ) -> Result<T, Errno> {
         let mut control = self.control();
-        let bytes = encoded(frame).map_err(errno)?;
-        control.write(&bytes, &[]).map_err(errno)?;
+        control.send(frame, &[]).map_err(errno)?;
         control
             .next(|frame, _| take(frame))
             .map_err(|error| errno(broken(error)))
@@ -662,8 +666,8 @@ impl BrokerProcess {
 
     /// `BINDER_SET_MAX_THREADS`.
     pub(crate) fn set_max_threads(&self, max_threads: u32) -> Result<(), Errno> {
-        let bytes = encoded(ToBroker::SetMaxThreads(max_threads)).map_err(errno)?;
-        self.control().write(&bytes, &[]).map_err(errno)
+        let frame = ToBroker::SetMaxThreads(max_threads);
+        self.control().send(frame, &[]).map_err(errno)
     }
 
     /// `BINDER_SET_CONTEXT_MGR_EXT`, with the `FLAT_BINDER_FLAG_*` of the manager's object.
@@ -731,9 +735,8 @@ impl BrokerProcess {
         // No `MSG_NOSIGNAL` on Apple, and std's `socketpair` sets no `SO_NOSIGPIPE`.
         #[cfg(target_vendor = "apple")]
         rustix::net::sockopt::set_socket_nosigpipe(&mine, true)?;
-        let bytes = encoded(ToBroker::AddThread).map_err(errno)?;
         self.control()
-            .write(&bytes, &[theirs.as_fd()])
+            .send(ToBroker::AddThread, &[theirs.as_fd()])
             .map_err(errno)?;
         // The broker's copy alone: one it drops unattached ends the wait below with EOF.
         drop(theirs);
@@ -795,8 +798,7 @@ impl BrokerProcess {
                         _ => Some(ToBroker::EnterLooper),
                     };
                     if let Some(again) = again {
-                        let again = encoded(again).map_err(errno)?;
-                        link.channel.write(&again, &[]).map_err(errno)?;
+                        link.channel.send(again, &[]).map_err(errno)?;
                     }
                     empty.insert(link)
                 }

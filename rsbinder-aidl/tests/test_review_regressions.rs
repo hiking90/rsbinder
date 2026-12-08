@@ -774,8 +774,6 @@ fn enum_discriminant_referencing_interface_constant_auto_increments() {
         "package test.e;\ninterface IFoo { const int X = 5; enum E { A = IFoo.X, B } }",
     );
     let doc = rsbinder_aidl::parse_document(&ctx).expect("must parse");
-    // Same two-pass flow as Builder::generate.
-    rsbinder_aidl::Generator::pre_register_enums(&doc);
     let gen = rsbinder_aidl::Generator::new(false, false);
     let out = gen.document(&doc).expect("must generate").1;
     assert!(out.contains("r#A = 5,"), "got: {out}");

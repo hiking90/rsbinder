@@ -144,24 +144,28 @@ mod convert {
         }
     }
 
+    /// `v` in the other form's integer width, or `BadValue` when it does not fit.
+    fn narrow<T, U: TryFrom<T>>(v: T) -> Result<U, StatusCode> {
+        U::try_from(v).map_err(|_| StatusCode::BadValue)
+    }
+
     /// The parcelable as a [`Descriptor`], with duplicated fds; the checks are in the module doc.
     impl<T, F: FlavorType> TryFrom<&MQDescriptor<T, F>> for Descriptor {
         type Error = StatusCode;
 
         fn try_from(desc: &MQDescriptor<T, F>) -> Result<Self, StatusCode> {
-            let flags = u32::try_from(desc.flags).map_err(|_| StatusCode::BadValue)?;
-            let flavor = Flavor::from_flags(flags)
+            let flavor = Flavor::from_flags(narrow(desc.flags)?)
                 .filter(|flavor| *flavor == F::FLAVOR)
                 .ok_or(StatusCode::BadValue)?;
-            let quantum = u32::try_from(desc.quantum).map_err(|_| StatusCode::BadValue)?;
+            let quantum = narrow(desc.quantum)?;
             let grantors = desc
                 .grantors
                 .iter()
                 .map(|g| {
                     Ok(Grantor {
-                        fd_index: u32::try_from(g.fdIndex).map_err(|_| StatusCode::BadValue)?,
-                        offset: u32::try_from(g.offset).map_err(|_| StatusCode::BadValue)?,
-                        extent: u64::try_from(g.extent).map_err(|_| StatusCode::BadValue)?,
+                        fd_index: narrow(g.fdIndex)?,
+                        offset: narrow(g.offset)?,
+                        extent: narrow(g.extent)?,
                     })
                 })
                 .collect::<Result<Vec<_>, StatusCode>>()?;
@@ -194,14 +198,14 @@ mod convert {
                 .iter()
                 .map(|g| {
                     Ok(GrantorDescriptor {
-                        fdIndex: i32::try_from(g.fd_index).map_err(|_| StatusCode::BadValue)?,
-                        offset: i32::try_from(g.offset).map_err(|_| StatusCode::BadValue)?,
-                        extent: i64::try_from(g.extent).map_err(|_| StatusCode::BadValue)?,
+                        fdIndex: narrow(g.fd_index)?,
+                        offset: narrow(g.offset)?,
+                        extent: narrow(g.extent)?,
                     })
                 })
                 .collect::<Result<Vec<_>, StatusCode>>()?;
-            let quantum = i32::try_from(desc.quantum).map_err(|_| StatusCode::BadValue)?;
-            let flags = i32::try_from(desc.flavor.flags()).map_err(|_| StatusCode::BadValue)?;
+            let quantum = narrow(desc.quantum)?;
+            let flags = narrow(desc.flavor.flags())?;
             let handle = NativeHandle {
                 fds: desc
                     .fds
