@@ -31,7 +31,7 @@ them.
 
 ```toml
 [dependencies]
-rsbinder-topic = "0.1"
+rsbinder-topic = "0.2"
 ```
 
 A receiver that must see every value however slow it is uses
