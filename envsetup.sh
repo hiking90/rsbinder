@@ -236,9 +236,10 @@ function publish_dry_run() {
 }
 
 # Set every crate published at the workspace version to one version: `[workspace.package]
-# version` and each requirement on `rsbinder`, `rsbinder-aidl`, `rsbinder-macros`,
-# `rsbinder-fmq` and `rsbinder-broker`, keeping an `=` pin (`rsbinder-aidl`'s, and `rsbinder-topic`'s on `rsbinder`).
-# `rsbinder-topic` has a version of its own, which `topic_version_update` sets. Only the tracked
+# version` and each requirement on `rsbinder`, `rsbinder-aidl`, `rsbinder-macros` and
+# `rsbinder-fmq`, keeping an `=` pin (`rsbinder-aidl`'s, and `rsbinder-topic`'s on `rsbinder`).
+# `rsbinder-topic` and `rsbinder-broker` have versions of their own, which `topic_version_update`
+# and `broker_version_update` set. Only the tracked
 # manifests outside bench/ and fuzz/ change, so target/ copies and those two crates' own 0.0.0
 # do not. The workspace lockfile, the excluded crates' lockfiles and the dependency lines the
 # documentation shows (scripts/doc_versions.sh) follow.
@@ -255,7 +256,7 @@ function version_update() {
         sed -i.bak -E "s/^version = \"[^\"]*\"/version = \"$NEW_VERSION\"/" Cargo.toml
         rm Cargo.toml.bak
         for manifest in $(git ls-files '*Cargo.toml' | grep -v -e '^bench/' -e '^fuzz/'); do
-            sed -i.bak -E "s/^(rsbinder(-aidl|-macros|-fmq|-broker)? =\{ version = \"=?)[^\"]*\"/\1$NEW_VERSION\"/" "$manifest"
+            sed -i.bak -E "s/^(rsbinder(-aidl|-macros|-fmq)? = \{ version = \"=?)[^\"]*\"/\1$NEW_VERSION\"/" "$manifest"
             rm "$manifest.bak"
         done
         cargo metadata --format-version 1 > /dev/null
@@ -280,6 +281,29 @@ function topic_version_update() {
         rm rsbinder-topic/Cargo.toml.bak
         for manifest in $(git ls-files '*Cargo.toml' | grep -v -e '^bench/' -e '^fuzz/'); do
             sed -i.bak -E "s/^(rsbinder-topic = \{ version = \")[^\"]*\"/\1$NEW_VERSION\"/" "$manifest"
+            rm "$manifest.bak"
+        done
+        cargo metadata --format-version 1 > /dev/null
+        scripts/excluded_lockfiles.sh
+        scripts/doc_versions.sh
+    )
+}
+
+# Set `rsbinder-broker`'s own version and the workspace's requirement on it, which `rsbinder` and
+# `rsbinder-tools` inherit, then the lockfiles and the documentation as above.
+function broker_version_update() {
+    local NEW_VERSION="$1"
+    if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "usage: broker_version_update X.Y.Z" >&2
+        return 1
+    fi
+    (
+        set -e
+        cd "$TOP_DIR"
+        sed -i.bak -E "s/^version = \"[^\"]*\"/version = \"$NEW_VERSION\"/" rsbinder-broker/Cargo.toml
+        rm rsbinder-broker/Cargo.toml.bak
+        for manifest in $(git ls-files '*Cargo.toml' | grep -v -e '^bench/' -e '^fuzz/'); do
+            sed -i.bak -E "s/^(rsbinder-broker = \{ version = \")[^\"]*\"/\1$NEW_VERSION\"/" "$manifest"
             rm "$manifest.bak"
         done
         cargo metadata --format-version 1 > /dev/null

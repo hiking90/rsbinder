@@ -216,14 +216,16 @@ Public API stability follows the 3-tier model documented in
 [`book/src/stability-tiers.md`](book/src/stability-tiers.md): **Stable**
 (semver-strict), **Provisional** (signature may tweak in a minor bump,
 wire format already locked), **Experimental** (an opt-in Cargo feature or
-a crate of its own, `rsbinder-topic`; wire format may change). Check the
+a crate of its own, `rsbinder-topic` or `rsbinder-broker`; wire format may
+change). Check the
 table before changing a public signature — Stable surfaces require
 deprecation discussion in the PR.
 
 ## Releasing
 
-Every crate of the workspace but `rsbinder-topic` is published at the
-workspace version. All of them are published in dependency order, since
+Every crate of the workspace but `rsbinder-topic` and `rsbinder-broker` is
+published at the workspace version. All of them are published in dependency
+order, since
 each must already be on crates.io before the next one can resolve it:
 
 1. `rsbinder-fmq` — depends on no other crate here.
@@ -261,6 +263,14 @@ is a patch, a minor when `rsbinder`'s is a minor (its API carries
 `rsbinder`'s types) or when its own API breaks. `topic_version_update
 X.Y.Z` sets its version and the requirements on it in `rsbinder-tools` and
 `tests`, then the same lockfiles.
+
+`rsbinder-broker` has a version of its own for the same reason. It depends
+on no crate here, and `rsbinder` and `rsbinder-tools` require it through the
+workspace with a caret, so it is released only when it changes: a minor
+when its API breaks or its frames change (`wire::VERSION` rises), so that no
+`rsbinder` already published resolves to it, and a patch otherwise.
+`broker_version_update X.Y.Z` sets its version and the workspace's
+requirement on it, then the same lockfiles.
 
 `source envsetup.sh` and then `publish_dry_run` / `publish` run
 `cargo publish --workspace` (cargo 1.90+), which takes every member not

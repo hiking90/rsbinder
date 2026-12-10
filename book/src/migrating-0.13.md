@@ -8,7 +8,11 @@ between peers and say so: two under *Binder objects and process state*
 proxy) and three under *RPC transport*. An rsbinder peer of either release
 accepts both the 0.12.0 bytes and the new ones, so none needs both ends
 upgraded together; of the three, the oneway number's entry says what a peer
-does with the 0.12.0 value.
+does with the 0.12.0 value. The CHANGELOG marks three more *RPC transport*
+entries **wire**: the two about a held `DEC_STRONG` and the one about a parcel
+that names other fds than it came with. Those change which connection a frame
+leaves on, when it is written, or which parcel a peer accepts, and leave the
+bytes of every frame as they were.
 
 The additions and fixes themselves are listed in
 [`CHANGELOG.md`](https://github.com/hiking90/rsbinder/blob/master/CHANGELOG.md);

@@ -138,6 +138,7 @@ Android's `service` and `dumpsys -l`:
 
 ```bash
 $ rsb list                                  # what is registered
+$ rsb list --priority critical              # ... with one dump-priority class
 $ rsb info                                  # ... and which pid owns each
 $ rsb check com.example.IFoo/default        # is it up yet?
 $ rsb wait com.example.IFoo/default --timeout 30   # hold a script until it is up
@@ -147,6 +148,15 @@ $ rsb connection com.example.IFoo/default   # declared ip:port, if any
 $ rsb dump manager                          # rsb_hub's own registry
 $ rsb cmd com.example.IFoo/default status   # a service's own command line
 ```
+
+`--priority` (`-p`) takes `all` (the default), `default`, `critical`, `high`,
+`normal` or `proto`, the classes of Android's `service list`.
+
+`rsb hub ARGS...` and `rsb device ARGS...` run `rsb_hub` and `rsb_device` with
+those arguments, so one command name reaches the three programs. `rsb`
+replaces itself with the other program, from the directory `rsb` is installed
+in if it is there and from `PATH` otherwise: the pid, the signals and the exit
+status are that program's, and `rsb hub --help` is `rsb_hub`'s help.
 
 `dump manager` is the one with no Android equivalent — AOSP's
 `servicemanager` does not implement `dump` at all, because on Android the
@@ -685,7 +695,9 @@ uid 1000 find com.example.IFoo/default: allowed
 ```
 
 `rsb access` exits 0 when the uid may, 1 when it may not, and 2 when the
-question got no answer.
+question got no answer. `--sid CONTEXT` sets `sidName` and `--pid PID` sets
+`debugPid`; without them they are empty and 0. An Android `servicemanager`
+judges the context, so a question put to one needs `--sid`.
 
 The answer is `true` or an error, never `false`. Three refusals share
 `ExceptionCode::Security` and differ in their message:
