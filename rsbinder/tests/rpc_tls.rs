@@ -77,7 +77,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rsbinder::entry::{WireProfile, WireVersion};
-use rsbinder::rpc::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rsbinder::rpc::transport::TlsTransport;
 use rsbinder::rpc::{AddressSpace, PeerIdentity, RpcError, RpcSession, RpcTransport};
 use rsbinder::{
@@ -88,7 +87,7 @@ use rsbinder::{
 mod common;
 mod tls_fixtures;
 use tls_fixtures::{
-    certs, client_config_trusting, key, server_config, CA, ROGUE_CRT, ROGUE_KEY, SRV_CRT, SRV_KEY,
+    client_config_trusting, server_config, CA, ROGUE_CRT, ROGUE_KEY, SRV_CRT, SRV_KEY,
 };
 
 const DESC: &str = "rsbinder.test.IPing";
@@ -1258,10 +1257,13 @@ fn tls_stream_with_refuses_a_zero_handshake_timeout() {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod refusals {
+    use super::tls_fixtures::{certs, key};
     use super::*;
     use rsbinder::rpc::rustls::server::WebPkiClientVerifier;
     use rsbinder::rpc::rustls::version::{TLS12, TLS13};
-    use rsbinder::rpc::rustls::SupportedProtocolVersion;
+    use rsbinder::rpc::rustls::{
+        ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion,
+    };
     use rsbinder::rpc::RpcServer;
 
     const EXPIRED_CA: &str = include_str!("tls_fixtures/expired_ca.crt");
