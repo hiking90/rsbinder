@@ -80,7 +80,8 @@ $ cargo run --bin hello_client
 ## Persistent Configuration
 
 The linux-zen kernel builds binder directly into the kernel
-(`CONFIG_ANDROID_BINDER_IPC=y`), so there is no module to load on boot —
+(`CONFIG_ANDROID_BINDER_IPC=y`, or the Rust driver
+`CONFIG_ANDROID_BINDER_IPC_RUST=y` on newer releases), so there is no module to load on boot —
 no `modules-load.d` or `modprobe` configuration is needed. The only
 non-persistent piece is the binderfs device itself: re-run
 `sudo rsb_device binder --group binder --mode 0660` after each reboot (see

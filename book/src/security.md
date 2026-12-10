@@ -47,7 +47,10 @@ returns `None` and `calling_caller()` returns `None` — as AOSP's
 `IPCThreadState` does. A thread you spawn inside a handler has no calling
 context, so it reads this process, not the caller: do the check on the
 dispatching thread and pass the result along. An in-process call to a
-local service reads the same way — this process calling itself.
+local service reads this process's uid and pid as well. `calling_caller()`
+tells the two apart: a local binder called through a generated proxy with no
+transaction in flight reports `Some(Caller::InProcess { uid, pid })`, and a
+method called directly on the `Strong<dyn IFoo>` reports `None`.
 
 `get_calling_sid()` is `Some` only for a binder built with
 `BinderFeatures::set_requesting_sid` (or the context manager), and only where
@@ -98,6 +101,8 @@ fn authorize() -> rsbinder::BinderResult<()> {
         // TLS RPC: certificate subject allowlist.
         Some(Caller::Rpc(PeerIdentity::Certificate(cert)))
             if cert.subject() == "CN=trusted-client" => Ok(()),
+        // This process calling its own local binder through a proxy.
+        Some(Caller::InProcess { .. }) => Ok(()),
         // vsock cid, anonymous, no transaction, or a future variant:
         // fail closed.
         _ => Err(Status::from(ExceptionCode::Security)),

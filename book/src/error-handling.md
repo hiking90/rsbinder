@@ -22,7 +22,7 @@ This is a standard `Result` whose error variant is a `Status`, and `BinderResult
 > **Note — two `Result` aliases coexist in `rsbinder`.** AIDL methods use
 > `rsbinder::BinderResult<T> = Result<T, Status>` (rich error with exception
 > code + optional message), but several library-level APIs (`Interface::dump`,
-> `hub::default`, `hub::register_for_notifications`, `hub::get_service_debug_info`)
+> `hub::default`, `hub::check_interface`, `hub::get_service_debug_info`)
 > use the plain [`rsbinder::Result<T>`](https://docs.rs/rsbinder/latest/rsbinder/type.Result.html)
 > `= Result<T, StatusCode>`.
 > Because `StatusCode` implements `From<StatusCode> for Status`, propagating

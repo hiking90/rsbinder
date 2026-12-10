@@ -31,7 +31,7 @@ restore_calling_work_source(token);
 On the receiving side the handler reads it:
 
 ```rust
-fn decode(&self, frame: &Frame) -> rsbinder::status::Result<Image> {
+fn decode(&self, frame: &Frame) -> rsbinder::BinderResult<Image> {
     let attributed_to = rsbinder::get_calling_work_source_uid(); // u32::MAX: unset
     // ...
 }
@@ -147,8 +147,8 @@ What an implementation can rely on:
 
 There is **one observer per process**, because kernel binder serves every
 object from one process-wide thread pool. Filter on `ctx.descriptor` or
-`ctx.transport` to watch a subset, and write an observer that forwards to
-several to combine them. With none installed, a dispatch pays one atomic load.
+`ctx.transport` to watch a subset, and install an `observe::Fanout` of several
+observers to combine them. With none installed, a dispatch pays one atomic load.
 
 ### Provided observers
 

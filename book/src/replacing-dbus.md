@@ -78,7 +78,9 @@ process chooses another transport for one of them: every process then asks
 the same service manager, and a binder taken from one bus can be passed to a
 service of the other.
 
-- A machine with no binder device has no bus: `bus::system()` and
+- A machine with no binder device has no bus (in a build without rsbinder's
+  `broker` feature; with it, a process with no device goes to the
+  [broker](./userspace-broker.md)'s socket): `bus::system()` and
   `bus::session()` return `StatusCode::NameNotFound`, and no name of a service
   or of a topic is found there. What kernel binder does between the processes
   of a call, an RPC session does only between its two ends, so a bus on

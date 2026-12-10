@@ -277,11 +277,11 @@ pub struct MQDescriptor<T, Flavor> {
 }
 ```
 
-Every impl (`Default`, `Parcelable`, `Serialize`, `Deserialize`,
+Every impl (`Default`, `Debug`, `Parcelable`, `Serialize`, `Deserialize`,
 `ParcelableMetadata`) is generic with no bound on the parameters. The phantom
 fields are `pub` (AOSP keeps them private) so `MQDescriptor { quantum: 4,
 ..Default::default() }` compiles outside the generated module. Note that
-`#[derive(Debug)]` and `@RustDerive` bound the parameters the way any derive
+a `@RustDerive` derive bounds the parameters the way any derive
 does: `Foo<Bar>: PartialEq` needs `Bar: PartialEq`.
 
 An annotation on a parameter is a requirement on the argument, checked at
@@ -305,8 +305,8 @@ The generator rejects, with a diagnostic naming the reason:
 - a parameter named like something the generated Rust spells unqualified: a
   keyword, `String`, `Vec`, `Option`, `Box`, `Default`, `core`, `std`, a
   primitive, the `rsbinder` crate, or the parcelable itself
-  (`parcelable R<R>`). A nested type named `Vec`, `Box`, `Option`, `String`,
-  `Default`, `std` or `rsbinder` is not refused and breaks the generated file
+  (`parcelable R<R>`). A nested type named `rsbinder`, or `Box` in an
+  interface with async codegen, is not refused and breaks the generated file
   instead (see
   [What the compiler rejects](./aidl-guide.md#what-the-compiler-rejects));
 - an array, a `List` or `void` as a type argument;
@@ -332,7 +332,7 @@ The generator rejects, with a diagnostic naming the reason:
   };
   ```
 
-- **ParcelableHolder extensions are type-erased.** Always use `get_parcelable::<T>()` with the correct concrete type to extract the extension. If the wrong type is specified, the deserialization will fail.
+- **ParcelableHolder extensions are type-erased.** Always use `get_parcelable::<T>()` with the correct concrete type to extract the extension. With the wrong type, a payload not yet decoded gives `Ok(None)`, and a holder whose parcelable was already decoded or set as another type gives `Err(StatusCode::BadValue)`.
 
 - **Place each parcelable in its own `.aidl` file.** Following the AIDL convention, each parcelable type should be defined in a separate file whose name matches the type name (e.g., `UserProfile.aidl` for `parcelable UserProfile`).
 

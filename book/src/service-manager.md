@@ -81,8 +81,9 @@ message.
 
 A binder device has exactly one service manager — the kernel enforces that,
 not `rsb_hub` — so a second instance on the same device exits 1 and says so.
-To run an independent one, give it its own device: `sudo rsb_device other`
-then `rsb_hub --device other`.
+To run an independent one, give it its own device:
+`sudo rsb_device other --group binder --mode 0660` then
+`rsb_hub --device other`.
 
 ### When the hub restarts
 
@@ -400,7 +401,9 @@ let result = service.some_method()?;
 ```
 
 The wait is unbounded: it returns when the service appears, and fails only
-if the service manager itself is unreachable. The wait is event-driven
+if the service manager itself is unreachable or refuses to watch the name
+(an invalid name, or a policy that denies `find`). `hub::wait_for_service_timeout`
+and `hub::wait_for_interface_timeout` are the same wait with a bound. The wait is event-driven
 (registration-callback based) when the process runs a binder thread pool
 (`ProcessState::start_thread_pool()`); without one it degrades gracefully to
 ~1-second polling.
@@ -639,8 +642,8 @@ are usable because resolving uid → groups through NSS is race-free.
 | Permission | Gates |
 |---|---|
 | `add` | `add_service`, `register_client_callback`, `try_unregister_service` |
-| `find` | `check_service`, `wait_for_service`, `try_get_service`, `register_for_notifications`, `is_declared`, `get_connection_info`, and the per-name filtering of the two `list` calls |
-| `list` | `list_services`, `get_service_debug_info` — a single global gate, since there is no name to scope it to |
+| `find` | `check_service`, `wait_for_service`, `try_get_service`, `register_for_notifications`, `unregister_for_notifications`, `is_declared`, `get_declared_instances`, `updatableViaApex`, `get_connection_info`, and the per-name filtering of the two `list` calls |
+| `list` | `list_services`, `get_service_debug_info`, the `dump` of `manager` — a single global gate, since there is no name to scope it to |
 
 A denied **lookup** is reported as "not registered" rather than as an error.
 That matches AOSP (`getService` returns ok regardless of result) and keeps a
@@ -1158,14 +1161,16 @@ Android's native `servicemanager`:
 | **Service declarations** | `[[service]]` entries ([above](#declaring-services)) | VINTF manifests                        |
 | **Accessors**           | `[[service]] accessor` ([above](#reaching-an-instance-through-an-accessor)) | VINTF `<accessor>`  |
 | **Service debug info**  | Supported                               | Supported (Android 12+; not on 10/11)   |
-| **Binder device**       | Must be created with `rsb_device`       | Managed by Android init                 |
-| **Version selection**   | Always uses Android 16 protocol         | Auto-detected from SDK version          |
+| **Binder device**       | Must be created with `rsb_device` (none with `rsb_hub --socket`, see [Without a Binder Driver](./userspace-broker.md)) | Managed by Android init                 |
+| **Version selection**   | Always uses Android 16 protocol         | Auto-detected: the SDK version, and on Android 15 a probe |
 | **Death notifications** | Supported                               | Supported                               |
 | **Diagnostics**         | `rsb`, and `dump` on the HUB itself | `dumpsys` / `service`; `servicemanager` has no `dump` |
 | **Readiness**           | `sd_notify(READY=1)` under `Type=notify` | `servicemanager.ready` property         |
 
 On Android, rsbinder automatically detects the SDK version and uses the
-appropriate service manager protocol (Android 10 through 16). The per-version
+appropriate service manager protocol (Android 10 through 17; 17 speaks the
+Android 16 protocol, and on Android 15 the numbering is probed, as the SDK
+version does not tell it). The per-version
 API availability matrix:
 
 | API                                | Android 10 | Android 11 | Android 12+ |
@@ -1178,8 +1183,9 @@ API availability matrix:
 | `unregister_for_notifications`     |     ✗     |     ✓     |      ✓      |
 | `get_service_debug_info`           |     ✗     |     ✗     |      ✓      |
 
-Where ✗ means the call returns `StatusCode::UnknownTransaction` (or `false`
-for the `bool`-returning `is_declared`) because the underlying server protocol
+Where ✗ means the call returns an error — `StatusCode::UnknownTransaction` from
+`get_service_debug_info`, a `Status` with `ExceptionCode::UnsupportedOperation`
+from the two notification calls — because the underlying server protocol
 predates the API. Android 10 falls back to the legacy C `IServiceManager`,
 which only learned the AIDL-based interface in Android 11; `get_service_debug_info`
 was added in Android 12. On Linux, rsbinder always uses the Android 16

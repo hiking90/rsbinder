@@ -32,7 +32,7 @@ Create an aidl folder in the project's top directory to manage AIDL files:
 $ mkdir -p aidl/hello
 $ touch aidl/hello/IHello.aidl
 ```
-> **Directory ↔ package mapping.** The folder name under `aidl/` **must
+> **Directory ↔ package mapping.** The folder name under `aidl/` **should
 > match** the `package` declaration at the top of the `.aidl` file. So
 > `aidl/hello/IHello.aidl` requires `package hello;` (below), and the
 > generated Rust path is `crate::hello::IHello::IHello`. A nested
@@ -259,8 +259,8 @@ Serving my.hello...
 **hello_client** output:
 ```
 list services:
-my.hello
 manager
+my.hello
 MyServiceCallback: my.hello
 Result: Hello World!
 ```

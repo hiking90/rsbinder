@@ -52,8 +52,8 @@ $ sdkmanager --list | grep ndk
 
 > Use **r27 or later** if you target a device or emulator image with 16 KB
 > memory pages (Android 15 and up). Earlier NDKs link binaries such an image
-> refuses to load. CI builds with r26c, which is fine for the 4 KB images it
-> runs.
+> refuses to load. CI builds with r26c and runs its emulator tests with r25c,
+> which is fine for the 4 KB images it runs.
 
 #### Method 3: Direct Download
 Download from the [NDK Downloads page](https://developer.android.com/ndk/downloads) and extract manually.
@@ -143,7 +143,8 @@ $ ndk_build
 **`ndk_sync`**: Synchronizes built binaries to Android device
 - Pushes all executable files to the device
 - Uses `adb push` to transfer files to the remote directory
-- Automatically detects executable files in the target directory
+- Automatically detects executable files in the target directory; the test
+  binaries are found with `jq`, so install it first
 
 ```bash
 $ ndk_sync
@@ -153,7 +154,8 @@ The `envsetup.sh` script also provides functions for remote Linux testing (`remo
 
 ### Configuration File: REMOTE_ANDROID
 
-Create a `REMOTE_ANDROID` file in the project root to configure your Android target.
+Edit the `REMOTE_ANDROID` file in the project root to configure your Android target;
+the repository ships it set for arm64.
 It must contain **exactly three bare lines** in this order — the cargo-ndk target,
 the Rust target architecture, and the remote directory on the device. The file is
 read line by line, so do **not** add inline comments or blank lines:
@@ -164,14 +166,10 @@ aarch64
 /data/rsbinder
 ```
 
-Common target configurations:
-```bash
-# For ARM64 devices (most modern Android phones)
-arm64-v8a
-aarch64
-/data/rsbinder
+That is the configuration for ARM64 devices (most modern Android phones). For
+the x86_64 emulator:
 
-# For x86_64 emulator
+```text
 x86_64
 x86_64
 /data/rsbinder
@@ -210,7 +208,7 @@ $ cargo ndk -t x86_64-linux-android --platform 29 build --release
 ### Common Issues
 
 **"adb not found"**: Ensure platform-tools is installed and in PATH
-**"cargo-ndk not found"**: Install with `cargo install cargo-ndk`
+**"cargo-ndk not found"**: Install with `cargo install cargo-ndk --version "^3.0"`
 **"No targets specified"**: Add Android targets with `rustup target add`
 **"Permission denied on device"**: Run `adb root` or check device permissions
 

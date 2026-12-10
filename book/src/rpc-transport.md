@@ -34,7 +34,7 @@ distinguish RPC from kernel binder.
 | Need                                                | Stack          |
 |-----------------------------------------------------|----------------|
 | Two processes on the **same Linux/Android** host    | Kernel binder  |
-| **Pure user-space**, no kernel binder driver        | RPC (Unix)     |
+| **Pure user-space**, no kernel binder driver        | RPC (Unix), or the [broker](./userspace-broker.md) (Experimental) for kernel-binder code as it is |
 | **Cross-host / cross-VM** binder calls              | RPC (vsock/TLS)|
 | Runs on **macOS** as the host platform              | RPC only       |
 | Wants Android's `getCallingUid()` / SELinux for free| Kernel binder  |
@@ -43,13 +43,18 @@ distinguish RPC from kernel binder.
 Kernel binder is faster (single `ioctl` per transaction, shared
 memory) and gives you Android's security model for free. RPC trades
 some of that for portability and reach — it works on Linux, Android,
-**and macOS**, with no kernel driver and no service manager.
+FreeBSD **and macOS**, with no kernel driver and no service manager.
 
 ## A minimal RPC service and client
 
-The complete example lives under
+A complete example lives under
 [`example-hello`](https://github.com/hiking90/rsbinder/tree/master/example-hello).
-Once you've enabled the `rpc` feature on the workspace, run:
+Its two binaries use the entry API (`serve` / `connect`, see
+[One Service, Any Transport](./cross-transport-services.md)) and publish
+the service under a name. The listings below are the lower-level
+`RpcServer` / `RpcSession` form with a single root binder: they are not
+the code of those binaries, and the client below does not talk to the
+`rpc_hello_service` binary. With the `rpc` feature enabled, run:
 
 ```bash
 # Terminal 1
@@ -102,11 +107,11 @@ Key points:
   equivalent of `hub::wait_for_interface(name)` for kernel binder, just
   without a service manager.
 - **`server.run()`** runs the accept loop until
-  [`RpcServer::stop_accepting`] is called from another thread. Use
-  [`RpcServer::run_background`] to run it on a thread of its own
+  `RpcServer::stop_accepting` is called from another thread. Use
+  `RpcServer::run_background` to run it on a thread of its own
   instead: it returns an `RpcServerHandle`, and **dropping the handle
   stops the server** — the accept loop is stopped and joined, then
-  [`RpcServer::terminate`] ends every session and joins every worker.
+  `RpcServer::terminate` ends every session and joins every worker.
   Keep the handle in a named variable for as long as the server should
   serve; `let _ = server.run_background()?;` drops it on that line.
   `stop_accepting` alone only raises the flag — sessions already
@@ -147,9 +152,9 @@ separate "RPC client API" you need to learn.
 `RpcServer::set_root` publishes a single root binder. If you need to
 expose **multiple** named services on the same socket — the moral
 equivalent of the kernel-binder `hub::add_service(name, …)` flow — use
-[`RpcServer::add_service`] instead. The first call automatically turns
+`RpcServer::add_service` instead. The first call automatically turns
 the root into a built-in service directory, so clients reach each
-service by name through [`RpcSession::get_service`]:
+service by name through `RpcSession::get_service`:
 
 ```rust
 // Server
@@ -167,11 +172,12 @@ let echo: Strong<dyn IEcho> =
 ```
 
 `add_service` is O(1) per call: the directory is built once and shares
-the server's service map, so later registrations — even after the server
-is already serving — are seen through the same root with no rebuild.
+the server's service map, so each registration is seen through the same
+root with no rebuild. Every `add_service` comes before `run` /
+`run_background`: a later one returns `InvalidOperation`.
 Mixing `set_root` with `add_service` on the same server is **not**
-supported (the last one installed wins); pick one publishing model per
-server.
+supported: whichever kind of call comes second returns
+`InvalidOperation`. Pick one publishing model per server.
 
 > For registering and looking up services with the *same* code over
 > kernel binder or RPC, see [Cross-Transport Services](./cross-transport-services.md).
@@ -276,6 +282,9 @@ backends are:
 | TLS / TCP   | `rpc-tls`          | TLS certificate chain (caller-owned `rustls`)   |
 | Plain TCP   | `rpc-tcp-debug`    | **None — debug/interop only, never production** |
 
+The three opt-in backends are Experimental; see
+[Stability Tiers](./stability-tiers.md).
+
 Add the matching feature in `Cargo.toml`:
 
 ```toml
@@ -315,7 +324,7 @@ is a Linux kernel feature).
 For the android-13+ client there is also a builder,
 [`RpcClientConfig`](https://docs.rs/rsbinder/latest/rsbinder/rpc/struct.RpcClientConfig.html),
 consumed by `RpcSession::setup_client_android13plus_with_config`. It has
-one constructor per transport — `unix`, `unix_abstract`, `vsock`, `tls`,
+one constructor per transport — `unix`, `unix_abstract`, `unix_fd`, `vsock`, `tls`,
 `tcp_debug`, and `new` for a connect function of your own — and the same
 knobs on all of them: an outgoing-connection fan-out, incoming (callback)
 connections, and the fd transport mode:
@@ -378,8 +387,8 @@ before connecting.
 > any process in the same network namespace can connect (subject only to
 > LSM policy such as SELinux), so the directory-mode access control a
 > path-bound socket can rely on does not apply. When exposure matters,
-> install an [`RpcServer::set_authorizer`] hook (see
-> [Security](#security)) and check the peer identity (uid/gid/pid) it
+> install an `RpcServer::set_authorizer` hook (see
+> [Security](#security)) and check the peer identity (uid/pid) it
 > receives.
 
 ### TLS client
@@ -537,11 +546,14 @@ Each transport defines its own trust boundary, surfaced as a
   connections only from its founder's cid), not one process from another.
 - **`Certificate(CertId)`** — TLS peer authenticated by its leaf cert.
 - **`Anonymous`** — no identity at all. ACL is impossible against an
-  anonymous peer. The debug TCP backend always returns this, and **any**
-  backend falls back to it (logged loudly) if peer-credential resolution
-  fails — so an authorizer must treat `Anonymous` as deny.
+  anonymous peer. The debug TCP backend always returns this, and so does a
+  TLS server that asks for no client certificate (`with_no_client_auth()`):
+  an authorizer has nothing to decide on there. **Any** backend falls back
+  to it (logged loudly) if peer-credential resolution fails — so on a
+  backend that does identify its peers, an authorizer must treat
+  `Anonymous` as deny.
 
-Use [`RpcServer::set_authorizer`] to enforce a per-connection policy.
+Use `RpcServer::set_authorizer` to enforce a per-connection policy.
 The closure runs once on accept, **before any RPC byte is exchanged**:
 
 ```rust
@@ -957,6 +969,7 @@ the blocking stack, not a second I/O engine underneath it.
 |----------|---------------|-----|
 | Linux    | Yes (with binderfs) | Yes (Unix, vsock, TLS) |
 | Android  | Yes (built in)      | Yes |
+| FreeBSD  | **No** (the Experimental [broker](./userspace-broker.md) stands in) | Yes (Unix) |
 | macOS    | **No**              | Yes (Unix, TLS — for development & cross-stack interop testing) |
 | Windows  | **No**              | **No** (untested) |
 

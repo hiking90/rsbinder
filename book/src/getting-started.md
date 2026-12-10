@@ -14,7 +14,9 @@
 
 macOS has no binder driver, so only the RPC stack works there — enough to
 develop and test RPC services on a workstation without a Linux VM. Windows is
-not supported on either stack.
+not supported on either stack. For kernel-binder code on a system with no
+driver, FreeBSD for one, see the Experimental broker in
+[Without a Binder Driver](./userspace-broker.md).
 
 ## Before you start
 
