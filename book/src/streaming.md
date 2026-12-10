@@ -86,7 +86,7 @@ for line in &mut lines {
 ```
 
 The peer decides two things: which transport the stream runs on (a kernel
-proxy makes a ring endpoint, and so does a local object on Linux and Android;
+proxy makes a ring endpoint, and so does a local object on Linux, Android and FreeBSD;
 an RPC proxy makes a sink-only one unless the consumer opts in to a ring — see
 [A ring over a Unix session](#a-ring-over-a-unix-session) — and so does a local
 object elsewhere) and whom the consumer watches for death. Because the opening call is `twoway`,
@@ -172,7 +172,8 @@ reason a Rust end may read or write a type of its own that encodes like the
 declared one; `StreamEndpoint::cast::<U>()` says so explicitly, and nothing then
 checks that the two agree. A service handler receives `&StreamEndpoint<T>`, so
 it casts a copy: `Sink::<U>::open(&endpoint.try_clone()?.cast())`. A producer
-holding borrowed items needs no cast: `Sink::<str>::open_borrowed` takes a
+holding borrowed items needs no cast:
+`Sink::<str>::open_borrowed(&endpoint, &SinkPolicy::default())` takes a
 `StreamEndpoint<String>` and sends `&str` lines without a `String` for each.
 
 `rsbinder-aidl` refuses an array or a `List` as `T` (AOSP's `aidl` accepts
@@ -560,8 +561,8 @@ server allows it (`ServeOptions::fd_modes` or
 above. A session that cannot pass the fd — vsock, TCP, TLS, no fd mode — gets
 calls, and a `log::debug!` line names what was missing; `uses_ring` tells which
 one a stream got. A session with no incoming connection refuses the stream with
-`InvalidOperation`, opted in or not, as it does on calls. The ring needs Linux or
-Android.
+`InvalidOperation`, opted in or not, as it does on calls. The ring needs Linux,
+Android or FreeBSD.
 
 Across SELinux domains the ring needs what it needs over binder — `fd use` and
 `memfd_file { getattr read write map }` on the consumer's domain, see

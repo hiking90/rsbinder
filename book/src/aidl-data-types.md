@@ -4,7 +4,7 @@ AIDL (Android Interface Definition Language) defines the interface contract betw
 
 ## Primitive Types
 
-The following table shows how AIDL primitive types map to Rust types. Input parameters (`in`) are passed by value or by reference. Only *non-scalar* types — arrays, parcelables, and nullable references — may be `out`/`inout`; the generator rejects a primitive or a `String` marked `out`/`inout` at compile time (it has no fixed slot to write back into).
+The following table shows how AIDL primitive types map to Rust types. Input parameters (`in`) are passed by value or by reference. Only *non-scalar* types — arrays, `List`s, parcelables and unions, and a `ParcelFileDescriptor` as `inout` — may be `out`/`inout`, and `@nullable` does not widen that set; the generator rejects a primitive or a `String` marked `out`/`inout` at compile time (it has no fixed slot to write back into).
 
 | AIDL Type | Rust Type (in) | Rust Type (out) | Notes |
 |-----------|---------------|-----------------|-------|
@@ -20,9 +20,9 @@ The following table shows how AIDL primitive types map to Rust types. Input para
 | T[] | &[T] | &mut Vec\<T\> | |
 | @nullable T | Option\<&T\> | &mut Option\<T\> | A nullable `String` input is `Option<&str>` |
 | @nullable T[] | Option\<&[T]\> | &mut Option\<Vec\<T\>\> | For a primitive or enum element. A non-primitive element keeps its own `Option` in every direction and at every arity: `Option<&[Option<T>]>`, `&mut Option<Vec<Option<T>>>`, and for `T[N]` `Option<&[Option<T>; N]>` (`Option<[Option<T>; N]>` as a return value), as AOSP's Rust backend renders them |
-| IBinder | &SIBinder | &mut Option\<SIBinder\> | |
-| ParcelFileDescriptor | &ParcelFileDescriptor | &mut Option\<ParcelFileDescriptor\> | |
-| An interface | &Strong\<dyn I\> | &mut Option\<Strong\<dyn I\>\> | |
+| IBinder | &SIBinder | — (not allowed) | `in` only |
+| ParcelFileDescriptor | &ParcelFileDescriptor | &mut ParcelFileDescriptor | `inout` only: a descriptor has no default value, so `out` is rejected |
+| An interface | &Strong\<dyn I\> | — (not allowed) | `in` only |
 | A generic parcelable `Foo<A, B>` | &Foo\<A, B\> | &mut Foo\<A, B\> | The arguments follow the type everywhere it appears; see [Generic Parcelables](./aidl-parcelable.md#generic-parcelables) |
 
 Here is an AIDL interface that exercises the primitive types:
@@ -147,13 +147,13 @@ The `@nullable` annotation can also be applied to `String`, `IBinder`, and parce
 
 AIDL parameters have a direction tag that controls how data flows between client and service. This affects both the wire format (what data is serialized into the Binder transaction) and the generated Rust method signatures.
 
-### `in` (default)
+### `in`
 
-Data flows from the client to the service. This is the default direction and does not need to be specified explicitly (though you can write it for clarity). In Rust, `in` parameters are passed by value for primitives or by reference for complex types like arrays and strings.
+Data flows from the client to the service. A type that can only be `in` — a primitive, `String`, an enum, `IBinder`, an interface — takes no tag. An array, a `List`, a parcelable or a union must name its direction, as in AOSP: the generator rejects one with no tag. In Rust, `in` parameters are passed by value for primitives or by reference for complex types like arrays and strings.
 
 ```aidl
-void Process(in int[] data);   // explicit 'in'
-void Process(int[] data);      // same as above, 'in' is the default
+void Process(in int[] data);   // an array names its direction
+void SetLevel(int level);      // a primitive is always 'in'
 ```
 
 For primitive types like `int` and `boolean`, the `in` direction simply means the value is copied into the Binder transaction. For complex types like arrays, a slice reference (`&[T]`) is used so the data is serialized without requiring the caller to give up ownership.
@@ -178,7 +178,7 @@ void Transform(inout int[] data);
 
 Use `inout` when the service needs to read the existing value and modify it in place. Prefer `in` or `out` when data only needs to flow in one direction, as this avoids unnecessary serialization overhead.
 
-> **Note**: Primitive types (`boolean`, `byte`, `char`, `int`, `long`, `float`, `double`) and `String` cannot carry an `out`/`inout` direction tag — the generator rejects it. As scalar (or, for `String`, value-typed) parameters they only ever flow `in`. Direction tags are meaningful only for arrays and parcelable types.
+> **Note**: Primitive types (`boolean`, `byte`, `char`, `int`, `long`, `float`, `double`) and `String` cannot carry an `out`/`inout` direction tag — the generator rejects it. As scalar (or, for `String`, value-typed) parameters they only ever flow `in`. Direction tags are meaningful only for arrays, `List`s, parcelables and unions.
 
 ## Builtin AOSP Types
 

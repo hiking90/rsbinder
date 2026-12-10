@@ -67,8 +67,9 @@ is the error of the first `to_vec`, `read_into` or `mapped`, where AOSP
 
 Two properties make it the right default for "a big lump of bytes":
 
-- **The transport decides, not your code.** Where fds cannot travel — vsock,
-  TLS, or a data-only parcel — the payload simply goes inline, as AOSP does
+- **The transport decides, not your code.** Where fds cannot travel — an RPC
+  session without the `Unix` fd mode (vsock, TLS and TCP always), or a
+  data-only parcel — the payload simply goes inline, as AOSP does
   when `mAllowFds` is false. There is nothing to configure and no error to
   handle. `Parcel::allow_fds()` answers the same question if you want to know
   in advance.
@@ -348,14 +349,14 @@ shm_client: frame #5 @ offset 0 …          ← a recycled block
 
 ## What the kernel enforces
 
-| property | Linux / Android (memfd) | macOS (POSIX shm) |
-|---|---|---|
-| size cannot change after creation | `F_SEAL_SHRINK \| F_SEAL_GROW` | inherent: one `ftruncate` only |
-| read-only for peers (`FLAG_READ_ONLY`, `seal_read_only`) | `F_SEAL_FUTURE_WRITE` | the owner exports an `O_RDONLY` fd |
-| receiver can verify | `F_GET_SEALS` | `fcntl(F_GETFL)` |
+| property | Linux / Android (memfd) | FreeBSD (memfd) | macOS (POSIX shm) |
+|---|---|---|---|
+| size cannot change after creation | `F_SEAL_SHRINK \| F_SEAL_GROW` | `F_SEAL_SHRINK \| F_SEAL_GROW` | inherent: one `ftruncate` only |
+| read-only for peers (`FLAG_READ_ONLY`, `seal_read_only`) | `F_SEAL_FUTURE_WRITE` | the owner exports a duplicate fd whose capsicum rights allow reading only | the owner exports an `O_RDONLY` fd |
+| receiver can verify | `F_GET_SEALS` | `F_GET_SEALS`, and the fd's rights for read-only | `fcntl(F_GETFL)` |
 
 `MemoryHeapBase::seals()` reports these as the same `SEAL_*` bits on every
 platform, and `MappedHeap::from_fd_strict` rejects a sender whose claims
-the kernel does not back. One macOS difference to know: sealing read-only
+the kernel does not back. One macOS and FreeBSD difference to know: sealing read-only
 *after* a writable fd was already handed out does not revoke that fd —
 create the region with `FLAG_READ_ONLY` when peers must never write.

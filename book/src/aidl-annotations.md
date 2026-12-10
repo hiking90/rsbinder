@@ -34,7 +34,7 @@ pub struct Point {
 | `PartialEq` | Enables equality comparison |
 | `Copy` | Enables bitwise copy (fixed-size types only) |
 
-These are the most common choices, but the list is not exhaustive: as in AOSP, the generator passes through any `Name=true` identifier as a derive, so other derivable traits (`Eq`, `Hash`, `PartialOrd`, `Ord`, ...) work the same way.
+The generator accepts AOSP's seven: `Copy`, `Clone`, `PartialOrd`, `Ord`, `PartialEq`, `Eq` and `Hash`. Any other name is an AIDL error ("unknown @RustDerive parameter").
 
 ### Why Clone Is Not Derived by Default
 
@@ -243,7 +243,7 @@ parcelable VintfData {
 
 In the upstream Android toolchain, VINTF-stable types are meant to contain only other VINTF-stable types so that their serialization format stays stable across independent system/vendor updates — critical for framework↔HAL compatibility.
 
-rsbinder's generator stamps the generated type or interface with `Stability::Vintf` and enforces the rule at compile time: a `@VintfStability` declaration that references a type which is not VINTF-stable is an error. AOSP enforces the same rule through `aidl_interface { stability: "vintf" }`; rsbinder has no such build mode and checks the references instead, which rejects the same contracts. A `@RustOnlyStableParcelable` is exempt, as AOSP exempts a stable-API parcelable, and a non-VINTF type may still use a VINTF one.
+rsbinder's generator stamps the generated type or interface with `Stability::Vintf` and enforces the rule at compile time: a `@VintfStability` declaration that references a type which is not VINTF-stable is an error. AOSP enforces the same rule through `aidl_interface { stability: "vintf" }`; rsbinder has no such build mode and checks the references instead, which rejects the same contracts. A parcelable declared with a `rust_type` is exempt, as AOSP exempts a stable-API parcelable, and a non-VINTF type may still use a VINTF one.
 
 A declaration nested inside a `@VintfStability` type is VINTF-stable too, matching AOSP's scoped lookup. At run time, `ParcelableHolder::set_parcelable` on a VINTF holder returns `BadValue` for a payload whose stability does not include VINTF.
 
@@ -324,7 +324,7 @@ exist so every method can declare its permission posture).
 | `@RustDerive` | parcelable, union | Adds `derive` attributes (`Clone`, `Copy`, `PartialEq`) |
 | `@Backing` | enum | Sets the backing integer type (`i8`, `i32`, `i64`) |
 | `@nullable` | field, param, return | Maps to `Option<T>` |
-| `@nullable(heap=true)` | field | `heap=true` is ignored; rsbinder boxes a field its own cycle analysis finds recursive |
+| `@nullable(heap=true)` | field | The field becomes `Option<Box<T>>`; a bare `@nullable` field on a cycle is boxed too, with a warning |
 | `@utf8InCpp` | String | No effect in Rust (strings are always UTF-8) |
 | `@Descriptor` | interface | Overrides the wire descriptor string |
 | `@VintfStability` | parcelable, interface, type parameter | Stamps `Stability::Vintf`; every referenced type must be VINTF-stable (checked). On a type parameter (`Foo<@VintfStability T>`): the argument must be a `@VintfStability` declaration |

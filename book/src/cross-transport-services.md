@@ -98,7 +98,7 @@ tls://<host>:<port>[#<service>]             feature rpc-tls; IPv6 host in [ ]
 |---|---|
 | `add(name, svc)` | publish `svc` (anything `Into<SIBinder>`, e.g. `BnFoo::new_binder(..)`). Queued; `run` / `spawn` register it after checking the options (kernel: with the service manager, once the thread pool is up; RPC: in the server's directory). |
 | `with(\|o\| ..)` | set [`ServeOptions`](#options) |
-| `run()` | serve and block. Kernel: start the thread pool and join it (never returns normally). RPC: the accept loop, until shut down. |
+| `run()` | serve and block. Kernel: start the thread pool and join it (never returns normally). RPC: the accept loop on this thread; it returns only if accepting fails for good, and nothing outside can stop it — a server that must be stopped uses `spawn()`. |
 | `spawn()` | serve in the background; returns a `ServerGuard`. RPC: dropping the guard (or `ServerGuard::stop_and_join()`) ends the server — every session is closed and the threads are joined. Kernel: the guard is inert (the process thread pool has no shutdown). |
 
 Kernel `serve(Uri::kernel())` initializes the process-wide `ProcessState`
@@ -228,9 +228,10 @@ An option that does not apply to the transport (a TLS config on kernel
 binder, `call_restriction` on a Unix socket) is **`BadValue` at
 `run`/`spawn`/`open` time**, with a log line naming the option — never
 silently ignored. A kernel setting that *does* apply but the process cannot
-honor — a thread count or driver against a `ProcessState` already
+honor — a driver or mapping size against a `ProcessState` already
 initialized with another value — is refused the same way, at `serve()` for
-the `KernelEndpoint` form. So is a `Uri` whose string form could not carry
+the `KernelEndpoint` form. A client's thread count that differs is refused
+at `open`; a server's is applied at `run`/`spawn`, as above. So is a `Uri` whose string form could not carry
 it: a relative Unix path, an empty abstract name, TLS host or service name,
 or a kernel endpoint with `WireProfile::Android13Plus`. Users who want that
 checked at compile time use the low-level types directly.
@@ -430,7 +431,8 @@ callback connection dies. Read them where you act, not once at startup.
 ## Async
 
 Under the `tokio` feature, `rsbinder::connect_async::<dyn IHelloAsync<Tokio>>(uri).await`
-runs the connect on `spawn_blocking`. Async servers pass
+runs an RPC connect on `spawn_blocking`; on kernel binder the wait is
+`wait_for_interface_async`, which holds no blocking-pool thread. Async servers pass
 `BnHello::new_async_binder(impl, TokioRuntime(handle))` to `add` and use
 `spawn()` (never `run()`) from inside a runtime — see
 [Async Service](./async-service.md).

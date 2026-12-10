@@ -64,9 +64,9 @@ tweaks; wire formats are already locked.
   `dump`, supervisor integration, and the `rsb` CLI — the
   configuration file format is settling with them.
 - **macOS first-class support** (plan 2-9 Phase A+B).
-- **Entry API (new in 0.11.0)** — `serve`, `connect`, `connect_async`,
-  `Client`, `Server`, `ServerGuard`, `ServeOptions`, `ClientOptions`,
-  `Endpoint`. Replaced the `rsbinder::service` facade. The URI grammar and the
+- **Entry API (new in 0.11.0)** — `serve`, `connect`, `connect_binder`,
+  `connect_async`, `connect_async_with`, `Client`, `Server`, `ServerGuard`,
+  `ServeOptions`, `ClientOptions`, `Endpoint`, `Uri`. Replaced the `rsbinder::service` facade. The URI grammar and the
   two option structs are what may still change.
 - **Interface macros (new in 0.11.0, `macros` feature)** —
   `#[rsbinder::interface]`, `#[derive(Parcelable)]`, `#[derive(BinderEnum)]`.
@@ -217,8 +217,8 @@ tweaks; wire formats are already locked.
   `add_frozen_state_change_callback` returns `InvalidOperation`
   (`tests/tests/freeze_kernel.rs`).
 - **`RpcClientConfig` (new in 0.12.0)** — one android-13+ client configuration
-  for every transport (`unix`, `unix_abstract`, `vsock`, `tls`, `tcp_debug`,
-  `new`), with `incoming_connections` and `outgoing_connections` on all of
+  for every transport (`unix`, `unix_abstract`, `unix_fd`, `vsock`, `tls`,
+  `tcp_debug`, `new`), with `incoming_connections` and `outgoing_connections` on all of
   them. It is the only config the android-13+ multi-connection setup takes.
 - **AIDL compiler, beyond the Stable entry points** —
   `Builder::{dest_dir, hash}` and the public `render` module, the seam
@@ -237,7 +237,7 @@ cycle.
 | `rpc-vsock` | `VsockTransport` — host↔VM | Linux/Android only; loopback testing requires `vsock_loopback.ko`. |
 | `rpc-tls` | TLS over rustls, socket-orthogonal (tcp / unix / vsock) | Hermetic green; the `StreamOwned` decoupling (plan 2-15) has landed. Real-`libbinder` STAGE3 not yet attempted — stock emulator images ship no `libbinder_tls`. |
 | `broker` (`rsbinder`, `rsbinder-tools`) | A user-space broker in the binder driver's place, for a system without one: `ProcessState::init` on a socket path, `ProcessState::init_on_broker`, `DEFAULT_BROKER_PATH`, `rsb_hub --socket`, `rsb --socket`. See [Without a Binder Driver](./userspace-broker.md). | Runs the driver-backed test suites on Linux and on FreeBSD 15.1 (`scripts/run_broker_suite.sh`); Linux CI runs the three-process test and the broker's unit tests, and `integration-test.yml` runs the suite on Linux and in a FreeBSD 15.1 VM. The frames between a process and the broker are rsbinder's own and may change in any release: no `libbinder` gate applies, and both ends are built from one release. A release that changes them raises `wire::VERSION`, and the broker refuses a process of another version. The broker is the crate `rsbinder-broker`, published at the workspace version. |
-| `topic` (`rsbinder-tools`) | `rsb_hub`'s registry of topic names: `[[topic]]` and `[global] topics` in its configuration, the reserved name `rsbinder.topic.registry`, `rsb topics`. See [Service Manager](./service-manager.md#topic-names). | Linux CI runs `rsbinder-tools`' unit tests with the feature and `tests/scripts/run_topic_registry_ac.sh` against a real hub. The configuration keys change with the registry, as `rsbinder-topic`'s AIDL does. |
+| `topic` (`rsbinder-tools`) | `rsb_hub`'s registry of topic names: `[[topic]]` and `[global] topics` in its configuration, the reserved name `rsbinder.topic.registry`, `rsb topics` and `rsb topic list|stat|hz|echo|record`. See [Service Manager](./service-manager.md#topic-names). | Linux CI runs `rsbinder-tools`' unit tests with the feature and `tests/scripts/run_topic_registry_ac.sh` against a real hub. The configuration keys change with the registry, as `rsbinder-topic`'s AIDL does. |
 | `rsbinder-topic` (crate) | Topics: one publisher, many subscribers over kernel binder, records in shared memory the subscribers map read-only (`Publisher`, `Subscriber`, `NamedSubscriber`, loans and `Sample`). See [Topics](./topics.md). | Linux CI runs its unit and two-process tests; loom models and Miri run in the local gate. The Android CI matrix does not run it yet. The subscription AIDL and the memory layout are rsbinder's own, so no `libbinder` gate applies: the layout version is checked at each subscription, and a peer of another version is refused. Versioned on its own, from 0.1.0; each release requires one `rsbinder` release exactly. |
 
 ## Non-goals

@@ -104,13 +104,14 @@ peers; peers of either release still subscribe to each other.
 
 - **`rsbinder-topic` (breaking): topics over a Unix domain socket are gone.**
   The feature `uds`, the modules `uds` and `registry::uds` (`UdsResolver`,
-  `UdsRegistry`, `SocketDir`, `ResolverOptions`), `SubscriberBuilder::connect`
-  and `connect_with`, the example `topic_uds`, and the AIDL types
+  `UdsRegistry`, `SocketDir`, `ResolverOptions`, `uds::subscribe`,
+  `uds::subscribe_with`, `uds::serve`), the example `topic_uds`, and the AIDL types
   `ITopicUdsRegistry`, `ITopicAddressWatcher`, `TopicAddress` and
   `TopicAllocation` are removed, and `RegistryStats::pending` with them.
   `rsb_hub --topic-socket` and `--topic-socket` of `rsb_service topics` and
   `rsb_service topic` are removed too: `rsbinder-tools`' feature `rpc` no
-  longer adds a mode to the hub. A topic's names are those of a binder
+  longer adds a mode to the hub, and `config::unused_on_a_topic_socket` is
+  removed. A topic's names are those of a binder
   device. Names on a socket could be made to look like kernel binder's but
   not to behave as they do (a binder cannot leave the RPC session it arrived
   on, and a caller is known per connection, not per call), so they are not
@@ -236,7 +237,7 @@ peers; peers of either release still subscribe to each other.
   `config::Policy::group_could_grant` and `config::TopicPolicy::group_could_grant`
   take the caller's uid as a third argument.
 - `rsbinder-tools`: `config::Enforcer::check_in` takes the place of
-  `check_uid_in`, `check_caller_in` and `check_asked_in`; its last argument,
+  `check_uid_in` and `check_caller_in`; its last argument,
   an `nss::Origin`, says whether the identity called or was asked about.
   `Enforcer::subject_for` and `config::Subject::uid_only` are removed.
 - `rpc::transport::RpcTransport` has no `send_frame`, `recv_frame`,
@@ -286,8 +287,9 @@ peers; peers of either release still subscribe to each other.
     asked about; the set read for a uid asked about is the one that uid's
     first call starts from. `nss::Origin` names the two kinds;
     `GroupCache::gids_of` and `revalidate_of` take it (`gids_for` and
-    `revalidate` are a caller's), `config::Enforcer::check_asked_in` judges an
-    identity asked about, and `GroupCache::held` and `Enforcer::held_uids`
+    `revalidate` are a caller's), `config::Enforcer::check_in` with
+    `Origin::Asked` judges an identity asked about, and `GroupCache::held` and
+    `Enforcer::held_uids`
     count the uids of each kind.
 - Shell commands (plan 24): AOSP's `SHELL_COMMAND_TRANSACTION`, the
   transaction under `adb shell cmd <service> <args>`, on kernel binder, the

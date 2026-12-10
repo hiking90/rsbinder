@@ -28,7 +28,7 @@ $ cd ~/rpmbuild/BUILD/kernel-*/linux-*
 $ make menuconfig
 
 # Enable the following options:
-# General setup -> Android support (CONFIG_ANDROID=y)
+# Device Drivers -> Android (a kernel before 6.0 also needs CONFIG_ANDROID=y)
 # CONFIG_ANDROID_BINDER_IPC=y
 # CONFIG_ANDROID_BINDERFS=y
 
@@ -77,7 +77,7 @@ $ cp /boot/config-$(uname -r) .config
 
 # Modify config to enable binder
 $ make menuconfig
-# Enable CONFIG_ANDROID=y, CONFIG_ANDROID_BINDER_IPC=y, CONFIG_ANDROID_BINDERFS=y
+# Enable CONFIG_ANDROID_BINDER_IPC=y, CONFIG_ANDROID_BINDERFS=y (and CONFIG_ANDROID=y before 6.0)
 
 # Build and install
 $ make -j$(nproc)

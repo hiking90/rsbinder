@@ -27,7 +27,7 @@ versions refuse each other (`ITopic::ERROR_VERSION`).
 | Receivers | any number | one | one per registration |
 | Who allocates the shared memory | the publisher, once for all | the consumer | none: every value is a transaction |
 | A receiver that falls behind | on an event topic loses the oldest records (`RecvError::Lagged`), or with backpressure holds the publisher up to a timeout and is then taken out; on a state topic skips to the newest value | holds the sender back; nothing is lost | calls queue in the receiver's async buffer, and fail once it is full |
-| Transports | kernel binder; names through it alone | kernel binder and RPC | kernel binder and RPC |
+| Transports | kernel binder, or a Unix-socket RPC session that passes fds; names through kernel binder alone | kernel binder and RPC | kernel binder and RPC |
 
 A topic suits values that many processes read and where the newest matters
 more than every one: sensor readings, frames, state that keeps changing. A
@@ -152,8 +152,9 @@ loop {
 A subscriber tells its publisher when it drops a subscription, which wakes the
 wait at once, and a subscriber process that dies is seen through binder. One
 that does not tell (an `rsbinder-topic` 0.1 subscriber) is seen at the next
-publish, or when the wait starts or times out. `wait_subscribers_async` is the
-same for a future, with no thread of its own.
+publish, or when the wait starts or times out. `wait_subscribers_async` (feature `tokio`) is the
+same for a future, with no thread of its own and no timeout: wrap it in
+`tokio::time::timeout` for one.
 
 ## Event topics and state topics
 

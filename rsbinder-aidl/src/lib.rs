@@ -79,8 +79,8 @@
 //! `boolean`, `char` and constant arrays are deliberate rsbinder extensions,
 //! as `List<int>` is.
 //!
-//! Not checked: a nested type named `Vec`, `Box`, `Option`, `String`,
-//! `Default`, `std` or `rsbinder`. The generated code spells those names
+//! Not checked: a nested type named `rsbinder`, or `Box` in an interface with
+//! async codegen. The generated code spells those names
 //! without a path next to the nested type's module, so the name resolves to
 //! the nested type and the generated file fails with a rustc error instead of
 //! an AIDL diagnostic; give the nested type another name. A generic

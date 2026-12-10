@@ -111,8 +111,8 @@ Each function in this lifecycle serves a specific purpose:
 
 ## Multiple Services in One Process
 
-A single process can host multiple Binder services. The test suite registers four
-distinct services in one binary. Each service gets its own struct, its own `Interface`
+A single process can host multiple Binder services. The test suite registers several
+distinct services in one binary; the excerpt below shows four. Each service gets its own struct, its own `Interface`
 and AIDL trait implementations, and its own registration call:
 
 ```rust
@@ -329,12 +329,12 @@ impl DeathRecipient for MyDeathRecipient {
 }
 
 let recipient = Arc::new(MyDeathRecipient);
-service.as_binder().link_to_death(
-    Arc::downgrade(&(recipient as Arc<dyn DeathRecipient>))
-)?;
+service.link_to_death_arc(&recipient)?;
 ```
 
-To stop receiving notifications, call `unlink_to_death` with the same weak reference.
+The link holds the recipient weakly, so keep `recipient` alive for as long as
+the notification matters. To stop receiving notifications, call
+`unlink_to_death_arc(&recipient)`.
 
 `binder_died` arrives as an inbound binder command, so it too needs the thread
 pool running in the client.

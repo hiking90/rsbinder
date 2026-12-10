@@ -61,8 +61,9 @@ The additions and fixes themselves are listed in
 - `hub::ServiceManager` is `#[non_exhaustive]`. A `match` on the value
   `hub::default()` returns needs a `_` arm; one that names every variant of
   your build no longer compiles. An `if let` on one variant is unchanged.
-- A type that implements the generated `hub::android_16::IServiceManager`,
-  `IServiceManagerAsync` or `IServiceManagerAsyncService`, that is a service
+- A type that implements the generated `hub::android_16::IServiceManager`, or
+  `IServiceManagerAsync` or `IServiceManagerAsyncService` of
+  `hub::android_16::android::os::IServiceManager`, that is a service
   manager of your own, has one more method to implement:
   `checkServiceAccess(&CallerContext, name, permission)`, which
   `android-16.0.0_r3` appended. Return `Err(StatusCode::UnknownTransaction.into())`
@@ -160,13 +161,24 @@ The additions and fixes themselves are listed in
   `config::TopicPolicy::group_could_grant` take the caller's uid as a third
   argument: under `user/{uid}/*` no group lifts the deny of another uid's
   name, and the answer says so. Pass the uid the deny was judged for.
-
+- `config::Enforcer::check_in` takes the place of `check_uid_in` and
+  `check_caller_in`. It takes the configuration, the permission, the name, the
+  caller's identity and an `nss::Origin`; a call that was `check_uid_in` or
+  `check_caller_in` passes `Origin::Caller`. `Enforcer::subject_for` and
+  `config::Subject::uid_only` are removed.
 - `rsb_hub --topic-socket` and the `--topic-socket` option of
-  `rsb_service topics` and `rsb_service topic` are gone, with
+  `rsb topics` and `rsb topic` (`rsb_service` in 0.13.0) are gone, with
   [topics over a Unix socket](#topics-over-a-unix-socket). The feature `rpc`
   of `rsbinder-tools` no longer adds a mode to the hub, and
   `config::unused_on_a_topic_socket` is removed. Run the hub on a binder
   device.
+
+## `rsbinder-aidl`
+
+- `Generator::pre_register_enums` is removed. It did nothing: delete the call.
+- `Namespace::push_ns`, `ConstExpr::set_raw_expr`, `VariableDecl::member_init`
+  and `Generic::to_value_type` are removed, with no replacement: the generator
+  did not call them.
 
 The sections below are about `rsbinder-topic`.
 
@@ -174,8 +186,8 @@ The sections below are about `rsbinder-topic`.
 
 The feature `uds` and everything behind it are removed: the modules `uds` and
 `registry::uds` (`UdsResolver`, `UdsRegistry`, `SocketDir`, `ResolverOptions`,
-`uds::serve`, `uds::status`), `SubscriberBuilder::connect` and `connect_with`,
-the example `topic_uds`, the AIDL types `ITopicUdsRegistry`,
+`uds::Endpoint`, `uds::Options`, `uds::subscribe`, `uds::subscribe_with`,
+`uds::serve`), the example `topic_uds`, the AIDL types `ITopicUdsRegistry`,
 `ITopicAddressWatcher`, `TopicAddress` and `TopicAllocation`, and
 `RegistryStats::pending`. A topic's names are those of a binder device: the
 service manager's, or a registry's found through it.

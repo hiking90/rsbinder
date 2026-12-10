@@ -88,8 +88,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let service = BnMyService::new_async_binder(MyAsyncService::default(), rt);
 
     // `serve(Uri::kernel())` initializes the kernel `ProcessState`; `add`
-    // registers with the service manager. `spawn` starts the binder thread
-    // pool and returns — unlike `run`, which joins it and never comes back.
+    // queues the name. `spawn` starts the binder thread pool, registers the
+    // names with the service manager and returns — unlike `run`, which joins
+    // the pool and never comes back.
     // Swap the `Uri` for `Endpoint::unix("/tmp/my.sock")` to serve the same
     // service over RPC; nothing else in this file changes, but rsbinder then
     // needs `features = ["rpc"]`.
@@ -200,9 +201,11 @@ running:
 | A current-thread runtime with nobody parked in it | **never returns**, for a handler that awaits any of the three above. One that needs none of them — ready on the first poll, or suspending only on `yield_now` — still completes |
 
 `spawn_blocking` is not in that set: the blocking pool runs independently of the
-scheduler, so awaiting one completes here too. That is what makes an *outbound* call to
-another service work from a handler on a current-thread handle — rsbinder issues those
-through `spawn_blocking` — where a `tokio::spawn`ed task in the same place would hang.
+scheduler, so awaiting one completes here too. An *outbound* call to another service
+works from a handler on a current-thread handle as well, where a `tokio::spawn`ed task in
+the same place would hang: it runs inline on the handler's thread (see
+[A call made inside a handler runs inline](#a-call-made-inside-a-handler-runs-inline)),
+so it needs neither the scheduler nor the blocking pool.
 
 The cost is one core release per call made from a worker thread; from the other running
 positions the call is inline. A released core is offered to the `spawn_blocking` pool,
@@ -680,12 +683,13 @@ macro_rules! impl_repeat {
   owning thread stays parked in `Runtime::block_on`; park it elsewhere and nothing runs
   that runtime — no error, just a handler that never returns the moment it awaits a
   timer, IO, or a task it spawned there. An RPC server that calls `run()` parks it
-  elsewhere by definition. A current-thread handle also rules out reaching a second local
-  service through a sync handle from inside a handler.
-- **Never block inside an async method.** A CPU-bound or blocking call belongs
-  in `tokio::task::spawn_blocking`, and a call to another binder service
-  belongs behind `into_async::<Tokio>()` — a blocking proxy call from an async
-  method stalls the executor thread.
+  elsewhere by definition.
+- **Never block a runtime thread.** A CPU-bound or blocking call belongs
+  in `tokio::task::spawn_blocking`, and in a task on the runtime a call to
+  another binder service belongs behind `into_async::<Tokio>()` — a blocking
+  proxy call there stalls the executor thread. Inside a handler the call runs
+  inline on the handler's thread either way (see
+  [A call made inside a handler runs inline](#a-call-made-inside-a-handler-runs-inline)).
 - **Budget threads in both directions.** Outbound, each async call in flight holds one
   blocking-pool thread until the reply lands; that thread talks to the driver but is not
   a looper, so it does not come out of *your* `max_threads` — it spends one of the

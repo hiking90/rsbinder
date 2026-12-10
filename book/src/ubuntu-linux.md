@@ -34,9 +34,8 @@ $ cp /boot/config-$(uname -r) .config
 # Configure kernel with binder support
 $ make menuconfig
 
-# Navigate to: General setup -> Enable Android support
-# Enable:
-# CONFIG_ANDROID=y
+# Navigate to: Device Drivers -> Android
+# Enable (a kernel before 6.0 also needs CONFIG_ANDROID=y):
 # CONFIG_ANDROID_BINDER_IPC=y
 # CONFIG_ANDROID_BINDERFS=y
 
@@ -74,7 +73,7 @@ $ sudo rsb_device binder --group binder --mode 0660
 
 1. **Module not found**: Ensure your kernel was built with binder support enabled
 2. **Permission denied**: Make sure you're using sudo for device creation
-3. **Kernel too old**: The binder driver was mainlined in kernel 4.17, but binderfs (used by `rsb_device`) requires kernel 5.0+
+3. **Kernel too old**: The binder driver has been in mainline since kernel 3.19, but binderfs (used by `rsb_device`) requires kernel 5.0+
 
 ### Getting Help:
 
