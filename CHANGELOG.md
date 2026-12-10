@@ -13,6 +13,8 @@ This changelog starts at 0.9.0. For earlier releases, see the
 
 ## [Unreleased]
 
+## [0.14.0]
+
 ### Migrating from 0.13.0
 
 Each item below breaks a build against rsbinder 0.13.0 or `rsbinder-topic`
@@ -332,7 +334,7 @@ peers; peers of either release still subscribe to each other.
 - **Experimental:** feature `broker` (off by default, plan 21). On a system
   without the binder driver, `ProcessState::init` on the path of a Unix
   socket connects to a user-space broker (the new crate `rsbinder-broker`,
-  published at the workspace version) that does the driver's work between
+  0.1.0, with a version of its own) that does the driver's work between
   processes; a device node is the driver as before. Everything above the driver is the same code: proxies,
   native objects, `Parcel`, death notifications, file descriptors, the
   thread pool. `ProcessState::init_on_broker` is for the process the broker
@@ -3493,7 +3495,8 @@ A large body of correctness work from multiple review and audit rounds
 - Addressed RUSTSEC-2025-0134 by replacing `rustls-pemfile` with
   `rustls-pki-types`.
 
-[Unreleased]: https://github.com/hiking90/rsbinder/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/hiking90/rsbinder/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/hiking90/rsbinder/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hiking90/rsbinder/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/hiking90/rsbinder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hiking90/rsbinder/compare/v0.10.0...v0.11.0

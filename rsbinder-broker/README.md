@@ -17,7 +17,8 @@ both.
 The frames may change in any release. A release that changes them raises
 `wire::VERSION`, and the broker refuses a process that speaks another one, so
 build the broker (`rsb_hub`) and the processes that connect to it from one
-release.
+release. The crate's version is its own, not `rsbinder`'s; see the
+[stability tiers](https://hiking90.github.io/rsbinder/stability-tiers.html).
 
 What is here:
 

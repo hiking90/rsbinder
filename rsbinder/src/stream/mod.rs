@@ -102,7 +102,8 @@
 //!
 //! # Two transports
 //!
-//! **Kernel binder** (Linux and Android, also two ends in one process):
+//! **Kernel binder** (Linux and Android, FreeBSD through the broker, also
+//! two ends in one process):
 //! the endpoint carries a **ring**, a synchronized Fast Message Queue of
 //! bytes ([`crate::fmq`]) that the consumer allocates, sealed and charged
 //! to its own process, and the producer maps. Items are written into it
@@ -142,7 +143,7 @@
 //! ends.
 //!
 //! Which one a stream gets is the consumer's peer: a kernel proxy makes a
-//! ring, and so does a local object on Linux and Android; an RPC proxy
+//! ring, and so does a local object on Linux, Android and FreeBSD; an RPC proxy
 //! makes a sink-only endpoint, and so does a local object elsewhere. A
 //! consumer may opt an RPC peer into the ring
 //! ([`ReceiverPolicy::ring_use`], [`RingUse::AlsoUnixRpc`]) when the
@@ -320,7 +321,8 @@ pub const END_RESERVE: usize = 256;
 /// Where a [`Receiver`] puts its stream on a ring: the peer has to be able
 /// to map the consumer's memory and be woken through it (plan 10-7c).
 ///
-/// The ring needs Linux or Android (an OS shared-memory fd and futex). A
+/// The ring needs Linux, Android or FreeBSD (an OS shared-memory fd and a
+/// wait on a word of it). A
 /// stream that does not get one runs on the RPC path's calls instead, and
 /// [`Receiver::uses_ring`] tells which it got.
 #[non_exhaustive]
@@ -1738,7 +1740,7 @@ impl<T: Deserialize> Receiver<T> {
     /// to be called, or the binder an uploading client passed (see the
     /// [module docs](self#the-endpoint-and-the-call-that-opens-a-stream)).
     /// It picks the transport: a kernel proxy makes a ring endpoint, and so
-    /// does a local object on Linux and Android; an RPC proxy makes a
+    /// does a local object on Linux, Android and FreeBSD; an RPC proxy makes a
     /// sink-only one, unless the policy opts in ([`RingUse::AlsoUnixRpc`])
     /// and the session can carry a ring; a local object elsewhere makes a
     /// sink-only one too. And it is

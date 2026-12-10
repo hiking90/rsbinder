@@ -25,7 +25,8 @@
 //! no process chooses another transport for one of them. [`system`] and [`session`] initialize
 //! the process's [`ProcessState`] on the default device when nothing has, and fail with
 //! [`StatusCode::NameNotFound`] on a machine with no binder device, for which this module has
-//! no transport yet. A device that exists and cannot be opened is that open's error, a
+//! no transport yet. With feature `broker`, a process with no device goes to the broker's
+//! socket (`DEFAULT_BROKER_PATH`) in its place. A device that exists and cannot be opened is that open's error, a
 //! permission one for instance: the process takes no part in the bus until the device's mode or
 //! group lets it in.
 //!

@@ -6,7 +6,8 @@
 # reads them, so a version bump leaves them behind. This script sets the version in each such line
 # to the major.minor of the manifest it names: `[workspace.package] version` for `rsbinder`,
 # `rsbinder-aidl`, `rsbinder-macros` and `rsbinder-fmq`, `rsbinder-topic/Cargo.toml` for
-# `rsbinder-topic`. A line is recognized only in those two forms with a plain number; one with an
+# `rsbinder-topic`, `rsbinder-broker/Cargo.toml` for `rsbinder-broker`. A line is recognized only
+# in those two forms with a plain number; one with an
 # operator (`"=0.13.0"`) or a path is left alone. CHANGELOG.md and book/src/migrating-*.md describe
 # past releases and are not read.
 #
@@ -29,26 +30,28 @@ major_minor() {
 
 workspace=$(major_minor Cargo.toml '^\[workspace\.package\]')
 topic=$(major_minor rsbinder-topic/Cargo.toml '^\[package\]')
-if [ -z "$workspace" ] || [ -z "$topic" ]; then
-    echo "$0: no X.Y.Z version in Cargo.toml [workspace.package] or rsbinder-topic/Cargo.toml" >&2
+broker=$(major_minor rsbinder-broker/Cargo.toml '^\[package\]')
+if [ -z "$workspace" ] || [ -z "$topic" ] || [ -z "$broker" ]; then
+    echo "$0: no X.Y.Z version in Cargo.toml [workspace.package], rsbinder-topic/Cargo.toml or rsbinder-broker/Cargo.toml" >&2
     exit 1
 fi
 
 # One expression per version source; the leading class keeps `my-rsbinder = ..` out.
 expr_workspace='s/(^|[^A-Za-z0-9_-])(rsbinder(-aidl|-macros|-fmq)? = (\{ *version = )?")[0-9]+(\.[0-9]+)*"/\1\2'"$workspace"'"/g'
 expr_topic='s/(^|[^A-Za-z0-9_-])(rsbinder-topic = (\{ *version = )?")[0-9]+(\.[0-9]+)*"/\1\2'"$topic"'"/g'
+expr_broker='s/(^|[^A-Za-z0-9_-])(rsbinder-broker = (\{ *version = )?")[0-9]+(\.[0-9]+)*"/\1\2'"$broker"'"/g'
 
 stale=""
 for f in $(git ls-files '*.md' '*/src/lib.rs' ':!CHANGELOG.md' ':!book/src/migrating-*.md'); do
-    if sed -E -e "$expr_workspace" -e "$expr_topic" "$f" | cmp -s "$f" -; then
+    if sed -E -e "$expr_workspace" -e "$expr_topic" -e "$expr_broker" "$f" | cmp -s "$f" -; then
         continue
     fi
     if [ -n "$check" ]; then
-        sed -E -e "$expr_workspace" -e "$expr_topic" "$f" | diff -u "$f" - || true
+        sed -E -e "$expr_workspace" -e "$expr_topic" -e "$expr_broker" "$f" | diff -u "$f" - || true
         stale=1
     else
         # `-i.bak` is the in-place form GNU and BSD sed both take.
-        sed -i.bak -E -e "$expr_workspace" -e "$expr_topic" "$f"
+        sed -i.bak -E -e "$expr_workspace" -e "$expr_topic" -e "$expr_broker" "$f"
         rm "$f.bak"
         echo "updated $f"
     fi
