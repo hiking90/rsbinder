@@ -2,11 +2,18 @@
 # Plan 21: callers at once, on the kernel driver and on a user-space broker.
 #
 #   bench/ipc-compare/broker.sh [repeats]
+#   SET=pubsub bench/ipc-compare/broker.sh [repeats]
 #
 # B7 (N callers of one server, 64 bytes, round trips) for N in 1 2 4 8 16, first against the
 # kernel binder device, then against `rsb_hub --socket` in a user and mount namespace where no
 # device is visible, as scripts/run_broker_suite.sh makes one. The same binaries run both: the
 # library picks the device when there is one and the socket when there is none.
+#
+# SET=pubsub is B3 on the two paths in place of B7: one publisher at 10 kHz to 1 and 8
+# subscribers, 64 B, 64 KiB and 1 MiB, through rsbinder-topic's ring (blocking and polling),
+# its loans (read in place and copied out) and oneway calls. A topic's records go through
+# shared memory, which the broker only hands over; a oneway call goes through the broker each
+# time. Its rows have no CPU share beside them, and its results go to <time>-broker-pubsub/.
 #
 # Beside each broker row goes how much of one CPU the broker's thread used while the row ran,
 # user and system, read from /proc: the broker is one thread, so near 100% it is what bounds
@@ -38,6 +45,12 @@ threads=${BROKER_THREADS:-1}
 # binder once and sleep (IDLE: on a broker, connections it waits on beside the callers').
 size=${SIZE:-64}
 idle=${IDLE:-0}
+# `calls` (B7) or `pubsub` (B3).
+set_name=${SET:-calls}
+case "$set_name" in
+    calls|pubsub) ;;
+    *) echo "broker.sh: unknown SET $set_name (calls, pubsub)" >&2; exit 2 ;;
+esac
 
 # thread_ticks PID NAME: user and system ticks of the threads called NAME, summed.
 thread_ticks() {
@@ -52,9 +65,34 @@ thread_ticks() {
     echo "$user $system"
 }
 
+# pubsub_rows PATH CSV: the B3 rows of one path. The path goes after the row's impl.
+pubsub_rows() {
+    local path=$1 csv=$2 n size wait touch
+    b3() {
+        "$bin" b3 "$@" --n "$n" --size "$size" --rate 10000 \
+            | sed "s/^\(b3,[^,]*\),/\1-$path,/" | tee -a "$csv"
+    }
+    for n in 1 8; do
+        for size in 64 65536 1048576; do
+            for wait in block poll; do b3 --impl rsb-topic --wait "$wait"; done
+            # A oneway call's payload is in the transaction, whose buffer ends below 1 MiB.
+            if [ "$size" -lt 1048576 ]; then b3 --impl rsb-oneway --wait block; fi
+            if [ "$size" -ge 65536 ]; then
+                for touch in no yes; do
+                    b3 --impl rsb-topic-loan --wait block --touch "$touch"
+                done
+            fi
+        done
+    done
+}
+
 # rows PATH HUB_PID CSV CPU: the B7 rows of one path, and the hub's threads beside each.
 rows() {
     local path=$1 hub_pid=$2 csv=$3 cpu=$4 n hz
+    if [ "$set_name" = pubsub ]; then
+        pubsub_rows "$path" "$csv"
+        return
+    fi
     hz=$(getconf CLK_TCK)
     for n in $callers; do
         local b0 m0 b1 m1 line
@@ -108,19 +146,30 @@ fi
 (cd "$root" && cargo build --release --quiet -p rsbinder-tools --features broker --bin rsb_hub)
 (cd "$here" && cargo build --release --quiet --features broker)
 
-out=$root/plans/21-broker-bench/$(date +%Y%m%d-%H%M%S)-broker
+suffix=broker
+if [ "$set_name" = pubsub ]; then suffix=broker-pubsub; fi
+out=$root/plans/21-broker-bench/$(date +%Y%m%d-%H%M%S)-$suffix
 mkdir -p "$out"
 {
     echo "date: $(date -Is)"
-    echo "set: broker, repeats: $repeats, callers: $callers, broker I/O threads: $threads"
+    if [ "$set_name" = pubsub ]; then
+        echo "set: broker-pubsub, repeats: $repeats, broker I/O threads: $threads"
+    else
+        echo "set: broker, repeats: $repeats, callers: $callers, broker I/O threads: $threads"
+    fi
     echo "git: $(git -C "$root" rev-parse --short HEAD) on $(git -C "$root" branch --show-current)," \
         "$(git -C "$root" status --short | wc -l) changed paths"
     echo "kernel: $(uname -r)"
     echo "binder driver: $([ -d /sys/module/rust_binder ] && echo rust_binder || echo C binder)"
     echo "cpu: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cpus"
     echo "governor: $governors"
-    echo "pinning: callers on cpus 2,3,4,5,6,7,0,8 in that order; the server, the hub and the" \
-        "broker are not pinned"
+    if [ "$set_name" = pubsub ]; then
+        echo "pinning: publisher cpu 1; subscribers cpus 2,3,4,5,6,7,0,8 in that order; the hub" \
+            "and the broker are not pinned"
+    else
+        echo "pinning: callers on cpus 2,3,4,5,6,7,0,8 in that order; the server, the hub and" \
+            "the broker are not pinned"
+    fi
     echo "rustc: $(rustc -V)"
     echo "loadavg: $(cat /proc/loadavg)"
 } > "$out/conditions.txt"
