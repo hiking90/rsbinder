@@ -426,13 +426,26 @@ const TMPFS_MAGIC: i128 = 0x0102_1994;
 /// [`share_read_only`](super::share_read_only), whose limit is on the fd,
 /// and [`write_refused`](super::write_refused) tells it.
 ///
-/// What that leaves the peer: it can give a page back to the system
-/// (`fspacectl(SPACECTL_DEALLOC)`, which FreeBSD does not count as a write).
-/// A later read of the page then finds zeros, and no signal is raised: the
-/// page is the peer's content changing, which an untrusted peer may do
-/// anyway. Whether a read of such a page can fail when the system is out of
-/// memory is not settled. FreeBSD's large-page shared memory
-/// (`shm_create_largepage`) is not told apart either; that is to check.
+/// What that leaves a peer that writes: it can give a page back to the
+/// system (`fspacectl(SPACECTL_DEALLOC)`, which [`Seals::WRITE`] would
+/// refuse), and it can hand over a memfd with pages nothing has written. A
+/// read of either page finds zeros and raises no signal: the page is the
+/// peer's content changing, which an untrusted peer may do anyway.
+///
+/// Such a read allocates a page. When memory is short the read does not
+/// fail: the kernel takes back pages of this kind that nothing has written,
+/// or kills a process, which it chooses by the memory each has mapped, the
+/// reader's mappings of the memfd included. A memfd with every page written
+/// does not change that. Memory a process holds in a memfd that nobody maps
+/// counts toward no process, so a peer can run the system out of memory
+/// with or without a hole, and bounding it is for the system's resource
+/// limits, not for a check of the fd.
+///
+/// A large-page memfd (`memfd_create` with `MFD_HUGETLB`) passes too. Its
+/// pages are allocated when it is sized, it gives no page back and does not
+/// shrink, and a mapping whose length is not a multiple of the large page is
+/// refused (`EINVAL`), so an access to one raises nothing an access to a
+/// memfd of small pages does not.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn verify_received(fd: BorrowedFd<'_>) -> Result<u64> {
     use crate::error::{os, EINVAL};
@@ -493,9 +506,7 @@ pub fn verify_received(_fd: BorrowedFd<'_>) -> Result<u64> {
     any(target_os = "linux", target_os = "android", target_os = "freebsd")
 ))]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    use super::super::RoBytes;
-    use super::super::{Bytes, Mapping, RoMapping};
+    use super::super::{Bytes, Mapping, RoBytes, RoMapping};
     use super::*;
     use crate::error::os;
     use crate::Error;
@@ -513,13 +524,11 @@ mod tests {
     }
 
     /// The whole of a read-only mapping, as one area.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn whole_ro(mapping: RoMapping) -> RoBytes {
         let len = mapping.len();
         mapping.carve().bytes(0, len).unwrap()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn byte_at(bytes: &RoBytes, index: usize) -> u8 {
         let mut byte = [0u8];
         bytes.load(index, &mut byte);
@@ -743,6 +752,89 @@ mod tests {
         let sparse = create(4 * page(), &CreateOptions::new("unit")).unwrap();
         add_seals(sparse.as_fd(), PEER_SEALS).unwrap();
         assert_eq!(verify_received(sparse.as_fd()).unwrap(), 4 * page());
+    }
+
+    /// `fspacectl(SPACECTL_DEALLOC)` over `len` bytes of `fd` from its start.
+    #[cfg(target_os = "freebsd")]
+    fn give_back(fd: BorrowedFd<'_>, len: u64) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let range = libc::spacectl_range {
+            r_offset: 0,
+            r_len: len as libc::off_t,
+        };
+        // SAFETY: `fd` is open for the call; `range` is live and the result range is not asked for.
+        let rc = unsafe {
+            libc::fspacectl(
+                fd.as_raw_fd(),
+                libc::SPACECTL_DEALLOC,
+                &range,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_hole_and_a_page_given_back_read_as_zeros_under_a_live_mapping() {
+        let fd = create(4 * page(), &CreateOptions::new("unit")).unwrap();
+        let owner = whole(Mapping::map(fd.as_fd(), 0, 4 * page()).unwrap());
+        add_seals(fd.as_fd(), PEER_SEALS).unwrap();
+        assert_eq!(verify_received(fd.as_fd()).unwrap(), 4 * page());
+        let reader = whole_ro(RoMapping::map(fd.as_fd(), 0, 4 * page()).unwrap());
+        assert_eq!(byte_at(&reader, 0), 0);
+        for index in 0..4 {
+            owner.store(index * page() as usize, &[7u8]);
+        }
+        assert_eq!(byte_at(&reader, 0), 7);
+        give_back(fd.as_fd(), 2 * page()).unwrap();
+        let read: Vec<u8> = (0..4)
+            .map(|index| byte_at(&reader, index * page() as usize))
+            .collect();
+        assert_eq!(read, [0, 0, 7, 7]);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_write_seal_refuses_giving_a_page_back() {
+        let fd = create(2 * page(), &CreateOptions::new("unit").populate(true)).unwrap();
+        add_seals(fd.as_fd(), Seals::WRITE | Seals::SHRINK).unwrap();
+        let refused = give_back(fd.as_fd(), page()).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_large_page_memfd_passes_and_holds_its_pages_from_the_start() {
+        use rustix::fs::MemfdFlags;
+        let mut sizes = [0usize; 2];
+        // SAFETY: `sizes` has room for the two entries asked for.
+        if unsafe { libc::getpagesizes(sizes.as_mut_ptr(), 2) } < 2 {
+            return;
+        }
+        let large = sizes[1] as u64;
+        let flags = MemfdFlags::HUGETLB | MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC;
+        let fd = rustix::fs::memfd_create("unit", flags).unwrap();
+        // Sizing it allocates the page; a system with no run of free memory that long has none.
+        match rustix::fs::ftruncate(&fd, large) {
+            Err(Errno::NOMEM) => return,
+            sized => sized.unwrap(),
+        }
+        add_seals(fd.as_fd(), PEER_SEALS).unwrap();
+        assert_eq!(verify_received(fd.as_fd()).unwrap(), large);
+        let refused = give_back(fd.as_fd(), large).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_eq!(
+            RoMapping::map(fd.as_fd(), 0, page()).err(),
+            Some(os(Errno::INVAL))
+        );
+        let reader = whole_ro(RoMapping::map(fd.as_fd(), 0, large).unwrap());
+        assert_eq!(byte_at(&reader, large as usize - 1), 0);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
