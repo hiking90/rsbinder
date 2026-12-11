@@ -52,6 +52,48 @@ that says what the row did (what it copied, what it lost).
 
 The head of `run.sh` lists the remaining sets.
 
+## What the publish-subscribe rows do
+
+rsbinder has three rows where iceoryx2 and D-Bus have one each. The first two
+are [rsbinder-topic](../../rsbinder-topic/README.md)'s two ways to carry a
+value, which the [book](https://hiking90.github.io/rsbinder/topics.html)
+describes in full.
+
+- **Topic ring.** The publisher copies the value into a ring in a sealed
+  memfd that every subscriber maps read-only, and each subscriber copies it
+  out: two copies of the value, and no call per record. A publish does not
+  wait, so the publisher may write over a record while a subscriber reads it;
+  the subscriber copies first and then checks that the record was still there.
+  There is no reading a ring's record in place.
+- **Topic loan.** The publisher borrows a slot of a pool, a second memfd, and
+  writes the value there; the ring carries a record that names the slot. A
+  subscriber pins the slot while it reads, and the publisher lends no pinned
+  slot, so the value can be read where it lies ("in place") or copied out.
+- **Oneway calls.** No shared memory: one binder transaction per subscriber
+  carries the value. It is what a callback interface does.
+
+**Why two.** The ring takes any value (an AIDL parcelable or bytes) with one
+mapping and no slot to pin and give back; at 64 B it is the fastest row of
+the table. The cost of its two copies grows with the value and the ring grows
+with it, until the ring no longer fits the cache. A loan read in place leaves
+the subscriber's copy out, at the price of a pool sized for the largest value
+and of bytes as the only kind of value. In these results the loan read in
+place is ahead of the ring from 64 KiB, and the loan copied out from 1 MiB;
+loans were not measured below 64 KiB.
+
+**Trust.** A subscriber does not trust its publisher by default. The pool is
+memory the publisher's process can write, and a publisher that broke the pin
+rule could change a slot under a reader. So an "in place" read and a "copy"
+of the default subscriber load the bytes with atomic loads into the
+subscriber's own memory: a misbehaving publisher can make it read wrong
+bytes, and nothing else. A subscriber that can answer for the publisher's
+process (its own system's service, not a less privileged process) calls
+`unsafe` `Subscriber::trust_publisher`; its samples are then `&[u8]` over the
+slot and its copies are plain memory copies. That is the "vouched" number in
+the tables, and it changes only the loan's rows: a ring's record is copied
+the same way with or without it. iceoryx2's subscriber reads its publisher's
+memory as the vouched subscriber does.
+
 ## Results
 
 Measured on 2026-12-11 with rsbinder 0.14.0 (`9c96a159`), release builds.
