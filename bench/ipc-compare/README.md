@@ -209,10 +209,62 @@ the payload where it lies; "copy" copies the whole payload out first.
 
 At 4 MiB rsbinder's publisher does not reach 10 kHz even when the subscribers
 read in place (8801 msg/s to one subscriber against iceoryx2's 10196), and
-neither side reaches it when they copy.
+neither side reaches it when they copy. The next section has the reason.
 
 Subscribers that poll keep the order: at 1 MiB to one subscriber, 17.0 against
 17.7 in place and 49.0 (vouched 33.9) against 63.8 copied.
+
+### Why the 4 MiB loan is the slower one
+
+Measured on 2026-12-12 on the same machine and build, by single rows
+(`ipc-compare b3 ...`; the head of `src/main.rs` has the arguments), three
+repeats each, the one-minute load average under 0.5.
+
+The time is in the publisher's copy into the slot, and what decides it is how
+many slots the publisher goes round. With `b3 --stages yes` each side reports
+its spans: at 4 MiB to one subscriber reading in place at 10 kHz, rsbinder's
+publisher takes 109.1 µs (p50) to write a value and goes round three slots,
+iceoryx2's 71.7 µs and two. Lending the slot, publishing it and waking the
+subscriber are each under 10 µs on both sides.
+
+The copy alone, one thread writing 4 MiB into K places of one mapping in turn
+(`ipc-compare places --size 4194304 --k K`), takes 72 µs with two places, 90
+with three and 128 with four: three slots and the buffer copied from are
+16 MiB, this CPU's L3. A pool in huge pages (`b3 --huge yes`,
+`PublisherBuilder::lend_huge_pages`) brings the row to one subscriber from
+113.7 to 97.5 that day, and the publisher to 10 kHz.
+
+rsbinder-topic's pool goes round three slots here by its rule for which slot
+to lend. Of the slots every subscriber has read past it lends the one published
+second last, not the last: the last is the one the subscribers just read, their
+cores still hold its lines, and a write has to take them back first. A
+subscriber that follows the publisher leaves two slots in turn. One that has
+not yet read the newest value, as here, where a 4 MiB write takes longer than
+the 100 µs between two of them, leaves three. iceoryx2's publisher went round
+two.
+
+The rule is a trade, and the value's size against the cache decides which side
+of it a topic is on. A build changed to lend the slot read last instead (it is
+not in the tree), to one subscriber:
+
+| Row | The pool's rule | The slot read last | iceoryx2 |
+| --- | ---: | ---: | ---: |
+| 1 MiB, vouched copy, 10 kHz | 38.0 | 72.6 | 72.3 |
+| 2 MiB, vouched copy, 10 kHz | 70.4 | 97.4 | 97.0 |
+| 4 MiB, vouched copy, 1 kHz | 282.6 | 235.3 | 249.9 |
+| 4 MiB, in place, 10 kHz | 116.0 | 81.5 | 81.0 |
+
+Unpaced, the pool's rule carries 10 to 60 % more values a second from 256 KiB
+to 2 MiB when the subscriber copies each out, and a third fewer at 4 MiB read
+in place. To eight subscribers the 2 MiB rows are already on the 4 MiB side.
+These sizes are this CPU's: 1 MiB of L2 a core and 16 MiB of L3.
+
+**A pool deeper than the cache.** A publisher that outruns its subscriber
+fills the pool as deep as it was made, and writes and reads then go round all
+of it. These rows give a 1 MiB pool 19 slots (19 MiB): unpaced with
+backpressure, a subscriber that copies without vouching carries 13600 msg/s.
+With `--keep 2` (5 slots), or with `--window 2`, which holds the publisher two
+values ahead, it carries 37000.
 
 ### On the user-space broker
 
@@ -245,7 +297,9 @@ subscribers the one broker thread carries 5441 msg/s of the 10000 asked.
 ## Reading the numbers
 
 - **One machine.** Every number is from the x86-64 laptop CPU above. Nothing
-  here was measured on aarch64 or on Android.
+  here was measured on aarch64 or on Android. Where a loan's rows turn from
+  ahead of iceoryx2 to behind it (between 2 and 4 MiB here) follows the sizes
+  of this CPU's caches.
 - **p50, three repeats.** The CSVs have p99, p99.9 and the maximum; the tables
   do not.
 - **What a row copies decides the large rows.** A row that copies 1 MiB out

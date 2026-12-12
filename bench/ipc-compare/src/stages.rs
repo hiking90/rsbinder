@@ -4,6 +4,10 @@
 //! last wrote each place it writes. The publisher writes the time it finished its copy after
 //! the stamp, so the subscriber can part what came before the publish from what came after.
 //! `places` is the publisher's copy alone, in one process.
+//!
+//! Recording moves the 4 MiB rows copied out where the publisher outruns the subscriber (a
+//! vouched subscriber: 1800 to 2600 msg/s without it, 3200 to 3600 with it); quote those rows
+//! from a run without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
