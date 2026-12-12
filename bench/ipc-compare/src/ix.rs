@@ -9,6 +9,7 @@ use iceoryx2::port::backpressure_strategy::BackpressureStrategy;
 use iceoryx2::prelude::*;
 
 use crate::common::*;
+use crate::stages;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -73,12 +74,25 @@ pub fn producer(a: &Args) -> Result<(), Error> {
             sleep_until(start + seq * period);
         }
         stamp(&mut buf, seq);
+        if seq == 0 {
+            stages::begin();
+        }
+        let t0 = now_ns();
         let sample = publisher.loan_slice_uninit(buf.len())?;
-        sample.write_from_slice(&buf).send()?;
+        let t1 = now_ns();
+        let mut sample = sample.write_from_slice(&buf);
+        let t2 = now_ns();
+        stages::place(sample.payload().as_ptr());
+        stages::write_now(sample.payload_mut());
+        sample.send()?;
         if block {
             notifier.notify()?;
         }
+        stages::span("a loan", t1 - t0);
+        stages::span("b write", t2 - t1);
+        stages::span("c publish", now_ns() - t2);
     }
+    stages::report("ix-producer");
     ready("DONE");
     // Exits with its node once the subscribers have, so `/dev/shm` keeps nothing of the run.
     let end = Instant::now() + Duration::from_secs(300);
@@ -118,6 +132,7 @@ pub fn consumer(a: &Args) -> Result<(), Error> {
     let service = node.service_builder(&name(&base, "")?).publish_subscribe::<[u8]>().open()?;
     let subscriber = service.subscriber_builder().create()?;
     ready("SUBSCRIBED");
+    stages::begin();
     let mut record = Record::new(a.num("warmup", 0));
     let mut idle: Option<Instant> = None;
     // Waits that ended at MISSED_WAKE with a sample there: a notify that never woke this side.
@@ -129,8 +144,11 @@ pub fn consumer(a: &Args) -> Result<(), Error> {
             timed_out = false;
             if touch {
                 // As a reader that keeps the value: one copy out of the sample.
+                let t = now_ns();
                 let copy = sample.payload().to_vec();
-                record.take(&copy);
+                let copied = now_ns() - t;
+                stages::span("3 copy out", copied);
+                record.take_copied(&copy, copied);
             } else {
                 record.take(sample.payload());
             }
@@ -150,6 +168,7 @@ pub fn consumer(a: &Args) -> Result<(), Error> {
     if missed > 0 {
         record.extra = format!("missed-wakes={missed}");
     }
+    stages::report("ix-consumer");
     println!("{}", record.line());
     Ok(())
 }

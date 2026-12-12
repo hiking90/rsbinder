@@ -82,8 +82,14 @@ impl Record {
     }
 
     pub fn take(&mut self, payload: &[u8]) {
+        self.take_copied(payload, 0);
+    }
+
+    /// `take` for a value that took `copied` ns to copy out (stage report only).
+    pub fn take_copied(&mut self, payload: &[u8], copied: u64) {
         let now = now_ns();
         let (sent, seq) = read_stamp(payload);
+        crate::stages::received(payload, sent, copied, now);
         self.received += 1;
         if seq >= self.warmup {
             if self.first_ns == 0 {
