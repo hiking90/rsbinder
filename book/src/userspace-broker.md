@@ -27,9 +27,26 @@ The broker runs inside the service manager. Build `rsbinder-tools` with its
 
 ```bash
 $ cargo build -p rsbinder-tools --features broker
-$ sudo install -d -o "$USER" /var/run/rsbinder
+$ sudo install -d -o "$(id -un)" /var/run/rsbinder
 $ rsb_hub --socket --socket-mode 0660 --socket-group binder
 ```
+
+`--socket-group binder` needs the group to exist and the user that runs the
+hub to be in it: the hub stops at a group name the system does not know, and a
+process that is not root can give a file only to a group of its own. A new
+membership counts from the next login.
+
+```bash
+# Linux
+$ sudo groupadd binder && sudo usermod -aG binder "$(id -un)"
+# FreeBSD
+$ sudo pw groupadd binder && sudo pw groupmod binder -m "$(id -un)"
+```
+
+FreeBSD's base system has no `sudo`: install it (`pkg install sudo`), or run
+these as root with the user's name in place of `$(id -un)`. Linux and FreeBSD
+both empty `/var/run` at boot, so the directory has to be made again after
+one.
 
 `--socket` alone listens on `/var/run/rsbinder/broker`; `--socket=PATH` names
 another path. The value needs the `=`.
