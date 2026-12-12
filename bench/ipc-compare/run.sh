@@ -323,7 +323,11 @@ dbus_pubsub() {
                 for imp in rsb-topic rsb-oneway ix dbus; do
                     measure b3 --impl "$imp" --wait block --n "$n" --size "$size" --rate "$rate"
                 done
+                # iceoryx2's row reads the sample where it lies; the loan read the same way
+                # is the row to set against it, the one copied out against rsb-topic's.
                 if [ "$size" -ge 65536 ]; then
+                    measure b3 --impl rsb-topic-loan --wait block --touch no --n "$n" \
+                        --size "$size" --rate "$rate"
                     measure b3 --impl rsb-topic-loan --wait block --touch yes --n "$n" \
                         --size "$size" --rate "$rate"
                 fi

@@ -24,7 +24,11 @@
 //!   --backpressure MS a publish or a loan waits up to MS ms for the subscribers, and the row's
 //!   impl gains `+bp`; with --window N as well, also for one it would leave more than N records
 //!   behind, and the impl is `+bp-wN`; rsb-topic takes --ring B for a ring of B bytes in place
-//!   of the one sized for --size)
+//!   of the one sized for --size; rsb-topic-loan takes --keep N for a pool that keeps N values
+//!   in place of iceoryx2's subscriber buffer for the size, and --huge yes for a pool in huge
+//!   pages; rsb-topic-loan and ix take --stages yes, which reports to stderr where an item's
+//!   time went: src/stages.rs)
+//! ipc-compare places --size B --k K [--huge yes]       (one process: a copy into K places in turn)
 //! ipc-compare b5 --wake futex|fd --n N [--rate HZ]     (one process: publish time, N waiting)
 //! ipc-compare b6 --codec alloc|parcel|bytes --side publish|receive --size B  (one process: codec)
 //!   (b2, b3 with --impl ix also take --touch yes: the subscriber copies the payload out)
@@ -45,6 +49,7 @@ mod queue;
 mod relay;
 mod rsb;
 mod soak;
+mod stages;
 mod topic_cost;
 
 use std::time::Duration;
@@ -90,6 +95,7 @@ fn main() {
             let ops = [("rsb-shm", "shm"), ("rsb-dealer", "dealer")];
             calls("b12", &a, &ops, a.num("size", 1 << 20) as usize)
         }
+        "places" => stages::places(&a),
         "soak" => soak::run(&a),
         "load" => load::run(&a),
         "b13" => relay::run(&a),
@@ -105,6 +111,7 @@ fn main() {
 fn child(words: &[String]) {
     let Some(role) = words.first() else { std::process::exit(2) };
     let a = Args::parse(&words[1..]);
+    stages::set(&a);
     let failed = match role.as_str() {
         "rsb-producer" => rsb::producer(&a).err().map(|e| format!("{e:?}")),
         "rsb-stream" => rsb::stream_consumer(&a).err().map(|e| format!("{e:?}")),
@@ -194,6 +201,7 @@ fn fanout(bench: &str, a: &Args) {
     let producer_cpu = a.num("producer-cpu", 1).to_string();
     let consumer_cpus = a.cpus("consumer-cpus", "2,3,4,5,6,7,0,8");
     let name = unique_name();
+    let stages = a.str("stages", "no");
     let mut note = Vec::new();
     let mut failures = 0;
     // A topic's subscribers ask the producer for the wait when they ask for the topic.
@@ -241,6 +249,7 @@ fn fanout(bench: &str, a: &Args) {
             ("count", count.to_string()),
             ("warmup", warmup.to_string()),
             ("wait", wait.clone()),
+            ("stages", stages.clone()),
         ];
         pairs.extend_from_slice(extra);
         pairs
@@ -266,15 +275,28 @@ fn fanout(bench: &str, a: &Args) {
             (producer, imp.clone(), vec![("ring", ring.to_string())])
         }
         "rsb-topic-loan" => {
-            // The pool keeps as many values as iceoryx2's subscriber buffer for this size.
-            let depth = ix::buffer_for(size);
+            // The pool keeps as many values as iceoryx2's subscriber buffer for this size, or
+            // `--keep N` of them: the slots the publisher goes round are `n + N + 2`.
+            let depth =
+                if a.has("keep") { a.num("keep", 0) as usize } else { ix::buffer_for(size) };
             let slot = size.max(STAMP_BYTES);
             let touch = a.str("touch", "no") == "yes";
             let trust = a.str("trust", "no") == "yes";
             let reads = if touch { "copies the payload out" } else { "reads the stamp in place" };
             let vouches = if trust { "; trusts the publisher" } else { "" };
-            note.push(format!("pool {} slots of {slot} B; {reads}{vouches}", n + 1 + depth + 1));
-            let producer = spawn("rsb-producer", &[("name", name.clone()), ("cpu", producer_cpu)]);
+            let huge = a.str("huge", "no");
+            let pages = if huge == "yes" { " in huge pages" } else { "" };
+            let slots = n + 1 + depth + 1;
+            note.push(format!("pool {slots} slots of {slot} B{pages}; {reads}{vouches}"));
+            let producer = spawn(
+                "rsb-producer",
+                &[
+                    ("name", name.clone()),
+                    ("cpu", producer_cpu),
+                    ("huge", huge),
+                    ("stages", stages.clone()),
+                ],
+            );
             let mut extra = vec![
                 ("ring", (64 << 10).to_string()),
                 ("slot", slot.to_string()),
@@ -303,6 +325,7 @@ fn fanout(bench: &str, a: &Args) {
                     ("count", count.to_string()),
                     ("rate", rate.to_string()),
                     ("wait", wait.clone()),
+                    ("stages", stages.clone()),
                 ],
             );
             let extra = if touch { vec![("touch", "yes".to_string())] } else { Vec::new() };

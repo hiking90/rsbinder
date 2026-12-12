@@ -44,6 +44,10 @@ $ cargo run -p example-hello --features rpc --bin rpc_hello_client
 
 Kernel binder needs binderfs and a service manager; see [Getting Started](https://hiking90.github.io/rsbinder/getting-started.html).
 
+## Performance
+
+[bench/ipc-compare](bench/ipc-compare/README.md) runs the same calls and publish-subscribe workloads over rsbinder, iceoryx2 and D-Bus, and has the measured results: a small round trip on kernel binder takes about 10 µs on the machine measured, as iceoryx2's does, against 47 µs through D-Bus, and a 1 MiB value lent from shared memory reaches a subscriber in about 21 µs.
+
 ## Documentation
 
 The **[rsbinder book](https://hiking90.github.io/rsbinder/)** covers installation, AIDL, the RPC transport, Android compatibility and migration between releases; the API reference is on [docs.rs](https://docs.rs/rsbinder). rsbinder is pre-1.0, and each public API is classified Stable, Provisional or Experimental ([Stability Tiers](https://hiking90.github.io/rsbinder/stability-tiers.html)). Release notes are in [CHANGELOG.md](CHANGELOG.md), and contributing in [CONTRIBUTING.md](CONTRIBUTING.md).

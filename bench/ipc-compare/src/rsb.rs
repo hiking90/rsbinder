@@ -22,6 +22,7 @@ use rsbinder_topic::{
 };
 
 use crate::common::*;
+use crate::stages;
 
 #[allow(clippy::all, non_snake_case, non_camel_case_types, dead_code)]
 pub(crate) mod generated {
@@ -59,6 +60,9 @@ impl Deserialize for BlobBytes {
 
 /// `--payload blob-reuse`: a `BlobBytes` dropped leaves its `Vec` to the thread's next one.
 static REUSE: AtomicBool = AtomicBool::new(false);
+
+/// `--huge yes`: the producer's pool asks for transparent huge pages (`lend_huge_pages`).
+static HUGE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -275,12 +279,15 @@ impl IBench for Producer {
         window: i32,
     ) -> BinderResult<SIBinder> {
         let subscribers = subscribers.max(1) as usize;
-        let events = Publisher::<Bytes>::events()
+        let mut events = Publisher::<Bytes>::events()
             .ring_bytes(ring_bytes.max(0) as usize)
             .max_subscribers(subscribers)
             .max_per_uid(subscribers)
             .lend(slot_bytes.max(0) as usize)
             .lend_keep(depth.max(0) as usize);
+        if HUGE.load(Ordering::Relaxed) {
+            events = events.lend_huge_pages();
+        }
         self.topic_with(backpressure(events, backpressure_ms, window), true)
     }
 
@@ -304,9 +311,21 @@ impl IBench for Producer {
                     stamp(&mut record.0, seq);
                     // A loan is written with one copy of the item, as iceoryx2's producer writes.
                     let published = if loans {
+                        if seq == 0 {
+                            stages::begin();
+                        }
+                        let t0 = now_ns();
                         topic.loan_slice(record.0.len()).and_then(|mut loan| {
+                            let t1 = now_ns();
                             loan.copy_from_slice(&record.0);
-                            loan.publish()
+                            let t2 = now_ns();
+                            stages::place(loan.as_ptr());
+                            stages::write_now(&mut loan);
+                            let published = loan.publish();
+                            stages::span("a loan", t1 - t0);
+                            stages::span("b write", t2 - t1);
+                            stages::span("c publish", now_ns() - t2);
+                            published
                         })
                     } else {
                         topic.publish(&record)
@@ -331,6 +350,7 @@ impl IBench for Producer {
             for sink in sinks {
                 let _ = sink.end();
             }
+            stages::report("rsb-producer");
             // Dropping the publisher writes the end record its subscribers stop at.
             drop(topic);
         });
@@ -580,6 +600,7 @@ pub fn idle_client(a: &Args) -> Result<()> {
 pub fn producer(a: &Args) -> Result<()> {
     pin_server(a);
     REUSE.store(a.str("payload", "blob") == "blob-reuse", Ordering::Relaxed);
+    HUGE.store(a.str("huge", "no") == "yes", Ordering::Relaxed);
     let binder = BnBench::new_binder(Producer::default());
     let _server = rsbinder::serve(Uri::kernel())?.add(&a.str("name", ""), binder.as_binder())?.spawn()?;
     ready("READY");
@@ -710,7 +731,11 @@ pub fn topic_loan_consumer(a: &Args) -> Result<()> {
         let subscriber = unsafe { subscriber.trust_publisher() };
         take_samples(subscriber, a, |record, sample| {
             if touch {
-                record.take(&sample.to_owned());
+                let t = now_ns();
+                let copy = sample.to_owned();
+                let copied = now_ns() - t;
+                stages::span("3 copy out", copied);
+                record.take_copied(&copy, copied);
             } else {
                 record.take(sample);
             }
@@ -718,13 +743,18 @@ pub fn topic_loan_consumer(a: &Args) -> Result<()> {
     } else {
         take_samples(subscriber, a, |record, sample| {
             if touch {
-                record.take(&sample.to_owned());
+                let t = now_ns();
+                let copy = sample.to_owned();
+                let copied = now_ns() - t;
+                stages::span("3 copy out", copied);
+                record.take_copied(&copy, copied);
             } else {
                 // SAFETY: the producer is this harness's own rsbinder-topic `Publisher`.
                 record.take(unsafe { sample.as_slice() });
             }
         })
     };
+    stages::report("rsb-consumer");
     println!("{}", record.line());
     Ok(())
 }
@@ -741,6 +771,7 @@ fn take_samples<M: Trust>(
     let mut lost = 0u64;
     let mut evicted = false;
     let mut idle: Option<Instant> = None;
+    stages::begin();
     while record.received + lost < count {
         let got = if poll {
             subscriber.try_recv_sample()
