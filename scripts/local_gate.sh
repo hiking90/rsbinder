@@ -522,6 +522,7 @@ tier_kernel() {
 STAGE3=(
     "blob_interop|29|-|"
     "cancel_interop|29|-|"
+    "check_access_stage3|36|-|"
     "codegen_shapes_interop|29|-|"
     "calling_identity_interop|36|36|enforcing"
     "enforce_permission_interop|36|36|enforcing"
